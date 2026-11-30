@@ -185,6 +185,15 @@
   4. **防探活抖动误拆样式**：`checkSessionTabsAlive` 增加 `_busy` 防重入锁（消除 15s/20s 双定时器撞车）并要求连续 2 次探测 `!h.open` 才摘标；`server.js` `liveAgySessions`/`liveDevinSessions` 在 `pgrep`/`lsof` 超时（`err.killed`）时保留上次缓存，不误判全员下线
 - **实测验证（2026-11-30）**：在运行中 Electron 实例（CDP 9223）隔离压测连续 30 轮 `WebglAddon` 创建+`disposeWebgl`（近 2× Chromium 16 上限），`30/30` 释放且 **0 条** WebGL 告警、活标签零受影响；模拟 `loseContext()` 端到端验证 3s `onContextLoss` + 800ms `recoverWebgl` 自动恢复新 WebGL 上下文且 `glLost=false`
 
+### 24. v1.6.6 Markdown/Office 预览 HTML 消毒、关闭清理与图集计数修复（b5b8c15）
+
+- **根因**：从外部（如学城）导出的 `.md` 文档常夹带原始 HTML 图表代码与 `<style>body { display: flex; align-items: center; }</style>`。基线版 `marked.parse()` 裸塞进主页面 `.md-body`，不仅存在 XSS 风险，文档里的全局 `body`/`*` CSS 还会直接接管整个 FanBox 窗口（把 2560px 全屏挤成居中半宽、左侧终端被压成细缝）；且关闭预览或切到无预览 tab 时仅给 `#preview` 加 `hidden` 未清空 `#preview-body`，残留 `<style>` 会持续污染整窗
+- **改法**：
+  1. **定向摘入上游 DOMPurify + 显式禁 `<style>`/`<link>`**：引入上游 `public/vendor/dompurify/purify.min.js`，在 `public/app.js` 收敛唯一入口 `mdHtml(md, opts)`（配置 `{ ADD_ATTR: ['target'], FORBID_TAGS: ['style', 'link'] }`——实测 DOMPurify 默认放行 `<style>`，必须显式禁掉）；`app.js` 全部 4 处与 `typeset.js` 2 处 `marked.parse` 以及 `renderOfficePreview` 的 Word HTML 渲染统一走 DOMPurify 消毒（保留表格、标题、`target="_blank"` 及 Word Base64 内嵌图）
+  2. **关预览即清 DOM**：`closePreview()` 与 `cockpitPreview.sync(null)` 隐藏 `#preview` 时同步清空 `#preview-body`，杜绝残留节点污染
+  3. **顺手修复 `setWebgl(true)` 图集页数计数**：手动开关 WebGL 重建新图集时同步重置 `_atlasPages = 0` 与 `_atlasSeen = new WeakSet()`，避免计数虚高提前触发 `recycleWebgl()`
+- **实测验证（2026-11-30）**：拿触发故障的真实文件 `/tmp/huanan_docs/2800964006.md`（16.7KB，含 1 个裸 `<style>`）在活 Electron 实例通过 CDP 实测 `mdHtml` 渲染：`<style>`/`<link>`/`<script>` 清零（`styleCount=0`）、8 张表格与 11 级标题完整保留、`document.body` 保持 `display: block`、`#app` 保持 `2560px` 全宽
+
 ## 已知限制
 
 - xterm canvas 渲染与 CoreText 存在先天字形差异，字重 500 追回约九成观感
