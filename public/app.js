@@ -5,6 +5,16 @@ const $ = (s) => document.querySelector(s);
 const api = (p) => fetch(p).then((r) => r.json());
 const apiPost = (p, body) => fetch(p, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).then((r) => r.json());
 
+// ==== 二开: Markdown HTML 消毒（定向摘入上游 DOMPurify + 显式禁 style/link）====
+// md 是 agent 和外部写进来的：<style> 会直接污染 FanBox 主窗口布局（如 body{display:flex} 挤扁界面），
+// <img onerror>/<script> 会跑在握着 fanboxPty 的上下文里；DOMPurify 默认放行 <style>，必须显式禁掉。
+const MD_PURIFY = { ADD_ATTR: ['target'], FORBID_TAGS: ['style', 'link'] };
+function mdHtml(md, opts) {
+  const src = String(md || '');
+  if (!window.marked || window.__noMarked || !window.DOMPurify) return escapeHtml(src);
+  return window.DOMPurify.sanitize(window.marked.parse(src, opts), MD_PURIFY);
+}
+
 // ---------- SVG 图标系统（替代 emoji，统一矢量审美） ----------
 const SVG = {
   folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
@@ -693,7 +703,7 @@ function renderTextPreview(data) {
 function mdReadBody(md, srcPath) {
   const div = document.createElement('div');
   div.className = 'md-body';
-  div.innerHTML = window.marked ? window.marked.parse(md || '') : escapeHtml(md || '');
+  div.innerHTML = mdHtml(md || '');
   fixLocalImages(div, srcPath, displayImgWidth()); // 三个调用点都是「给人看」，一律走缩略图；导出走 typeset 那条，不经这里
   if (window.hljs && !window.__noHljs) div.querySelectorAll('pre code').forEach((b) => { try { window.hljs.highlightElement(b); } catch { /* */ } });
   return div;
@@ -851,6 +861,7 @@ async function closePreview() {
   animateLayout();
   $('#preview').classList.add('hidden');
   $('#preview-resizer').classList.add('hidden');
+  $('#preview-body').innerHTML = ''; // ==== 二开: 关预览即清 DOM，防止旧预览节点/样式残留 ====
   applySelection(null);
   // ==== 二开: cockpit ==== 关闭右侧预览只解绑当前活跃 tab，不影响其它 tab 已打开的文件
   if (cockpitOn()) {
@@ -1437,7 +1448,7 @@ async function mdEditor(e, data, mode = 'rich') {
   // marked 不可用时退回严格比对（保守禁掉富文本，绝不误放行有损）。
   const semanticSig = (md) => {
     const d = document.createElement('div');
-    d.innerHTML = window.marked.parse(md || '');
+    d.innerHTML = mdHtml(md || '');
     const text = (d.textContent || '').replace(/\s+/g, ' ').trim();
     const bones = [];
     d.querySelectorAll('*').forEach((el) => {
@@ -2964,7 +2975,7 @@ const wechatView = {
     return `<div class="wx-row ${me ? 'me' : 'bot'}"><div class="wx-av ${me ? 'me' : 'bot'}">${av}</div><div class="wx-bub${me ? '' : ' md'}">${body}</div></div>`;
   },
   mdBody(text) {
-    try { if (window.marked && !window.__noMarked) return window.marked.parse(String(text || ''), { breaks: true, gfm: true }); } catch { /* 退回纯文本 */ }
+    try { if (window.marked && !window.__noMarked) return mdHtml(String(text || ''), { breaks: true, gfm: true }); } catch { /* 退回纯文本 */ }
     return escapeHtml(text).replace(/\n/g, '<br>');
   },
   connectPhone() {
@@ -4790,6 +4801,7 @@ const term = {
   // 对所有已开标签立即生效；选择存 localStorage，新标签在创建处同样遵守
   setWebgl(on) {
     try { if (on) localStorage.removeItem('fanbox.noWebgl'); else localStorage.setItem('fanbox.noWebgl', '1'); } catch { /* */ }
+    if (on) { this._atlasPages = 0; this._atlasSeen = new WeakSet(); this._atlasRecycling = false; }
     this.sessions.forEach((s) => {
       try {
         if (s._webglRecoverT) { clearTimeout(s._webglRecoverT); s._webglRecoverT = null; }
@@ -6274,7 +6286,7 @@ const verInfo = {
       .replace(/^### Removed$/gm, '### 移除')
       .replace(/^### Deprecated$/gm, '### 弃用')
       .replace(/^### Security$/gm, '### 安全');
-    return window.marked ? window.marked.parse(zh) : '<pre>' + escapeHtml(zh) + '</pre>';
+    return window.marked ? mdHtml(zh) : '<pre>' + escapeHtml(zh) + '</pre>';
   },
   tipHtml() {
     const e = (this.data.entries || []).find((x) => x.version !== 'Unreleased' && x.body);
@@ -6692,6 +6704,7 @@ const cockpitPreview = {
       if (previewMax) setPreviewMax(false);
       $('#preview').classList.add('hidden');
       $('#preview-resizer').classList.add('hidden');
+      $('#preview-body').innerHTML = '';
       state.selected = null;
       this._shownPath = '';
       term.fitActive();
@@ -6730,7 +6743,8 @@ async function renderOfficePreview(e) {
     return;
   }
   if (d.sub === 'doc') {
-    body.innerHTML = baseMeta() + `<div class="md-body office-doc">${d.html || ''}</div>`;
+    const safeHtml = window.DOMPurify ? window.DOMPurify.sanitize(d.html || '', MD_PURIFY) : (d.html || '');
+    body.innerHTML = baseMeta() + `<div class="md-body office-doc">${safeHtml}</div>`;
     body.querySelectorAll('.office-doc img').forEach((im) => {
       im.style.cursor = 'zoom-in';
       im.onclick = () => {

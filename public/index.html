@@ -203,6 +203,8 @@
 
   <!-- marked / highlight.js：本地 vendor，离线可用，数据不出本机 -->
   <script src="/vendor/marked/marked.min.js" onerror="window.__noMarked=1"></script>
+  <!-- DOMPurify：marked 的输出进 DOM 前必须过它（剥离 <style>/<script>/onerror，防文档污染主界面布局或执行脚本） -->
+  <script src="/vendor/dompurify/purify.min.js"></script>
   <link id="hljs-theme" rel="stylesheet" href="/vendor/hljs/styles/github-dark.min.css" onerror="window.__noHljs=1" />
   <script src="/vendor/hljs/highlight.js" onerror="window.__noHljs=1"></script>
   <script src="/vendor/xterm/xterm.js" onerror="window.__noXterm=1"></script>
