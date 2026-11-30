@@ -2395,7 +2395,7 @@ async function openSession(projPath, sessId, agent = 'claude', model = '') {
       return;
     }
   } catch { /* 服务端查不到就按未打开走，最多是旧行为 */ }
-  const sess = await term.openInDir(projPath);
+  const sess = await term.openInDir(projPath, agent);
   if (!sess || sess.dead) return;
   sess.claudeSessionId = sessId;
   sess.sessionAgent = agent;
@@ -2412,7 +2412,7 @@ async function openSession(projPath, sessId, agent = 'claude', model = '') {
 
 async function launchNewSession(projPath, agent = 'claude') {
   if (!term.available()) { toast('内嵌终端不可用（网页版）——请用桌面 App 开新会话', true); return; }
-  const sess = await term.openInDir(projPath);
+  const sess = await term.openInDir(projPath, agent);
   if (!sess || sess.dead) return;
   sess.claudeSessionId = null; // 等新 session 落盘后由 adoptLiveSessions / adoptByHost 认领
   sess.sessionAgent = agent;
@@ -2499,18 +2499,27 @@ async function adoptByHost() {
 // claude 活着也返回 'zsh'，会把标签全误摘、标题闪回目录名）。改用注册表/presence 锁反查：
 // /api/session-host 对 claude 走 sessions 注册表+ps、对 agy 走 presence 锁+lsof，进程死了就没了，权威。
 async function checkSessionTabsAlive() {
+  if (checkSessionTabsAlive._busy) return; // 防 15s/20s 双定时器重入并发轰炸 /api/session-host
+  checkSessionTabsAlive._busy = true;
   let changed = false;
-  for (const t of term.sessions) {
-    if (t.dead || !t.claudeSessionId) continue;
-    if (Date.now() - (t.sessSpawnT || 0) < 15000) continue; // 刚开的 tab 给 15s 宽限（agent 可能还没起来）
-    try {
-      const h = await api('/api/session-host?id=' + encodeURIComponent(t.claudeSessionId) + '&agent=' + encodeURIComponent(t.sessionAgent || ''));
-      if (h && h.ok && !h.open) {
-        t.claudeSessionId = null; t.sessionAgent = null; t.sessionModel = null; t.claudeProj = null; changed = true;
-        t.title = baseOf(t.cwd || t.startDir || '') || 'shell';
-      }
-    } catch { /* 服务端没起来就当没变化 */ }
-  }
+  try {
+    for (const t of term.sessions) {
+      if (t.dead || !t.claudeSessionId) continue;
+      if (Date.now() - (t.sessSpawnT || 0) < 15000) continue; // 刚开的 tab 给 15s 宽限（agent 可能还没起来）
+      try {
+        const h = await api('/api/session-host?id=' + encodeURIComponent(t.claudeSessionId) + '&agent=' + encodeURIComponent(t.sessionAgent || ''));
+        if (h && h.ok && h.open) { t._aliveMiss = 0; continue; }
+        if (h && h.ok && !h.open) {
+          // 连续两次探测均未存活才摘标，防止偶发 lsof/ps 抖动误清 sessionAgent 反复拆装 WebGL
+          t._aliveMiss = (t._aliveMiss || 0) + 1;
+          if (t._aliveMiss < 2) continue;
+          t._aliveMiss = 0;
+          t.claudeSessionId = null; t.sessionAgent = null; t.sessionModel = null; t.claudeProj = null; changed = true;
+          t.title = baseOf(t.cwd || t.startDir || '') || 'shell';
+        }
+      } catch { /* 服务端没起来就当没变化 */ }
+    }
+  } finally { checkSessionTabsAlive._busy = false; }
   if (changed) { refreshSessionOpenState(); term.renderTabs(); }
 }
 
@@ -3493,7 +3502,10 @@ const player = {
     this.current = null;
   },
   teardownTerm() {
+    const gl = this._webgl && this._webgl._renderer && this._webgl._renderer._gl;
+    this._webgl = null;
     if (this.xterm) { try { this.xterm.dispose(); } catch { /* */ } this.xterm = null; }
+    if (typeof term !== 'undefined' && term.releaseGl) term.releaseGl(gl);
     if (this._host) this._host.innerHTML = '';
   },
   wire() {
@@ -3569,8 +3581,9 @@ const player = {
     }
     x.open(this._host);
     this._canvasOk = false;
+    this._webgl = null;
     if (!window.__noWebgl && window.WebglAddon) {
-      try { const W = window.WebglAddon.WebglAddon || window.WebglAddon; const w = new W(); w.onContextLoss(() => { try { w.dispose(); } catch { /* */ } }); x.loadAddon(w); this._canvasOk = true; } catch { /* 回退 DOM renderer：回放仍可，导出降级 */ }
+      try { const W = window.WebglAddon.WebglAddon || window.WebglAddon; const w = new W(); w.onContextLoss(() => { if (this._webgl === w) this._webgl = null; if (typeof term !== 'undefined' && term.disposeWebgl) term.disposeWebgl(w); else try { w.dispose(); } catch { /* */ } }); x.loadAddon(w); this._webgl = w; this._canvasOk = true; } catch { /* 回退 DOM renderer：回放仍可，导出降级 */ }
     }
     this.xterm = x;
     requestAnimationFrame(() => this.rescale());
@@ -3932,7 +3945,7 @@ const term = {
       this.applyDock();
       $('#btn-terminal').classList.add('active');
       for (const t of (saved.tabs || []).slice(0, 16)) {
-        const sess = await this.newTab(t.cwd || undefined);
+        const sess = await this.newTab(t.cwd || undefined, t.sid ? (t.agent || 'claude') : '');
         if (!sess || sess.dead) continue;
         if (t.file && t.file.path) sess.cockpitFile = cockpitPreview.entryOf(t.file.path, t.file);
         if (t.sid) {
@@ -3999,14 +4012,14 @@ const term = {
     this.fitActive();
   },
   // 在指定目录开终端（新标签）；浏览器版降级到系统终端。返回新 session（spawn 完成后）
-  openInDir(dir) {
+  openInDir(dir, agentHint) {
     if (!this.available()) { openWith(dir, 'terminal'); return null; }
     $('#terminal-panel').classList.remove('hidden');
     $('#terminal-resizer').classList.remove('hidden');
     this.applyDock();
     $('#btn-terminal').classList.add('active');
     localStorage.setItem('fb_term_open', '1'); // 右键/一键开终端也记住开合，和 open/close 对称
-    return this.newTab(dir);
+    return this.newTab(dir, agentHint);
   },
   // 拖拽文件/文件夹进来：把 shell 转义后的路径插入活动终端（作为 agent 上下文）
   insertPath(p) {
@@ -4057,11 +4070,11 @@ const term = {
       const cur = this.sessions.find((x) => x.id === this.active);
       if (cur && !cur.dead && await this.isPlainShell(cur)) sess = cur;
     }
-    if (!sess) sess = await this.openInDir(state.cwd); // 等 spawn 完，拿确切 session 写入
+    // ==== 二开: cockpit ==== 顶栏一键启动按钮先判引擎再开 tab，使 agy / devin 第 0 帧即以 1.42 行高单次创建 WebGL
+    const trimCmd = String(cmd || '').trim();
+    const quickAg = /^agy(\s|$)/.test(trimCmd) ? 'agy' : (/^devin(\s|$)/.test(trimCmd) ? 'devin' : (/^claude(x)?(\s|$)/.test(trimCmd) ? 'claude' : ''));
+    if (!sess) sess = await this.openInDir(state.cwd, quickAg); // 等 spawn 完，拿确切 session 写入
     if (sess && !sess.dead) {
-      // ==== 二开: cockpit ==== 顶栏一键启动按钮也即时标记引擎，使 agy / devin 第 0 帧即套用专版排版与图标
-      const trimCmd = String(cmd || '').trim();
-      const quickAg = /^agy(\s|$)/.test(trimCmd) ? 'agy' : (/^devin(\s|$)/.test(trimCmd) ? 'devin' : (/^claude(x)?(\s|$)/.test(trimCmd) ? 'claude' : ''));
       if (quickAg) { sess.sessionAgent = quickAg; sess.claudeProj = sess.cwd || sess.startDir || state.cwd; sess.sessSpawnT = Date.now(); this.renderTabs(); }
       this.input(sess.id, cmd + '\r'); sess.xterm.focus(); toast('已在终端启动 ' + cmd);
     }
@@ -4265,17 +4278,18 @@ const term = {
       }
     } catch { /* 取不到就保持原标题 */ }
   },
-  async newTab(cwdOverride) {
+  async newTab(cwdOverride, agentHint) {
     const startDir = cwdOverride || state.cwd;
     const id = 't' + (++this.seq);
+    const isComfort = agentHint === 'agy' || agentHint === 'devin'; // ==== 二开: agy/devin 一步到位 1.42 行高，免二次建 WebGL ====
     const host = document.createElement('div');
-    host.className = 'xterm-instance';
+    host.className = 'xterm-instance' + (isComfort ? ' is-agy' : '') + (agentHint === 'devin' ? ' is-devin' : '');
     $('#xterm-host').appendChild(host);
     host.classList.add('show'); // 先可见再 open/fit：display:none 下 fit 量不出尺寸，PTY 会以 80 列出生
     const FitCtor = window.FitAddon ? (window.FitAddon.FitAddon || window.FitAddon) : null;
     const xterm = new window.Terminal({
       fontFamily: this.fontFamily(),
-      fontSize: this.fontSize(), fontWeight: this.fontWeight(), lineHeight: 1.2, cursorBlink: true, theme: this.effTheme(), scrollback: 5000,
+      fontSize: this.fontSize(), fontWeight: this.fontWeight(), lineHeight: isComfort ? 1.42 : 1.2, cursorBlink: true, theme: this.effTheme(), scrollback: 5000,
       allowTransparency: true, // 皮肤垫图：画布透明让 #xterm-host 的背景图透上来（无图时 theme 背景不透明，无损耗）
       allowProposedApi: true, // unicode11 宽度 API 需要
       // claude/codex 等 TUI 会开启鼠标上报，鼠标拖拽被程序吃掉 → 默认无法选中文字。
@@ -4338,22 +4352,11 @@ const term = {
         ev.stopImmediatePropagation(); // 拦死 xterm 原生路径，不叠加不重复上报
       } catch { /* 内部 API 变了就放行原生滚动 */ }
     }, { capture: true, passive: false });
-    // WebGL 渲染加速（大输出/TUI 不掉帧），失败或上下文丢失回退 DOM
-    // 诊断开关：控制台跑 fbWebgl(false) 关掉 WebGL（用 DOM renderer）排查 CJK 残影乱码，fbWebgl(true) 恢复，需新开标签生效
-    const webglOff = (() => { try { return localStorage.getItem('fanbox.noWebgl') === '1'; } catch { return false; } })();
-    let wg = null; // 存到 session 上，换肤/字号/resize 时清图集修 CJK 残影乱码（#37/#45）
-    if (!webglOff && !window.__noWebgl && window.WebglAddon) {
-      try {
-        const Wg = window.WebglAddon.WebglAddon || window.WebglAddon;
-        wg = new Wg();
-        wg.onContextLoss(() => { try { wg.dispose(); } catch { /* */ } });
-        xterm.loadAddon(wg);
-        this.watchAtlas(wg);
-      } catch { wg = null; /* 回退默认 DOM renderer */ }
-    }
-    if (fit) try { fit.fit(); } catch { /* */ }
-    const sess = { id, xterm, fit, host, webgl: wg, dead: false, status: 'idle', unread: false, startDir, title: baseOf(startDir || '') || 'shell' };
+    // WebGL 渲染加速（大输出/TUI 不掉帧），失败或上下文丢失回退 DOM 并在条件允许时自动自愈
+    const sess = { id, xterm, fit, host, webgl: null, _agyStyled: isComfort, sessionAgent: agentHint || undefined, dead: false, status: 'idle', unread: false, startDir, title: baseOf(startDir || '') || 'shell' };
     this.sessions.push(sess);
+    this.mountWebgl(sess);
+    if (fit) try { fit.fit(); } catch { /* */ }
     this.activate(id);
     updateWatches(); // 新终端的项目目录也纳入监听
     const r = await window.fanboxPty.spawn({ id, cwd: startDir, cols: xterm.cols, rows: xterm.rows, theme: state.theme });
@@ -4640,6 +4643,8 @@ const term = {
     // ==== 二开: cockpit ==== 切换 tab 时同步切换右侧文件展开区（各 tab 独立，不串会话）
     if (cockpitOn()) cockpitPreview.sync(s);
     if (s) {
+      // ==== 二开: WebGL 上下文自愈 ==== 后台标签若曾丢上下文，切回前台瞬间自动恢复 WebGL 并重算列宽
+      if (!s.webgl && s._webglNeedsRecover) this.recoverWebgl(s);
       this.fitActive();
       setTimeout(() => s.xterm.focus(), 0);
       // 延迟刷新标题（避开双击窗口：双击的第二下若撞上 renderTabs 重建会丢 dblclick 事件）
@@ -4651,7 +4656,13 @@ const term = {
     if (i < 0) return;
     const s = this.sessions[i];
     try { window.fanboxPty.kill(id); } catch { /* */ }
+    // ==== 二开: WebGL 上下文零泄漏 ==== dispose 前抓取 gl，xterm 销毁后立刻调 loseContext 归还 Chromium 16 槽位上限
+    const gl = s.webgl && s.webgl._renderer && s.webgl._renderer._gl;
+    s.webgl = null;
+    s._webglNeedsRecover = false;
+    if (s._webglRecoverT) { clearTimeout(s._webglRecoverT); s._webglRecoverT = null; }
     try { s.xterm.dispose(); } catch { /* */ }
+    this.releaseGl(gl);
     s.host.remove();
     this.sessions.splice(i, 1);
     updateWatches(); // 该终端的项目目录不再需要监听
@@ -4690,26 +4701,90 @@ const term = {
       requestAnimationFrame(() => this.recycleWebgl()); // 事件在绘制途中同步发出，等这帧画完再动手
     });
   },
-  // 真重建：所有标签的 WebGL 插件先全部销毁、再全部重装。图集按引用计数存活，
+  // ==== 二开: WebGL 上下文零泄漏管理与丢失自愈 ====
+  // @xterm/addon-webgl 的 dispose() 只移出 DOM、不调 WEBGL_lose_context.loseContext()，
+  // 长期开关/重建 tab 会攒满 Chromium 每页 16 个上下文上限并按 FIFO 踢掉最老的活标签，
+  // 使其永久退化为 DOM 渲染器（中文标点 letter-spacing 错位 + 鼠标选区漂移）。
+  webglEnabled() {
+    try { return !window.__noWebgl && !!window.WebglAddon && localStorage.getItem('fanbox.noWebgl') !== '1'; }
+    catch { return !window.__noWebgl && !!window.WebglAddon; }
+  },
+  releaseGl(gl) {
+    try {
+      if (gl && !gl.isContextLost()) {
+        const ext = gl.getExtension('WEBGL_lose_context');
+        if (ext) ext.loseContext();
+      }
+    } catch { /* */ }
+  },
+  disposeWebgl(wg) {
+    if (!wg) return;
+    const gl = wg._renderer && wg._renderer._gl;
+    try { wg.dispose(); } catch { /* */ }
+    this.releaseGl(gl);
+  },
+  mountWebgl(s) {
+    if (!s || !s.xterm || !this.webglEnabled()) return false;
+    if (s.webgl) { this.disposeWebgl(s.webgl); s.webgl = null; }
+    if (s._webglRecoverT) { clearTimeout(s._webglRecoverT); s._webglRecoverT = null; }
+    let wg = null;
+    try {
+      const Wg = window.WebglAddon.WebglAddon || window.WebglAddon;
+      wg = new Wg();
+      wg.onContextLoss(() => {
+        if (s.webgl !== wg) return;
+        this.disposeWebgl(wg);
+        s.webgl = null;
+        if (!this.webglEnabled() || !this.sessions.includes(s)) return;
+        s._webglNeedsRecover = true;
+        const now = Date.now();
+        s._webglLossTimes = (s._webglLossTimes || []).filter((t) => now - t < 60000);
+        s._webglLossTimes.push(now);
+        // 60s 内连续丢失 ≥3 次停止定时重试（防 GPU 异常死循环；60s 后切回或手动开关仍可恢复）
+        if (s._webglLossTimes.length >= 3) return;
+        if (s.host && s.host.classList.contains('show')) {
+          if (s._webglRecoverT) clearTimeout(s._webglRecoverT);
+          s._webglRecoverT = setTimeout(() => { s._webglRecoverT = null; this.recoverWebgl(s); }, 800);
+        }
+      });
+      s.xterm.loadAddon(wg);
+      s.webgl = wg;
+      s._webglNeedsRecover = false;
+      this.watchAtlas(wg);
+      return true;
+    } catch {
+      this.disposeWebgl(wg);
+      s.webgl = null;
+      return false;
+    }
+  },
+  recoverWebgl(s) {
+    if (!s || !s.xterm || s.webgl || !this.webglEnabled() || !this.sessions.includes(s)) return false;
+    const now = Date.now();
+    const recent = (s._webglLossTimes || []).filter((t) => now - t < 60000);
+    s._webglLossTimes = recent;
+    if (recent.length >= 3) return false;
+    if (!this.mountWebgl(s)) return false;
+    if (s.fit && s.host && s.host.classList.contains('show')) {
+      requestAnimationFrame(() => {
+        try { s.fit.fit(); } catch { /* */ }
+        try { s.xterm.refresh(0, Math.max(0, s.xterm.rows - 1)); } catch { /* */ }
+      });
+    }
+    return true;
+  },
+  // 真重建：所有标签的 WebGL 插件先全部销毁（并显式归还 GL 上下文）、再全部重装。图集按引用计数存活，
   // 边销毁边重装会让新插件捡回那张退化的旧图集，必须两趟分开走
   recycleWebgl() {
     this._atlasRecycling = false;
     this._atlasPages = 0;
     this._atlasSeen = new WeakSet();
     this._atlasAt = Date.now();
-    const Wg = (!window.__noWebgl && window.WebglAddon) ? (window.WebglAddon.WebglAddon || window.WebglAddon) : null;
-    const wants = this.sessions.filter((s) => s.webgl);
-    wants.forEach((s) => { try { s.webgl.dispose(); } catch { /* */ } s.webgl = null; });
-    if (!Wg) return; // 环境没了 WebGL 就顺势落回 DOM renderer
-    wants.forEach((s) => {
-      try {
-        const wg = new Wg();
-        wg.onContextLoss(() => { try { wg.dispose(); } catch { /* */ } if (s.webgl === wg) s.webgl = null; });
-        s.xterm.loadAddon(wg);
-        s.webgl = wg;
-        this.watchAtlas(wg);
-      } catch { /* 单个失败回退 DOM，不拦其他 */ }
-    });
+    const wants = this.sessions.filter((s) => s.webgl || s._webglNeedsRecover);
+    wants.forEach((s) => { this.disposeWebgl(s.webgl); s.webgl = null; });
+    if (!this.webglEnabled()) return; // 环境没了 WebGL 就顺势落回 DOM renderer
+    wants.forEach((s) => { this.mountWebgl(s); });
+    this.fitActive();
   },
   // 兼容渲染模式：关 WebGL 改用 DOM renderer（无字形图集，从机制上杜绝中文乱码；大输出略慢）。
   // 对所有已开标签立即生效；选择存 localStorage，新标签在创建处同样遵守
@@ -4717,17 +4792,17 @@ const term = {
     try { if (on) localStorage.removeItem('fanbox.noWebgl'); else localStorage.setItem('fanbox.noWebgl', '1'); } catch { /* */ }
     this.sessions.forEach((s) => {
       try {
-        if (!on && s.webgl) { s.webgl.dispose(); s.webgl = null; }
-        else if (on && !s.webgl && !window.__noWebgl && window.WebglAddon) {
-          const Wg = window.WebglAddon.WebglAddon || window.WebglAddon;
-          const wg = new Wg();
-          wg.onContextLoss(() => { try { wg.dispose(); } catch { /* */ } if (s.webgl === wg) s.webgl = null; });
-          s.xterm.loadAddon(wg);
-          s.webgl = wg;
-          this.watchAtlas(wg);
+        if (s._webglRecoverT) { clearTimeout(s._webglRecoverT); s._webglRecoverT = null; }
+        if (!on) {
+          s._webglNeedsRecover = false;
+          if (s.webgl) { this.disposeWebgl(s.webgl); s.webgl = null; }
+        } else if (!s.webgl) {
+          s._webglLossTimes = [];
+          this.mountWebgl(s);
         }
       } catch { /* 单个会话失败不拦其他 */ }
     });
+    this.fitActive();
   },
   // 字体缩放：⌘+/⌘- 调整字号，⌘0 重置为设置面板配置的基准字号
   adjustFont(sess, delta) {
@@ -5098,17 +5173,10 @@ const term = {
     s.host.classList.toggle('is-agy', isComfort);
     try {
       s.xterm.options.lineHeight = isComfort ? 1.42 : 1.2;
-      if (s.webgl) {
-        try { s.webgl.dispose(); } catch { /* */ }
+      if (s.webgl || s._webglNeedsRecover) {
+        this.disposeWebgl(s.webgl);
         s.webgl = null;
-        if (!window.__noWebgl && window.WebglAddon && localStorage.getItem('fanbox.noWebgl') !== '1') {
-          const Wg = window.WebglAddon.WebglAddon || window.WebglAddon;
-          const wg = new Wg();
-          wg.onContextLoss(() => { try { wg.dispose(); } catch { /* */ } if (s.webgl === wg) s.webgl = null; });
-          s.xterm.loadAddon(wg);
-          s.webgl = wg;
-          this.watchAtlas(wg);
-        }
+        this.mountWebgl(s);
       }
     } catch { /* */ }
     if (s.fit && s.host.classList.contains('show')) {
