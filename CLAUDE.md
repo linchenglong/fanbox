@@ -27,7 +27,7 @@ grep -an "==== 二开" server.js public/app.js public/style.css electron/main.js
 | 按 tab 隔离的终端右侧文件预览 | `/api/locate`（附带单文件 `entry`） | `cockpitPreview`（`s.cockpitFile` 随 `term.activate` 切换、关闭即清 `#preview-body`）、`mdHtml`（DOMPurify 消毒并禁 `<style>`/`<link>`）、`#term-body` 右侧挂载 `#preview`、`openTermPath`（含 `file://` 与 `:line` 跳行） |
 | Office 三件套原地预览 | `/api/office`（OOXML `zlib` 直解 + LibreOffice PDF 缓存 + `textutil`/`xlrd` 兜底） | `renderOfficePreview`（Excel 多 Sheet 表 / Word 富文本含图 / PPT 原版 PDF·卡片流） |
 | 原模型记忆续接 / 重启自动恢复 tab | `parseClaudeSession` & `agyConvMeta` & `listDevinSessions` + `readDefaultAgentModels`（默认模型置空 `resumeModel`） | `buildSessionResumeCmd`（仅非默认模型拼 `--model '...'`，默认模型走裸续接）、`persistTabs`/`restore` |
-| 侧栏三引擎 session 列表 | `/api/agent-sessions`（Claude jsonl + Agy SQLite + Devin SQLite）、`/api/session-name` | app.js `loadAgentProjects`/`sessLi`/`openSession`、引擎图标 `.sess-agent-ic` |
+| 侧栏三引擎 session 列表 | `/api/agent-sessions`（Claude jsonl + Agy SQLite + Devin SQLite）、`/api/session-name` | app.js `loadAgentProjects`/`sessLi`/`openSession`（项目树默认全部收起 `sessUI.expanded`）、引擎图标 `.sess-agent-ic` |
 | 四态状态圆点（侧栏+tab 同源） | `decideSessionStatus`（Claude）/ `decideAgySessionStatus`（Agy）/ `decideDevinSessionStatus`（Devin） | `SESS_STATUS`、`.sess-dot.st-*`、`.tab-dot.st-*` |
 | open 探活 / 防双开 | `liveClaudeSessionIds`、`liveAgySessions`、`liveDevinSessions`（`session_locks`）、`/api/session-host` | `refreshSessionOpenState`、`openSession` 三级判定 |
 | tab 会话名标题 / 引擎标 / 置顶 | — | `syncSessTabTitles`、`.tab-agent-ic`、`adoptByHost`（反向认领）、`togglePinSession`（⋯ 菜单） |

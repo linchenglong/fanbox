@@ -2149,7 +2149,7 @@ const sessUI = {
   devinNewCmd: 'devin',
   projects: [],
   showAll: new Set(),    // 点过「还有 N 个」的项目
-  collapsed: new Set(),  // 收起了整个会话列表的项目
+  expanded: new Set(),   // 手动展开了会话列表的项目（重启默认全部收起）
   MAX: 5,                // 默认最多露出的 session 数
   // 置顶集合存 localStorage（不走服务端 config：改动即刷新生效，无需重启 App）
   pinned: new Set(JSON.parse(localStorage.getItem('fb_sess_pinned') || '[]')),
@@ -2239,14 +2239,14 @@ function renderSessionNav() {
     const li = document.createElement('li');
     li.className = 'proj-li';
     li.dataset.path = pj.path;
-    const collapsed = sessUI.collapsed.has(pj.path);
+    const collapsed = !sessUI.expanded.has(pj.path);
     const twirl = document.createElement('span');
     twirl.className = 'twirl';
     twirl.textContent = collapsed ? '▸' : '▾';
     twirl.title = collapsed ? '展开会话列表' : '收起会话列表';
     twirl.onclick = (ev) => {
       ev.stopPropagation();
-      if (collapsed) sessUI.collapsed.delete(pj.path); else sessUI.collapsed.add(pj.path);
+      if (collapsed) sessUI.expanded.add(pj.path); else sessUI.expanded.delete(pj.path);
       renderSessionNav();
       refreshSessionOpenState();
     };
