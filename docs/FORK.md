@@ -21,7 +21,7 @@
 
 ### 2. 侧栏 session 列表（200ac96, be451d9, 88251b0）
 
-- 「AGENT 项目」区块改为两级：项目行（右侧 session 数 + hover ＋ 开新会话）→ Claude session 列表（最后活跃降序，默认露 5 条可展开）
+- 「AGENT 项目」区块改为两级：项目行（右侧 session 数 + hover ＋ 开新会话）→ 会话列表（最后活跃降序，默认露 5 条可展开）；**启动/重启默认全部收起**（`sessUI.expanded` 仅记录本次会话手动点 `▸` 展开的项目）
 - 数据：`GET /api/agent-sessions`——复用上游 `agentProjects()`（项目发现）+ `parseClaudeSession()`（单文件解析，size+mtime 缓存），只聚合 Claude 会话
 - 点击 session：已开 tab → 切换；未开 → 项目目录新开 tab 自动跑续接命令
 - 命令模板可配（`~/.fanbox/config.json`）：`sessionResumeCmd` 默认 `claudex -r {id}`，`sessionNewCmd` 默认 `claudex`
