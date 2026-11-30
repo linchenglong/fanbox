@@ -7,7 +7,7 @@
 ## 与上游共存的约定
 
 - 所有二开代码块用 `==== 二开` 注释围起（`grep -an "==== 二开" server.js public/app.js public/style.css electron/main.js electron/preload.js electron/wechat/env.js` 六个文件全量认领；**必须 `-a`**——`public/app.js` 有 7 个上游遗留的 NUL 字节，不带会被当二进制跳过）
-- 上游冲突面实测（2026-11-23，干跑合并上游 2.17.1，落后 43 个提交）：只有 `public/app.js`、`public/style.css`、`package-lock.json` 冲突，`server.js`/`electron/main.js`/`electron/preload.js`/`public/index.html`/`public/i18n-dict.js` 全部自动合并。干跑命令：`git merge-tree --write-tree --name-only master upstream/master`
+- 上游冲突面实测（2026-11-30，干跑合并上游 2.22.0，落后 57 个提交）：`public/app.js`、`public/style.css`、`electron/main.js`、`package-lock.json` 与 `public/assets/agents/agy.svg`（add/add，上游也新增了同名图标）有冲突，`server.js`/`electron/preload.js`/`public/index.html`/`public/i18n-dict.js` 全部自动合并。干跑命令：`git merge-tree --write-tree --name-only master upstream/master`
 - 文件区/预览等上游功能**隐藏不删**（`display:none`），代码照常运行——换取 merge 上游时的最小冲突面
 - 控制台 `fbCockpit(false)` 随时切回上游原版三栏布局
 
@@ -168,14 +168,14 @@
   - **滚轮翻历史**仍走 `wheel` 捕获器合成 SGR 滚轮上报发给 `tmux`，并顺手清掉翻屏前的旧选区防残影
   - `applyAgentStyle` 同步维护 `.is-devin` 类，`style.css` 将 `.xterm-instance.is-devin .xterm.enable-mouse-events` 的光标从死箭头恢复为文本 I 型光标
 
-### 22. v1.6.3 终端 OSC 8 超链接接管与空白窗外部跳转兜底（f8f1314）
+### 22. v1.6.3 / v1.6.4 终端 OSC 8 超链接接管、空白窗兜底与右键链接菜单（f8f1314, 36db849）
 
 - **根因**：xterm 内置 `OscLinkProvider` 优先级高于 FanBox 的 `registerLinkProvider`，未配置 `linkHandler` 时遇到 Antigravity/Devin 输出的 OSC 8 超链接会走 `defaultActivate`——先弹 `confirm` 警告框，确认后调用无参 `window.open()`（Electron `setWindowOpenHandler` 收到 `about:blank` 放行开新窗，随后 `newWindow.location.href = uri` 直接在应用内打开网页而非系统默认浏览器）
 - **前端接管（`term.oscLinkHandler(id)`）**：实时终端 `newTab`（`allowNonHttpProtocols: true`）与回放终端 `buildTerm`（仅放行 `http`/`https`）统一配置 `linkHandler`；`http:`/`https:` 直接 `window.open(u, '_blank', 'noopener')` 走 `shell.openExternal` 唤起系统默认浏览器，实时标签的 `file://` 经 `new URL` 清洗宿主机名及非 `#L` 片段后交给 `openTermPath` 在右侧预览，其余协议一律拦截
 - **主进程兜底（`electron/main.js`）**：`setWindowOpenHandler` 正则补 `/i`，并新增 `did-create-window` 监听子窗口 `will-navigate`——若空白新窗试图跳向 `http(s)://`，立即拦截转 `shell.openExternal` 并关闭子窗口
-- **右键不误开链接 + 右键复制路径/链接**：xterm `Linkifier._handleMouseUp` 不区分鼠标键，`oscLinkHandler` 与 `registerLinkProvider` 的 `activate` 统一加 `ev.button !== 0` 门禁（仅左键打开预览/浏览器），并通过 `hover`/`leave` 记录 `sess._hoverLink`，在终端 `contextmenu` 右键菜单中直接提供「复制路径」（自动解码 `file://` 并去行号片段）或「复制链接」
+- **右键不误开链接 + 右键复制路径/链接（v1.6.4，`36db849`）**：xterm `Linkifier._handleMouseUp` 不区分鼠标键，`oscLinkHandler` 与 `registerLinkProvider` 的 `activate` 统一加 `ev.button !== 0` 门禁（仅左键打开预览/浏览器），并通过 `hover`/`leave` 记录 `sess._hoverLink`，在终端 `contextmenu` 右键菜单中直接提供「复制路径」（自动解码 `file://` 并去行号片段）或「复制链接」
 
-### 23. v1.6.5 WebGL 上下文零泄漏管理与丢失自愈
+### 23. v1.6.5 WebGL 上下文零泄漏管理与丢失自愈（e3309cf）
 
 - **根因**：`@xterm/addon-webgl` 的 `dispose()` 只把 `<canvas>` 移出 DOM，**从不调用 `gl.getExtension('WEBGL_lose_context')?.loseContext()`**。长期开关标签页、`agy`/`devin` 切 1.42 行高二次建 WebGL、`recycleWebgl()` 图集满 12 页全员重建，会持续攒满 Chromium 单页 **16 个活跃 WebGL 上下文**硬上限；触发后 Chromium 按 FIFO 强杀最老活标签的 WebGL 上下文，原 `onContextLoss` 回调只做 `wg.dispose(); s.webgl = null`，导致老窗口永久退化为 DOM 渲染器（中文标点被强塞 `letter-spacing: 12.32px` 撑宽漂移，鼠标选区按死板网格算导致文字与高亮框严重错位，而新窗口因排在队尾始终正常）
 - **四层根治**：
@@ -183,7 +183,7 @@
   2. **建新标签一步到位给对行高**：`openSession`/`launchNewSession`/`term.restore`/`launchAgent` 透传 `agentHint` 给 `openInDir`/`newTab`，`agy`/`devin` 标签第 0 帧即以 `lineHeight: 1.42` + `.is-agy`/`.is-devin` 单次创建 WebGL，消除「1.2 建一次 + `applyAgentStyle` 拆了按 1.42 再建一次」的双倍消耗
   3. **上下文丢失自动自愈（`mountWebgl` / `recoverWebgl`）**：`onContextLoss` 不再永久置空锁死 DOM 模式——前台标签 800ms 后自动重装 WebGL 并 `fit()` 重算列宽，后台标签打标 `_webglNeedsRecover` 待 `activate()` 切回前台时瞬间自愈（60s 内连续丢失 ≥3 次熔断定时重试防 GPU 异常死循环）
   4. **防探活抖动误拆样式**：`checkSessionTabsAlive` 增加 `_busy` 防重入锁（消除 15s/20s 双定时器撞车）并要求连续 2 次探测 `!h.open` 才摘标；`server.js` `liveAgySessions`/`liveDevinSessions` 在 `pgrep`/`lsof` 超时（`err.killed`）时保留上次缓存，不误判全员下线
-- **实测验证**：在运行中 Electron 实例（CDP 9223）隔离压测连续 30 轮 `WebglAddon` 创建+`disposeWebgl`（近 2× Chromium 16 上限），`30/30` 释放且 **0 条** WebGL 告警、活标签零受影响；模拟 `loseContext()` 端到端验证 3s `onContextLoss` + 800ms `recoverWebgl` 自动恢复新 WebGL 上下文且 `glLost=false`
+- **实测验证（2026-11-30）**：在运行中 Electron 实例（CDP 9223）隔离压测连续 30 轮 `WebglAddon` 创建+`disposeWebgl`（近 2× Chromium 16 上限），`30/30` 释放且 **0 条** WebGL 告警、活标签零受影响；模拟 `loseContext()` 端到端验证 3s `onContextLoss` + 800ms `recoverWebgl` 自动恢复新 WebGL 上下文且 `glLost=false`
 
 ## 已知限制
 
