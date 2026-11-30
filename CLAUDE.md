@@ -24,7 +24,7 @@ grep -an "==== 二开" server.js public/app.js public/style.css electron/main.js
 | 功能 | 服务端 | 前端 |
 |---|---|---|
 | cockpit 布局（隐藏文件区） | — | app.js `applyCockpit`/`fbCockpit`，style.css `#app.cockpit` |
-| 按 tab 隔离的终端右侧文件预览 | `/api/locate`（附带单文件 `entry`） | `cockpitPreview`（`s.cockpitFile` 随 `term.activate` 切换）、`#term-body` 右侧挂载 `#preview`、`openTermPath`（含 `file://` 与 `:line` 跳行） |
+| 按 tab 隔离的终端右侧文件预览 | `/api/locate`（附带单文件 `entry`） | `cockpitPreview`（`s.cockpitFile` 随 `term.activate` 切换、关闭即清 `#preview-body`）、`mdHtml`（DOMPurify 消毒并禁 `<style>`/`<link>`）、`#term-body` 右侧挂载 `#preview`、`openTermPath`（含 `file://` 与 `:line` 跳行） |
 | Office 三件套原地预览 | `/api/office`（OOXML `zlib` 直解 + LibreOffice PDF 缓存 + `textutil`/`xlrd` 兜底） | `renderOfficePreview`（Excel 多 Sheet 表 / Word 富文本含图 / PPT 原版 PDF·卡片流） |
 | 原模型记忆续接 / 重启自动恢复 tab | `parseClaudeSession` & `agyConvMeta` & `listDevinSessions` + `readDefaultAgentModels`（默认模型置空 `resumeModel`） | `buildSessionResumeCmd`（仅非默认模型拼 `--model '...'`，默认模型走裸续接）、`persistTabs`/`restore` |
 | 侧栏三引擎 session 列表 | `/api/agent-sessions`（Claude jsonl + Agy SQLite + Devin SQLite）、`/api/session-name` | app.js `loadAgentProjects`/`sessLi`/`openSession`、引擎图标 `.sess-agent-ic` |
