@@ -35,7 +35,7 @@ grep -an "==== 二开" server.js public/app.js public/style.css electron/main.js
 | 输入框 ↑/↓ 边界移动 & 点击落光标 | — | app.js `locateInputBox`/`arrowBoundary`/`bindInputClick`（三引擎 `❯`/`❭`/`>` + 顶底边框夹持 + 剔除暗灰 Placeholder + 点击闭环定位） |
 | Devin 鼠标点击/划词保护 | — | app.js `isDevinMouseGuard`/`bindDevinMouseGuard` + style.css `.is-devin`（拦截 tmux `mouse on` 吞点击与松手弹回输入框，保留滚轮翻页） |
 | 蓝莓皮肤 Adeberry | — | `[data-theme="adeberry"]`（色值源自 Warp 官方） |
-| 终端字体/垫图/滚速 / agy·devin 专版优化 | — | `term.setFont`/`term.setBg`、滚轮接管、`term.applyAgentStyle` + `.is-agy`（仅 `agy`/`devin` 行高 1.42 + 垫图柔暗） |
+| 终端字体/垫图/滚速 / agy·devin 专版优化 / WebGL 零泄漏自愈 | `liveAgySessions`/`liveDevinSessions` 超时保缓存 | `term.setFont`/`term.setBg`、滚轮接管、`term.applyAgentStyle` + `.is-agy`、`disposeWebgl`/`mountWebgl`/`recoverWebgl`（显式 `WEBGL_lose_context` + 丢失自愈） |
 | tab 拖拽排序 | — | renderTabs 内 HTML5 drag（x-fanbox-tab 类型隔离文件投喂） |
 | 选图对话框桥 | electron `ui:pick-image` | `window.fanboxUi.pickImage` |
 
@@ -57,6 +57,7 @@ grep -an "==== 二开" server.js public/app.js public/style.css electron/main.js
 - **子进程的 `TERM_PROGRAM` 必须改写成 `fanbox`**（`pty:spawn` 与 `electron/wechat/env.js` 两个出口已做，新增子进程出口要照做）：从 Terminal.app 启动时它是 `Apple_Terminal`，claude 据此发通知前跑 `osascript tell application "Terminal"`，Terminal 没运行就被拉起 → 空终端随机弹出
 - **项目身份读会话文件头的 `cwd`，别信 `~/.claude/projects/` 的目录名**：目录名把每个汉字/符号压成 `-`（`BAA定位`/`BAA记忆` 同目录），按目录取 cwd 会吞项目、串会话。用 `sessionFileCwd(fp)`（`agentProjects`/`agentSessions` 已用；`projectMemory` 还没，见 FORK.md 已知限制）
 - **Devin 终端看到的 `alternate` + `mouseTrackingMode:'drag'` 来自外层 `tmux` 而非 Devin CLI**：`~/bin/devin` 为渲染底部状态栏套了 `tmux -L devin`（`set -g mouse on`），Devin 自身 `alt=0 / m_*=0`。`bindDevinMouseGuard` 把点击/划词/右键收归 xterm 原生选择，仅保留 `wheel` 走 SGR 上报给 `tmux` 翻历史——改鼠标/滚轮逻辑时勿拆断这条分工
+- **销毁 xterm `WebglAddon` 必须走 `term.disposeWebgl` / `term.releaseGl`**：`@xterm/addon-webgl` 的 `dispose()` 不调 `WEBGL_lose_context.loseContext()`，裸调会持续泄漏 Chromium 单页 16 个 WebGL 上下文名额并触发 FIFO 踢掉最老活标签，导致其永久退化为 DOM 渲染器（标点裂宽 + 选区错位）
 
 ## 验证习惯
 
