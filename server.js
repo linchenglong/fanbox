@@ -930,16 +930,20 @@ async function liveAgySessions(force = false) {
   if (!force && Date.now() - liveAgyCache.at < 5000) return liveAgyCache.map;
   const pids = await new Promise((resolve) => {
     execFile('pgrep', ['-x', 'agy'], { timeout: 2000 }, (err, out) => {
+      if (err && err.killed) { resolve(null); return; }
       resolve(String(out || '').split('\n').map((s) => Number(s.trim())).filter(Boolean));
     });
   });
+  if (pids === null) return liveAgyCache.map;
   const map = new Map();
   if (pids.length) {
     const out = await new Promise((resolve) => {
       execFile('/usr/sbin/lsof', ['-nP', '-a', '-p', pids.join(','), '-F', 'pn'], { timeout: 3000 }, (err, stdout) => {
+        if (err && err.killed) { resolve(null); return; }
         resolve(String(stdout || ''));
       });
     });
+    if (out === null) return liveAgyCache.map;
     let curPid = 0;
     for (const line of out.split('\n')) {
       if (line.startsWith('p')) curPid = Number(line.slice(1)) || 0;
@@ -1065,16 +1069,20 @@ async function liveDevinSessions(force = false) {
   if (!force && Date.now() - liveDevinCache.at < 5000) return liveDevinCache.map;
   const pids = await new Promise((resolve) => {
     execFile('pgrep', ['-x', 'devin'], { timeout: 2000 }, (err, out) => {
+      if (err && err.killed) { resolve(null); return; }
       resolve(String(out || '').split('\n').map((s) => Number(s.trim())).filter(Boolean));
     });
   });
+  if (pids === null) return liveDevinCache.map;
   const map = new Map();
   if (pids.length) {
     const out = await new Promise((resolve) => {
       execFile('/usr/sbin/lsof', ['-nP', '-a', '-p', pids.join(','), '-F', 'pn'], { timeout: 3000 }, (err, stdout) => {
+        if (err && err.killed) { resolve(null); return; }
         resolve(String(stdout || ''));
       });
     });
+    if (out === null) return liveDevinCache.map;
     let curPid = 0;
     for (const line of out.split('\n')) {
       if (line.startsWith('p')) curPid = Number(line.slice(1)) || 0;

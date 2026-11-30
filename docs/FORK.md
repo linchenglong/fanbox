@@ -175,6 +175,16 @@
 - **主进程兜底（`electron/main.js`）**：`setWindowOpenHandler` 正则补 `/i`，并新增 `did-create-window` 监听子窗口 `will-navigate`——若空白新窗试图跳向 `http(s)://`，立即拦截转 `shell.openExternal` 并关闭子窗口
 - **右键不误开链接 + 右键复制路径/链接**：xterm `Linkifier._handleMouseUp` 不区分鼠标键，`oscLinkHandler` 与 `registerLinkProvider` 的 `activate` 统一加 `ev.button !== 0` 门禁（仅左键打开预览/浏览器），并通过 `hover`/`leave` 记录 `sess._hoverLink`，在终端 `contextmenu` 右键菜单中直接提供「复制路径」（自动解码 `file://` 并去行号片段）或「复制链接」
 
+### 23. v1.6.5 WebGL 上下文零泄漏管理与丢失自愈
+
+- **根因**：`@xterm/addon-webgl` 的 `dispose()` 只把 `<canvas>` 移出 DOM，**从不调用 `gl.getExtension('WEBGL_lose_context')?.loseContext()`**。长期开关标签页、`agy`/`devin` 切 1.42 行高二次建 WebGL、`recycleWebgl()` 图集满 12 页全员重建，会持续攒满 Chromium 单页 **16 个活跃 WebGL 上下文**硬上限；触发后 Chromium 按 FIFO 强杀最老活标签的 WebGL 上下文，原 `onContextLoss` 回调只做 `wg.dispose(); s.webgl = null`，导致老窗口永久退化为 DOM 渲染器（中文标点被强塞 `letter-spacing: 12.32px` 撑宽漂移，鼠标选区按死板网格算导致文字与高亮框严重错位，而新窗口因排在队尾始终正常）
+- **四层根治**：
+  1. **显式归还 WebGL 槽位（`releaseGl` / `disposeWebgl`）**：所有 WebGL 销毁出口（`closeTab`、`recycleWebgl`、`setWebgl`、`applyAgentStyle`、`onContextLoss` 以及录像回放 `player.teardownTerm`）在 dispose 后统一调用 `WEBGL_lose_context.loseContext()` 立即归还 Chromium 上下文名额；`recycleWebgl` 坚持先全员销毁归还、再全员重装，峰值占用减半
+  2. **建新标签一步到位给对行高**：`openSession`/`launchNewSession`/`term.restore`/`launchAgent` 透传 `agentHint` 给 `openInDir`/`newTab`，`agy`/`devin` 标签第 0 帧即以 `lineHeight: 1.42` + `.is-agy`/`.is-devin` 单次创建 WebGL，消除「1.2 建一次 + `applyAgentStyle` 拆了按 1.42 再建一次」的双倍消耗
+  3. **上下文丢失自动自愈（`mountWebgl` / `recoverWebgl`）**：`onContextLoss` 不再永久置空锁死 DOM 模式——前台标签 800ms 后自动重装 WebGL 并 `fit()` 重算列宽，后台标签打标 `_webglNeedsRecover` 待 `activate()` 切回前台时瞬间自愈（60s 内连续丢失 ≥3 次熔断定时重试防 GPU 异常死循环）
+  4. **防探活抖动误拆样式**：`checkSessionTabsAlive` 增加 `_busy` 防重入锁（消除 15s/20s 双定时器撞车）并要求连续 2 次探测 `!h.open` 才摘标；`server.js` `liveAgySessions`/`liveDevinSessions` 在 `pgrep`/`lsof` 超时（`err.killed`）时保留上次缓存，不误判全员下线
+- **实测验证**：在运行中 Electron 实例（CDP 9223）隔离压测连续 30 轮 `WebglAddon` 创建+`disposeWebgl`（近 2× Chromium 16 上限），`30/30` 释放且 **0 条** WebGL 告警、活标签零受影响；模拟 `loseContext()` 端到端验证 3s `onContextLoss` + 800ms `recoverWebgl` 自动恢复新 WebGL 上下文且 `glLost=false`
+
 ## 已知限制
 
 - xterm canvas 渲染与 CoreText 存在先天字形差异，字重 500 追回约九成观感
