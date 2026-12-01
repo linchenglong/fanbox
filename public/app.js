@@ -5446,15 +5446,17 @@ ${m.cwd}` : '');
 
       menu.appendChild(sub); // 挂在 #context-menu 下，外部点击 / Esc 自动一并清理
       moveRow.classList.add('sub-open');
+      // .context-menu 启用了 backdrop-filter（会创建新 containing block），用相对 menu 的坐标避免双倍偏移
+      const pr = menu.getBoundingClientRect();
       const mr = moveRow.getBoundingClientRect();
       const sw = sub.offsetWidth || 190;
       const sh = sub.offsetHeight || 160;
-      let left = mr.right + 2;
-      if (left + sw > window.innerWidth - 8) left = Math.max(8, mr.left - sw - 2);
-      let top = mr.top - 5;
-      if (top + sh > window.innerHeight - 8) top = Math.max(8, window.innerHeight - sh - 8);
-      sub.style.left = left + 'px';
-      sub.style.top = top + 'px';
+      let vLeft = pr.right + 2;
+      if (vLeft + sw > window.innerWidth - 8) vLeft = Math.max(8, pr.left - sw - 2);
+      let vTop = mr.top - 5;
+      if (vTop + sh > window.innerHeight - 8) vTop = Math.max(8, window.innerHeight - sh - 8);
+      sub.style.left = (vLeft - pr.left) + 'px';
+      sub.style.top = (vTop - pr.top) + 'px';
     };
     moveRow.addEventListener('mouseenter', renderSub);
     moveRow.addEventListener('mouseleave', scheduleHide);

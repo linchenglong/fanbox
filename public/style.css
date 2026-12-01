@@ -1628,7 +1628,7 @@ body:has(#preview-resizer.dragging) #preview { transition: none !important; }
 .ctx-sub-trigger { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .ctx-sub-trigger.sub-open { background: var(--bg-3); color: var(--text); }
 .ctx-arrow { font-size: 11px; opacity: 0.65; }
-.ctx-submenu { position: fixed; z-index: 72; min-width: 192px; max-width: 260px; }
+.ctx-submenu { position: absolute; z-index: 72; min-width: 192px; max-width: 260px; }
 .ctx-grp-item { display: flex; align-items: center; gap: 6px; padding: 6px 8px 6px 8px; }
 .ctx-grp-item.is-cur { color: var(--text); font-weight: 500; }
 .ctx-chk { width: 13px; flex: none; text-align: center; font-size: 11px; color: var(--accent); }
