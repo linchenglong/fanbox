@@ -7,7 +7,7 @@
 - `origin` = linchenglong/fanbox（自己的 fork，可推）；`upstream` = alchaincyf/fanbox（**push 已物理禁用**，只读）
 - 主干是 `master`（沿上游命名）。开发一律走分支（`feat/xxx`、`fix/xxx`）→ 合回 master → 推 origin
 - tag 规范：自己的交付 tag 带前缀 `<功能>-<期次>-v<SemVer>`（如 `cockpit-p1-v1.0.0`）；`base-<sha>` 是 fork 基线标记。裸 `vX.Y.Z` 全是上游的，不要动
-- 吃上游更新：`git fetch upstream && git merge upstream/master`，冲突集中在 `public/app.js` / `public/style.css` / `electron/main.js` / `public/assets/agents/agy.svg`（`package-lock.json` 冲突直接重新生成）
+- 吃上游更新：`git fetch upstream && git merge upstream/master`，冲突集中在 `public/app.js` / `public/style.css` / `public/index.html` / `electron/main.js` / `public/assets/agents/agy.svg`（`package-lock.json` 冲突直接重新生成）
 
 ## 二开代码标记（merge 时的救命索）
 
