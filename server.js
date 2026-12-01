@@ -862,45 +862,11 @@ const AGY_HOME = path.join(HOME, '.gemini', 'antigravity-cli');
 const AGY_SUM_DB = path.join(AGY_HOME, 'conversation_summaries.db');
 const AGY_CONV_DIR = path.join(AGY_HOME, 'conversations');
 const { fileURLToPath: agyFileUrlToPath } = require('url');
-let agySumCache = { sig: '', rows: [] };
+let agySumCache = { sig: '', rows: [], convSet: new Set() };
 let liveAgyCache = { at: 0, map: new Map() };
 const agyStepCache = new Map(); // convId -> { sig, stepStatus }
 
-async function sqliteDbSig(dbPath) {
-  let st;
-  try { st = await fsp.stat(dbPath); } catch { return ''; }
-  let wal = null;
-  try { wal = await fsp.stat(dbPath + '-wal'); } catch { /* 非 WAL 或已 checkpoint */ }
-  return `${st.size}:${st.mtimeMs}:${wal ? wal.size + ':' + wal.mtimeMs : 0}`;
-}
-
-function querySqliteJson(dbPath, sql) {
-  return new Promise((resolve, reject) => {
-    execFile('/usr/bin/sqlite3', ['-json', dbPath, sql], { timeout: 3000, maxBuffer: 8 * 1024 * 1024 }, (err, out) => {
-      if (err) return reject(err);
-      const s = String(out || '').trim();
-      if (!s) return resolve([]);
-      try { resolve(JSON.parse(s)); } catch (e) { reject(e); }
-    });
-  });
-}
-
-async function listAgySummaries() {
-  const sig = await sqliteDbSig(AGY_SUM_DB);
-  if (!sig) return [];
-  if (sig === agySumCache.sig) return agySumCache.rows;
-  const sql = `SELECT conversation_id, title, preview, step_count, last_modified_time, workspace_uris, status, not_fully_idle
-    FROM conversation_summaries WHERE nesting_depth = 0 AND parent_conversation_id = ''
-    ORDER BY last_modified_time DESC LIMIT 500;`;
-  let raw, convSet;
-  try {
-    const [rowsOut, dirNames] = await Promise.all([
-      querySqliteJson(AGY_SUM_DB, sql),
-      fsp.readdir(AGY_CONV_DIR).catch(() => []),
-    ]);
-    raw = rowsOut;
-    convSet = new Set(dirNames);
-  } catch { return agySumCache.rows; }
+function parseAgySummaryRows(raw, convSet) {
   const rows = [];
   for (const r of raw) {
     const id = String(r.conversation_id || '').trim();
@@ -922,8 +888,62 @@ async function listAgySummaries() {
       notFullyIdle: Number(r.not_fully_idle) === 1,
     });
   }
-  agySumCache = { sig, rows };
   return rows;
+}
+
+async function sqliteDbSig(dbPath) {
+  let st;
+  try { st = await fsp.stat(dbPath); } catch { return ''; }
+  let wal = null;
+  try { wal = await fsp.stat(dbPath + '-wal'); } catch { /* 非 WAL 或已 checkpoint */ }
+  return `${st.size}:${st.mtimeMs}:${wal ? wal.size + ':' + wal.mtimeMs : 0}`;
+}
+
+function querySqliteJson(dbPath, sql) {
+  return new Promise((resolve, reject) => {
+    execFile('/usr/bin/sqlite3', ['-json', dbPath, sql], { timeout: 3000, maxBuffer: 8 * 1024 * 1024 }, (err, out) => {
+      if (err) return reject(err);
+      const s = String(out || '').trim();
+      if (!s) return resolve([]);
+      try { resolve(JSON.parse(s)); } catch (e) { reject(e); }
+    });
+  });
+}
+
+async function listAgySummaries(extraIds = []) {
+  const sig = await sqliteDbSig(AGY_SUM_DB);
+  if (!sig) return [];
+  let baseRows = agySumCache.rows;
+  let convSet = agySumCache.convSet || new Set();
+  if (sig !== agySumCache.sig) {
+    // 排除子代理：invoke_subagent 有 nesting_depth>0/parent_conversation_id，run_workflow 子代理则仅带非空 agent_name（如 research/self）
+    const sql = `SELECT conversation_id, title, preview, step_count, last_modified_time, workspace_uris, status, not_fully_idle
+      FROM conversation_summaries WHERE nesting_depth = 0 AND parent_conversation_id = '' AND agent_name = ''
+      ORDER BY last_modified_time DESC LIMIT 500;`;
+    try {
+      const [rowsOut, dirNames] = await Promise.all([
+        querySqliteJson(AGY_SUM_DB, sql),
+        fsp.readdir(AGY_CONV_DIR).catch(() => []),
+      ]);
+      convSet = new Set(dirNames);
+      baseRows = parseAgySummaryRows(rowsOut, convSet);
+      agySumCache = { sig, rows: baseRows, convSet };
+    } catch { return agySumCache.rows; }
+  }
+  if (!extraIds || !extraIds.length) return baseRows;
+  // 保送当前正在运行的活会话（即使因大量历史会话挤出全局 LIMIT 500 也不丢）
+  const seen = new Set(baseRows.map((r) => r.id));
+  const missing = extraIds.filter((id) => typeof id === 'string' && !seen.has(id) && /^[0-9a-f-]{8,64}$/i.test(id));
+  if (!missing.length) return baseRows;
+  try {
+    const inList = missing.map((id) => `'${id}'`).join(',');
+    const extraSql = `SELECT conversation_id, title, preview, step_count, last_modified_time, workspace_uris, status, not_fully_idle
+      FROM conversation_summaries WHERE nesting_depth = 0 AND parent_conversation_id = '' AND agent_name = ''
+        AND conversation_id IN (${inList});`;
+    const extraOut = await querySqliteJson(AGY_SUM_DB, extraSql);
+    const extraRows = parseAgySummaryRows(extraOut, convSet);
+    return extraRows.length ? [...baseRows, ...extraRows] : baseRows;
+  } catch { return baseRows; }
 }
 
 async function liveAgySessions(force = false) {
@@ -1013,16 +1033,13 @@ const DEVIN_CFG_FILE = path.join(HOME, '.config', 'devin', 'config.json');
 let devinSessCache = { sig: '', rows: [] };
 let liveDevinCache = { at: 0, map: new Map() };
 
-async function listDevinSessions() {
-  const sig = await sqliteDbSig(DEVIN_SESS_DB);
-  if (!sig) return [];
-  if (sig === devinSessCache.sig) return devinSessCache.rows;
-  const sql = `WITH base AS (
+function buildDevinSessionsSql(whereExtra = '', tailClause = 'ORDER BY s.last_activity_at DESC LIMIT 500') {
+  return `WITH base AS (
       SELECT s.id, s.working_directory, s.model, s.created_at, s.last_activity_at, s.title, s.main_chain_id,
         (SELECT mn.row_id FROM message_nodes mn
           WHERE mn.session_id = s.id AND json_extract(mn.chat_message, '$.role') != 'system'
           ORDER BY mn.row_id DESC LIMIT 1) AS tail_rid
-      FROM sessions s WHERE s.hidden = 0 ORDER BY s.last_activity_at DESC LIMIT 500
+      FROM sessions s WHERE s.hidden = 0${whereExtra} ${tailClause}
     )
     SELECT b.id, b.working_directory, b.model, b.created_at, b.last_activity_at, b.main_chain_id,
       COALESCE(NULLIF(TRIM(b.title), ''),
@@ -1038,8 +1055,9 @@ async function listDevinSessions() {
       json_extract(tm.chat_message, '$.tool_calls[0].name') AS first_tool_name
     FROM base b
     LEFT JOIN message_nodes tm ON tm.row_id = b.tail_rid;`;
-  let raw;
-  try { raw = await querySqliteJson(DEVIN_SESS_DB, sql); } catch { return devinSessCache.rows; }
+}
+
+function parseDevinSessionRows(raw) {
   const rows = [];
   for (const r of raw) {
     const id = String(r.id || '').trim();
@@ -1061,8 +1079,30 @@ async function listDevinSessions() {
       firstToolName: String(r.first_tool_name || ''),
     });
   }
-  devinSessCache = { sig, rows };
   return rows;
+}
+
+async function listDevinSessions(extraIds = []) {
+  const sig = await sqliteDbSig(DEVIN_SESS_DB);
+  if (!sig) return [];
+  let baseRows = devinSessCache.rows;
+  if (sig !== devinSessCache.sig) {
+    try {
+      const raw = await querySqliteJson(DEVIN_SESS_DB, buildDevinSessionsSql());
+      baseRows = parseDevinSessionRows(raw);
+      devinSessCache = { sig, rows: baseRows };
+    } catch { return devinSessCache.rows; }
+  }
+  if (!extraIds || !extraIds.length) return baseRows;
+  const seen = new Set(baseRows.map((r) => r.id));
+  const missing = extraIds.filter((id) => typeof id === 'string' && !seen.has(id) && /^[a-z0-9_-]{4,80}$/i.test(id));
+  if (!missing.length) return baseRows;
+  try {
+    const inList = missing.map((id) => `'${id}'`).join(',');
+    const extraRaw = await querySqliteJson(DEVIN_SESS_DB, buildDevinSessionsSql(` AND s.id IN (${inList})`, ''));
+    const extraRows = parseDevinSessionRows(extraRaw);
+    return extraRows.length ? [...baseRows, ...extraRows] : baseRows;
+  } catch { return baseRows; }
 }
 
 async function liveDevinSessions(force = false) {
@@ -2984,9 +3024,20 @@ async function readDefaultAgentModels() {
 }
 
 async function agentSessions() {
-  const [projData, cfg, liveIds, agyLiveMap, agyRows, devinLiveMap, devinRows, defModels] = await Promise.all([
-    agentProjects(), readConfig(), liveClaudeSessionIds(), liveAgySessions(), listAgySummaries(), liveDevinSessions(), listDevinSessions(), readDefaultAgentModels(),
+  const [projData, cfg, liveIds, agyLiveMap, devinLiveMap, defModels] = await Promise.all([
+    agentProjects(), readConfig(), liveClaudeSessionIds(), liveAgySessions(), liveDevinSessions(), readDefaultAgentModels(),
   ]);
+  const [agyRows, devinRows] = await Promise.all([
+    listAgySummaries([...agyLiveMap.keys()]),
+    listDevinSessions([...devinLiveMap.keys()]),
+  ]);
+  // 截断时保送活会话：前 limit 条按最近活跃保留，排名超限但仍在运行的活会话一律追加不丢
+  const takeWithLive = (arr, limit, isLive) => {
+    if (arr.length <= limit) return arr;
+    const out = arr.slice(0, limit);
+    for (let i = limit; i < arr.length; i++) if (isLive(arr[i])) out.push(arr[i]);
+    return out;
+  };
   // 若会话所用模型与本机当前默认模型一致（含代理网关对 deepseek-v4 默认模型的无后缀别名），resumeModel 置空 → 走原旧方式裸跑续接命令
   const normBase = (x) => String(x || '').replace(/\[[^\]]*\]$/, '');
   const isSameModel = (a, b) => {
@@ -3011,8 +3062,22 @@ async function agentSessions() {
     if (!arr) { arr = []; devinByCwd.set(r.cwd, arr); }
     arr.push(r);
   }
+  const projList = [...(projData.projects || [])];
+  const knownCwds = new Set(projList.map((p) => p.path));
+  for (const r of agyRows) {
+    if (agyLiveMap.has(r.id) && !knownCwds.has(r.cwd)) {
+      knownCwds.add(r.cwd);
+      projList.push({ path: r.cwd, name: path.basename(r.cwd) || r.cwd, lastActive: r.lastT || 0 });
+    }
+  }
+  for (const r of devinRows) {
+    if (devinLiveMap.has(r.id) && !knownCwds.has(r.cwd)) {
+      knownCwds.add(r.cwd);
+      projList.push({ path: r.cwd, name: path.basename(r.cwd) || r.cwd, lastActive: r.lastT || 0 });
+    }
+  }
   const projects = [];
-  await Promise.all((projData.projects || []).map(async (pj) => {
+  await Promise.all(projList.map(async (pj) => {
     const sessions = [];
     // ① Claude Code 会话
     const dir = path.join(CLAUDE_PROJ, mungeClaudeDir(pj.path));
@@ -3030,7 +3095,7 @@ async function agentSessions() {
         } catch { /* */ }
       }));
       files.sort((a, b) => b.st.mtimeMs - a.st.mtimeMs);
-      for (const f of files.slice(0, 50)) {
+      for (const f of takeWithLive(files, 50, (x) => liveIds.has(path.basename(x.fp, '.jsonl')))) {
         try {
           const s = await parseClaudeSession(f.fp, f.st);
           // 空会话（无人打过字、也没标题）多半是探测/崩溃残留，列出来只添乱
@@ -3043,7 +3108,7 @@ async function agentSessions() {
       }
     }
     // ② Antigravity 会话
-    const agyList = (agyByCwd.get(pj.path) || []).slice(0, 50);
+    const agyList = takeWithLive(agyByCwd.get(pj.path) || [], 50, (r) => agyLiveMap.has(r.id));
     await Promise.all(agyList.map(async (r) => {
       try {
         const open = agyLiveMap.has(r.id);
@@ -3058,7 +3123,7 @@ async function agentSessions() {
       } catch { /* */ }
     }));
     // ③ Devin CLI 会话
-    const devinList = (devinByCwd.get(pj.path) || []).slice(0, 50);
+    const devinList = takeWithLive(devinByCwd.get(pj.path) || [], 50, (r) => devinLiveMap.has(r.id));
     for (const r of devinList) {
       const open = devinLiveMap.has(r.id);
       const status = open ? decideDevinSessionStatus(r, activeWindowMs, now) : null;
@@ -3071,7 +3136,7 @@ async function agentSessions() {
     }
     if (!sessions.length) return;
     sessions.sort((a, b) => b.lastT - a.lastT);
-    const trimmed = sessions.slice(0, 50);
+    const trimmed = takeWithLive(sessions, 50, (s) => s.open);
     projects.push({ path: pj.path, name: pj.name, lastActive: Math.max(pj.lastActive, trimmed[0].lastT || 0), sessions: trimmed });
   }));
   projects.sort((a, b) => b.lastActive - a.lastActive);

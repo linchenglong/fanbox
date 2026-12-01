@@ -204,6 +204,14 @@
   - **拖拽增强与持久化**：拖普通 tab 到分组 Tab 上松手 = 直接移入该组（`.tab-drop-into`）；拖分组 Tab 到其他位置 = 整组所有成员一起重排（`x-fanbox-tab-group` 隔离）；分组定义存 `localStorage` `fb_term_groups`，各 tab 归属 `gid` 随 `fb_term_tabs` 快照一并持久化与重启恢复；关闭组内活跃 tab 时优先切回同组相邻 tab
 - **实测验证（2026-12-01）**：在活 Electron 实例（CDP 9223）原汁原味注入新增 CSS 与 `term` 分组代码端到端验证：右键菜单 hover 展开二级子菜单（`默认` 无 `×`、自定义组带 `×`，实测几何 `gapX=3px, diffY=-4px` 紧贴主菜单）、2 个 tab 收拢为 1 个 `.term-group-tab`（13→12 项）、单击弹出 `#tab-group-pop`（视口内无裁剪）、点子项切换激活并更新 `组名 · 子tab名`、空组不占栏位、`fb_term_tabs` 持久化 `gid`/`groups`、删除分组释放全部 2 个成员回默认且零终端关闭，测试后完整恢复现场
 
+### 26. v1.7.2 过滤 agy workflow 子代理 & 活会话防截断保送
+
+- **根因**：① Antigravity `run_workflow` 派发的子代理（如批量评测）在 `conversation_summaries.db` 中 `nesting_depth = 0` 且 `parent_conversation_id = ''`，但带有非空 `agent_name`（`research` / `self` 等），逃过了原先过滤条件并瞬间占满单项目 50 条名额；② `/api/agent-sessions` 在全局 `LIMIT 500`（agy/devin）及单项目 `slice(0, 50)`（三引擎）截断时未保护运行中的活会话（`open = true`），导致排在 50 名外的活终端 tab 无法被前端 `adoptByHost` 认领，丢失会话名、引擎图标与状态灯、回退显示目录名
+- **改法（`server.js`）**：
+  1. **精准过滤 workflow 子代理**：`listAgySummaries` SQL 追加 `AND agent_name = ''`（全库实测主会话 100% 为空字符串，workflow 子代理 100% 非空）
+  2. **三引擎活会话两级保送**：`listAgySummaries(extraIds)` / `listDevinSessions(extraIds)` 支持把掉出全局 `LIMIT 500` 的活会话 ID 按白名单校验补查回来（若所属项目不在 `agentProjects` 中一并补入）；`agentSessions()` 引入 `takeWithLive(arr, 50, isLive)`，Claude / Agy / Devin 单引擎及合并截断均保证 `open = true` 的活会话永不被切掉
+- **实测验证（2026-12-01）**：用空转装置跑真实数据：`baa-skill-hub` 下 50 条 `research` 及全局 5 条 `self` 子代理全部清零（0 泄漏），原失联的 7 个 + 1 个活 `agy` 会话（8/8）全部回归且 `open = true`；内存极限压测把全局 `LIMIT 500` 压到 `LIMIT 3`、单项目 `50` 压到 `2`，全平台 17/17 活会话（agy + devin）零遗漏保送
+
 ## 已知限制
 
 - xterm canvas 渲染与 CoreText 存在先天字形差异，字重 500 追回约九成观感
