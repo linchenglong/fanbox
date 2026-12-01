@@ -36,13 +36,13 @@ grep -an "==== 二开" server.js public/app.js public/style.css electron/main.js
 | Devin 鼠标点击/划词保护 | — | app.js `isDevinMouseGuard`/`bindDevinMouseGuard` + style.css `.is-devin`（拦截 tmux `mouse on` 吞点击与松手弹回输入框，保留滚轮翻页） |
 | 蓝莓皮肤 Adeberry | — | `[data-theme="adeberry"]`（色值源自 Warp 官方） |
 | 终端字体/垫图/滚速 / agy·devin 专版优化 / WebGL 零泄漏自愈 | `liveAgySessions`/`liveDevinSessions` 超时保缓存 | `term.setFont`/`term.setBg`、滚轮接管、`term.applyAgentStyle` + `.is-agy`、`disposeWebgl`/`mountWebgl`/`recoverWebgl`（显式 `WEBGL_lose_context` + 丢失自愈） |
-| tab 拖拽排序 | — | renderTabs 内 HTML5 drag（x-fanbox-tab 类型隔离文件投喂） |
+| tab 拖拽排序与分组 | — | renderTabs 内 HTML5 drag（`x-fanbox-tab` 排序/拖入组、`x-fanbox-tab-group` 整组排序）、`openTabMenu`（右键 hover 二级「移动到组」）、`.term-group-tab` 收拢与聚合状态点、`#tab-group-pop` 单击下拉浮层 |
 | 选图对话框桥 | electron `ui:pick-image` | `window.fanboxUi.pickImage` |
 
 ## 配置键速查
 
 - `~/.fanbox/config.json`：`sessionResumeCmd`（默认 `claudex -r {id}`）、`sessionNewCmd`（默认 `claudex`）、`agyResumeCmd`（默认 `agy --conversation {id}`）、`agyNewCmd`（默认 `agy`）、`devinResumeCmd`（默认 `devin -r {id}`）、`devinNewCmd`（默认 `devin`）、`sessionNames`（改名 map）、`sessionActiveWindowMs`（running 活跃窗，默认 60000）
-- localStorage：`fb_cockpit`、`fb_cockpit_pvw`（终端右侧预览宽）、`fb_term_tabs`（含会话 ID/引擎/非默认模型/右侧文件的恢复快照）、`fb_term_font`（默认 PT Mono）、`fb_term_fontsize`（默认 18）、`fb_term_fontweight`（默认 500）、`fb_term_scroll`（滚速 1-15，默认 3）、`fb_term_bgimg`/`fb_term_bgmask`（垫图）、`fb_sess_pinned`（置顶）
+- localStorage：`fb_cockpit`、`fb_cockpit_pvw`（终端右侧预览宽）、`fb_term_tabs`（含会话 ID/引擎/非默认模型/右侧文件/分组归属的恢复快照）、`fb_term_groups`（自定义 Tab 分组定义）、`fb_term_font`（默认 PT Mono）、`fb_term_fontsize`（默认 18）、`fb_term_fontweight`（默认 500）、`fb_term_scroll`（滚速 1-15，默认 3）、`fb_term_bgimg`/`fb_term_bgmask`（垫图）、`fb_sess_pinned`（置顶）
 - 仓库外配套脚本（`~/bin/`）：`fanbox`（启停器，含 CDP 9223 + 清污染环境 + 修 spawn-helper）、`claudex`、`agy`（默认注入 `--dangerously-skip-permissions`）、`devin`（自适应内网代理 + 登录态兜底 + 默认注入 `--permission-mode dangerous --respect-workspace-trust false` + 交互会话外包 `tmux -L devin` 渲染 `~/.config/devin/statusline/tmux.conf` 状态栏）
 
 ## 踩坑警示（违反必翻车）

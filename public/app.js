@@ -3933,6 +3933,7 @@ const term = {
   persistTabs() {
     if (this._restoring) return;
     try {
+      this.loadGroups();
       localStorage.setItem('fb_term_tabs', JSON.stringify({
         tabs: this.sessions.map((s) => ({
           cwd: s.claudeProj || s.cwd || s.startDir || '',
@@ -3941,7 +3942,9 @@ const term = {
           model: (!s.dead && s.sessionModel) || '',
           title: (!s.dead && s.claudeSessionId && s.title) || '',
           file: s.cockpitFile ? { name: s.cockpitFile.name, path: s.cockpitFile.path, kind: s.cockpitFile.kind, isDir: false } : null,
+          gid: this.validGroupId(s.groupId),
         })),
+        groups: this.groups,
         active: this.sessions.findIndex((s) => s.id === this.active),
       }));
     } catch { /* */ }
@@ -3951,12 +3954,13 @@ const term = {
     this._restoring = true;
     let resumedAny = false;
     try {
+      this.loadGroups(saved && saved.groups);
       $('#terminal-panel').classList.remove('hidden');
       $('#terminal-resizer').classList.remove('hidden');
       this.applyDock();
       $('#btn-terminal').classList.add('active');
       for (const t of (saved.tabs || []).slice(0, 16)) {
-        const sess = await this.newTab(t.cwd || undefined, t.sid ? (t.agent || 'claude') : '');
+        const sess = await this.newTab(t.cwd || undefined, t.sid ? (t.agent || 'claude') : '', this.validGroupId(t.gid));
         if (!sess || sess.dead) continue;
         if (t.file && t.file.path) sess.cockpitFile = cockpitPreview.entryOf(t.file.path, t.file);
         if (t.sid) {
@@ -4289,7 +4293,7 @@ const term = {
       }
     } catch { /* 取不到就保持原标题 */ }
   },
-  async newTab(cwdOverride, agentHint) {
+  async newTab(cwdOverride, agentHint, groupId) {
     const startDir = cwdOverride || state.cwd;
     const id = 't' + (++this.seq);
     const isComfort = agentHint === 'agy' || agentHint === 'devin'; // ==== 二开: agy/devin 一步到位 1.42 行高，免二次建 WebGL ====
@@ -4364,7 +4368,7 @@ const term = {
       } catch { /* 内部 API 变了就放行原生滚动 */ }
     }, { capture: true, passive: false });
     // WebGL 渲染加速（大输出/TUI 不掉帧），失败或上下文丢失回退 DOM 并在条件允许时自动自愈
-    const sess = { id, xterm, fit, host, webgl: null, _agyStyled: isComfort, sessionAgent: agentHint || undefined, dead: false, status: 'idle', unread: false, startDir, title: baseOf(startDir || '') || 'shell' };
+    const sess = { id, xterm, fit, host, webgl: null, _agyStyled: isComfort, sessionAgent: agentHint || undefined, groupId: this.validGroupId(groupId), dead: false, status: 'idle', unread: false, startDir, title: baseOf(startDir || '') || 'shell' };
     this.sessions.push(sess);
     this.mountWebgl(sess);
     if (fit) try { fit.fit(); } catch { /* */ }
@@ -4678,8 +4682,12 @@ const term = {
     this.sessions.splice(i, 1);
     updateWatches(); // 该终端的项目目录不再需要监听
     if (!this.sessions.length) { if (cockpitOn()) cockpitPreview.sync(null); this.close(); return; }
-    if (this.active === id) this.activate(this.sessions[Math.max(0, i - 1)].id);
-    else this.renderTabs();
+    // ==== 二开: tab 分组 —— 关闭组内活跃 tab 时优先切回同组相邻 tab ====
+    if (this.active === id) {
+      const sameGrp = s.groupId ? this.sessions.filter((x) => x.groupId === s.groupId) : [];
+      const next = sameGrp.length ? sameGrp[sameGrp.length - 1] : this.sessions[Math.max(0, i - 1)];
+      this.activate(next.id);
+    } else this.renderTabs();
   },
   fitActive() {
     const s = this.sessions.find((x) => x.id === this.active);
@@ -5104,46 +5112,531 @@ const term = {
       else if (Notification.permission !== 'denied') Notification.requestPermission().then((p) => { if (p === 'granted') fire(); });
     } catch { /* 通知不可用就算了 */ }
   },
+  // ==== 二开: tab 分组（右键移动到组 + 分组 Tab 收拢 + 单击下拉浮层 + 拖拽入组/整组排序）====
+  GROUP_COLORS: ['#4c8dff', '#a78bfa', '#3fb950', '#ff9f43', '#f472b6', '#2dd4bf', '#eab308'],
+  groups: null,
+  _groupPop: null, // { gid, el, anchor }
+  _groupPopBound: false,
+  loadGroups(fallback) {
+    if (Array.isArray(this.groups)) return this.groups;
+    let list = null;
+    try { list = JSON.parse(localStorage.getItem('fb_term_groups') || 'null'); } catch { list = null; }
+    if (!Array.isArray(list) && Array.isArray(fallback)) list = fallback;
+    this.groups = Array.isArray(list)
+      ? list.filter((g) => g && typeof g.id === 'string' && g.id && typeof g.name === 'string' && g.name.trim())
+            .map((g, idx) => ({ id: g.id, name: g.name.trim(), color: g.color || this.GROUP_COLORS[idx % this.GROUP_COLORS.length] }))
+      : [];
+    return this.groups;
+  },
+  saveGroups() {
+    this.loadGroups();
+    try { localStorage.setItem('fb_term_groups', JSON.stringify(this.groups)); } catch { /* */ }
+  },
+  validGroupId(gid) {
+    if (!gid) return '';
+    const gs = this.loadGroups();
+    return gs.some((g) => g.id === gid) ? gid : '';
+  },
+  groupById(gid) {
+    if (!gid) return null;
+    return this.loadGroups().find((g) => g.id === gid) || null;
+  },
+  createGroup(name, color) {
+    const clean = String(name || '').trim();
+    if (!clean) return null;
+    const gs = this.loadGroups();
+    const dup = gs.find((g) => g.name === clean);
+    if (dup) return dup;
+    const id = 'g' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
+    const col = color || this.GROUP_COLORS[gs.length % this.GROUP_COLORS.length];
+    const grp = { id, name: clean, color: col };
+    gs.push(grp);
+    this.saveGroups();
+    return grp;
+  },
+  renameGroup(gid, newName) {
+    const clean = String(newName || '').trim();
+    const g = this.groupById(gid);
+    if (!g || !clean) return false;
+    g.name = clean;
+    this.saveGroups();
+    this.renderTabs();
+    return true;
+  },
+  setGroupColor(gid, color) {
+    const g = this.groupById(gid);
+    if (!g || !color) return false;
+    g.color = color;
+    this.saveGroups();
+    this.renderTabs();
+    return true;
+  },
+  deleteGroup(gid) {
+    const gs = this.loadGroups();
+    const idx = gs.findIndex((g) => g.id === gid);
+    if (idx < 0) return 0;
+    gs.splice(idx, 1);
+    let released = 0;
+    this.sessions.forEach((s) => { if (s.groupId === gid) { s.groupId = ''; released++; } });
+    if (this._groupPop && this._groupPop.gid === gid) this.closeGroupPop();
+    this.saveGroups();
+    this.renderTabs();
+    return released;
+  },
+  moveTabToGroup(tid, gid) {
+    const s = this.sessions.find((x) => x.id === tid);
+    if (!s) return false;
+    const target = this.validGroupId(gid);
+    if ((s.groupId || '') === target) return false;
+    s.groupId = target;
+    this.renderTabs();
+    return true;
+  },
+  reorderGroupTo(srcGid, targetIdx, before) {
+    const members = this.sessions.filter((x) => x.groupId === srcGid);
+    if (!members.length) return;
+    const anchor = this.sessions[targetIdx];
+    if (!anchor || anchor.groupId === srcGid) return;
+    const rest = this.sessions.filter((x) => x.groupId !== srcGid);
+    const pos = rest.indexOf(anchor);
+    if (pos < 0) return;
+    rest.splice(before ? pos : pos + 1, 0, ...members);
+    this.sessions = rest;
+    this.renderTabs();
+  },
+  tabMeta(s) {
+    let dotState = s.dead ? 'dead' : (s.status === 'busy' ? 'busy' : 'idle');
+    let dotTitle = s.dead ? '进程已退出' : (s.status === 'busy' ? 'agent 运行中' : '空闲');
+    let sessAg = !s.dead ? (s.sessionAgent || '') : '';
+    if (!s.dead && s.claudeSessionId && typeof sessUI !== 'undefined') {
+      const info = sessUI.projects.flatMap((p) => p.sessions).find((x) => x.id === s.claudeSessionId);
+      if (info && info.agent && !sessAg) sessAg = info.agent;
+      const st = info && SESS_STATUS[info.status];
+      if (st) { dotState = st.cls; dotTitle = st.label; }
+    }
+    const followed = follow.on && follow.sid === s.id;
+    const hue = this.hueOf(s.cwd || s.startDir);
+    const eye = followed ? `<span class="tab-eye" title="文件跟随盯着它">${ic('eye', 'currentColor', 11)}</span>` : '';
+    const zap = s.agentTouch && Date.now() - s.agentTouch < 8000 ? '<span class="tab-zap" title="正被 agent 控制">⚡</span>' : '';
+    const tabIc = sessAg ? `<img class="tab-agent-ic" src="${sessAgentMeta(sessAg).icon}" alt="">` : ic('term', `hsl(${hue} 62% 48%)`, 12);
+    return { dotState, dotTitle, sessAg, followed, eye, zap, tabIc };
+  },
+  groupAggStatus(members) {
+    const prio = { 'st-waiting': 6, 'st-running': 5, busy: 4, 'st-background': 3, 'st-done': 2, idle: 1, dead: 0 };
+    const counts = new Map();
+    let best = { dotState: 'idle', dotTitle: '空闲', p: -1 };
+    members.forEach((m) => {
+      const meta = this.tabMeta(m);
+      const p = prio[meta.dotState] ?? 1;
+      counts.set(meta.dotTitle, (counts.get(meta.dotTitle) || 0) + 1);
+      if (p > best.p) best = { dotState: meta.dotState, dotTitle: meta.dotTitle, p };
+    });
+    const summary = [...counts.entries()].map(([k, v]) => `${k} ${v}`).join(' · ');
+    return { dotState: best.dotState, dotTitle: summary || best.dotTitle };
+  },
+  ensureGroupPopEvents() {
+    if (this._groupPopBound) return;
+    this._groupPopBound = true;
+    document.addEventListener('mousedown', (e) => {
+      if (!this._groupPop) return;
+      if (e.target.closest('#tab-group-pop') || e.target.closest('#context-menu') || e.target.closest('.input-overlay')) return;
+      const gTab = e.target.closest('.term-group-tab');
+      if (gTab && gTab.dataset.gid === this._groupPop.gid) return; // 让分组 Tab 的 onclick 自己 toggle
+      this.closeGroupPop();
+    }, true);
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && this._groupPop && !$('#context-menu') && !document.querySelector('.input-overlay')) {
+        e.preventDefault();
+        e.stopPropagation();
+        this.closeGroupPop();
+      }
+    }, true);
+    window.addEventListener('blur', () => this.closeGroupPop());
+  },
+  closeGroupPop() {
+    if (!this._groupPop) return;
+    const gid = this._groupPop.gid;
+    try { this._groupPop.el.remove(); } catch { /* */ }
+    this._groupPop = null;
+    const gTab = document.querySelector(`.term-group-tab[data-gid="${CSS.escape(gid)}"]`);
+    if (gTab) gTab.classList.remove('pop-open');
+  },
+  toggleGroupPop(gid, anchorEl) {
+    if (this._groupPop && this._groupPop.gid === gid) { this.closeGroupPop(); return; }
+    this.openGroupPop(gid, anchorEl);
+  },
+  positionGroupPop(pop, anchorEl) {
+    const r = anchorEl.getBoundingClientRect();
+    const pw = pop.offsetWidth || 260;
+    const ph = pop.offsetHeight || 200;
+    const left = Math.max(8, Math.min(r.left, window.innerWidth - pw - 8));
+    let top = r.bottom + 4;
+    if (top + ph > window.innerHeight - 8 && r.top - ph - 4 >= 8) top = r.top - ph - 4;
+    pop.style.left = left + 'px';
+    pop.style.top = top + 'px';
+  },
+  openGroupPop(gid, anchorEl) {
+    this.ensureGroupPopEvents();
+    this.closeGroupPop();
+    closeContextMenu();
+    const grp = this.groupById(gid);
+    const members = this.sessions.filter((x) => x.groupId === gid);
+    if (!grp || !members.length) return;
+    const pop = document.createElement('div');
+    pop.id = 'tab-group-pop';
+    pop.className = 'tab-group-pop';
+    pop.style.setProperty('--grp-c', grp.color);
+    document.body.appendChild(pop);
+    this._groupPop = { gid, el: pop, anchor: anchorEl };
+    if (anchorEl) anchorEl.classList.add('pop-open');
+    this.fillGroupPop(pop, grp, members);
+    if (anchorEl && anchorEl.isConnected) this.positionGroupPop(pop, anchorEl);
+  },
+  refreshGroupPop() {
+    if (!this._groupPop) return;
+    const { gid, el } = this._groupPop;
+    const grp = this.groupById(gid);
+    const members = this.sessions.filter((x) => x.groupId === gid);
+    if (!grp || !members.length || !el.isConnected) { this.closeGroupPop(); return; }
+    el.style.setProperty('--grp-c', grp.color);
+    this.fillGroupPop(el, grp, members);
+    const gTab = document.querySelector(`.term-group-tab[data-gid="${CSS.escape(gid)}"]`);
+    if (gTab) {
+      gTab.classList.add('pop-open');
+      this._groupPop.anchor = gTab;
+      this.positionGroupPop(el, gTab);
+    }
+  },
+  fillGroupPop(pop, grp, members) {
+    pop.innerHTML = '';
+    const head = document.createElement('div');
+    head.className = 'tgp-head';
+    head.innerHTML = `<span class="tgp-dot" style="background:${escapeHtml(grp.color)}"></span><span class="tgp-name">${escapeHtml(grp.name)}</span><span class="tgp-cnt">${members.length}</span>`;
+    const acts = document.createElement('div');
+    acts.className = 'tgp-acts';
+    const addBtn = document.createElement('button');
+    addBtn.className = 'tgp-btn';
+    addBtn.textContent = '＋';
+    addBtn.title = '在此分组新建终端';
+    addBtn.onclick = (e) => { e.stopPropagation(); this.closeGroupPop(); this.newTab(undefined, undefined, grp.id); };
+    const renBtn = document.createElement('button');
+    renBtn.className = 'tgp-btn';
+    renBtn.textContent = '✎';
+    renBtn.title = '重命名分组';
+    renBtn.onclick = async (e) => {
+      e.stopPropagation();
+      const nm = await inputDialog('重命名分组', grp.name, '输入新的分组名称');
+      if (nm) this.renameGroup(grp.id, nm);
+    };
+    const moreBtn = document.createElement('button');
+    moreBtn.className = 'tgp-btn';
+    moreBtn.textContent = '⋯';
+    moreBtn.title = '更多分组操作（换色 / 解散）';
+    moreBtn.onclick = (e) => { e.stopPropagation(); this.openGroupMenu(e, grp); };
+    acts.append(addBtn, renBtn, moreBtn);
+    head.appendChild(acts);
+    pop.appendChild(head);
+
+    const list = document.createElement('div');
+    list.className = 'tgp-list';
+    members.forEach((m) => {
+      const meta = this.tabMeta(m);
+      const row = document.createElement('div');
+      row.className = 'tgp-item' + (m.id === this.active ? ' active' : '') + (m.unread ? ' unread' : '');
+      row.title = (m.title || '') + (m.cwd ? `
+${m.cwd}` : '');
+      row.innerHTML = `<span class="tab-dot ${meta.dotState}" title="${escapeHtml(meta.dotTitle)}"></span>${meta.eye}${meta.zap}${meta.tabIc}<span class="tgp-title">${escapeHtml(m.title)}</span>`;
+      const rowActs = document.createElement('span');
+      rowActs.className = 'tgp-row-acts';
+      const outBtn = document.createElement('button');
+      outBtn.className = 'tgp-row-btn';
+      outBtn.textContent = '↗';
+      outBtn.title = '移回默认（取消分组）';
+      outBtn.onclick = (e) => { e.stopPropagation(); this.moveTabToGroup(m.id, ''); };
+      const closeBtn = document.createElement('button');
+      closeBtn.className = 'tgp-row-btn danger';
+      closeBtn.textContent = '✕';
+      closeBtn.title = '关闭此终端';
+      closeBtn.onclick = (e) => { e.stopPropagation(); this.closeTab(m.id); };
+      rowActs.append(outBtn, closeBtn);
+      row.appendChild(rowActs);
+      row.onclick = () => { this.activate(m.id); this.closeGroupPop(); };
+      row.oncontextmenu = (e) => { e.preventDefault(); e.stopPropagation(); this.openTabMenu(e, m); };
+      list.appendChild(row);
+    });
+    pop.appendChild(list);
+  },
+  openTabMenu(ev, sess) {
+    ev.preventDefault();
+    ev.stopPropagation();
+    closeContextMenu();
+    const menu = document.createElement('div');
+    menu.id = 'context-menu';
+    menu.className = 'context-menu tab-ctx-menu';
+
+    // 1. 「移动到组 ▸」+ hover 展开二级子菜单
+    const moveRow = document.createElement('div');
+    moveRow.className = 'ctx-item ctx-sub-trigger';
+    moveRow.innerHTML = '<span>移动到组</span><span class="ctx-arrow">▸</span>';
+    let sub = null, hideTimer = null;
+    const closeSub = () => { if (sub) { sub.remove(); sub = null; } moveRow.classList.remove('sub-open'); };
+    const cancelHide = () => { if (hideTimer) { clearTimeout(hideTimer); hideTimer = null; } };
+    const scheduleHide = () => { cancelHide(); hideTimer = setTimeout(closeSub, 180); };
+    const renderSub = () => {
+      cancelHide();
+      if (sub) sub.remove();
+      sub = document.createElement('div');
+      sub.className = 'context-menu ctx-submenu';
+      sub.addEventListener('mouseenter', cancelHide);
+      sub.addEventListener('mouseleave', scheduleHide);
+
+      // 默认（不可删除）
+      const defRow = document.createElement('div');
+      defRow.className = 'ctx-item ctx-grp-item' + (!sess.groupId ? ' is-cur' : '');
+      defRow.innerHTML = `<span class="ctx-chk">${!sess.groupId ? '✓' : ''}</span><span class="ctx-grp-name">默认</span>`;
+      defRow.title = '移回默认列表（平铺展示，不可删除）';
+      defRow.onclick = (e) => { e.stopPropagation(); closeContextMenu(); this.moveTabToGroup(sess.id, ''); };
+      sub.appendChild(defRow);
+
+      const gs = this.loadGroups();
+      if (gs.length) {
+        const sep = document.createElement('div'); sep.className = 'ctx-sep'; sub.appendChild(sep);
+        gs.forEach((g) => {
+          const cnt = this.sessions.filter((x) => x.groupId === g.id).length;
+          const isCur = sess.groupId === g.id;
+          const row = document.createElement('div');
+          row.className = 'ctx-item ctx-grp-item' + (isCur ? ' is-cur' : '');
+          row.innerHTML = `<span class="ctx-chk">${isCur ? '✓' : ''}</span><span class="ctx-grp-dot" style="background:${escapeHtml(g.color)}"></span><span class="ctx-grp-name">${escapeHtml(g.name)}</span><span class="ctx-grp-cnt">${cnt}</span>`;
+          const del = document.createElement('button');
+          del.className = 'ctx-grp-del';
+          del.textContent = '×';
+          del.title = `删除分组「${g.name}」（不关闭终端）`;
+          del.onclick = async (e) => {
+            e.stopPropagation();
+            if (cnt > 0) {
+              closeContextMenu();
+              const ok = await confirmDialog(`删除分组「${g.name}」？组内 ${cnt} 个终端不会关闭，将移回默认列表。`);
+              if (!ok) return;
+              const n = this.deleteGroup(g.id);
+              toast(`已删除分组「${g.name}」，${n} 个终端已移回默认`);
+            } else {
+              this.deleteGroup(g.id);
+              renderSub(); // 空组直接删并原地刷新二级菜单
+            }
+          };
+          row.appendChild(del);
+          row.onclick = (e) => { e.stopPropagation(); closeContextMenu(); this.moveTabToGroup(sess.id, g.id); };
+          sub.appendChild(row);
+        });
+      }
+
+      const sep2 = document.createElement('div'); sep2.className = 'ctx-sep'; sub.appendChild(sep2);
+      const addRow = document.createElement('div');
+      addRow.className = 'ctx-item ctx-grp-add';
+      addRow.innerHTML = '<span class="ctx-chk">＋</span><span>新建分组…</span>';
+      addRow.onclick = async (e) => {
+        e.stopPropagation();
+        closeContextMenu();
+        const nm = await inputDialog('新建分组', '', '输入分组名（如 BAA / 调研 / 日常）');
+        if (!nm) return;
+        const g = this.createGroup(nm);
+        if (g) this.moveTabToGroup(sess.id, g.id);
+      };
+      sub.appendChild(addRow);
+
+      menu.appendChild(sub); // 挂在 #context-menu 下，外部点击 / Esc 自动一并清理
+      moveRow.classList.add('sub-open');
+      const mr = moveRow.getBoundingClientRect();
+      const sw = sub.offsetWidth || 190;
+      const sh = sub.offsetHeight || 160;
+      let left = mr.right + 2;
+      if (left + sw > window.innerWidth - 8) left = Math.max(8, mr.left - sw - 2);
+      let top = mr.top - 5;
+      if (top + sh > window.innerHeight - 8) top = Math.max(8, window.innerHeight - sh - 8);
+      sub.style.left = left + 'px';
+      sub.style.top = top + 'px';
+    };
+    moveRow.addEventListener('mouseenter', renderSub);
+    moveRow.addEventListener('mouseleave', scheduleHide);
+    moveRow.onclick = (e) => { e.stopPropagation(); renderSub(); };
+    menu.appendChild(moveRow);
+
+    if (sess.groupId) {
+      const outRow = document.createElement('div');
+      outRow.className = 'ctx-item';
+      outRow.textContent = '移出当前分组';
+      outRow.onclick = () => { closeContextMenu(); this.moveTabToGroup(sess.id, ''); };
+      menu.appendChild(outRow);
+    }
+
+    const sep = document.createElement('div'); sep.className = 'ctx-sep'; menu.appendChild(sep);
+    const closeRow = document.createElement('div');
+    closeRow.className = 'ctx-item danger';
+    closeRow.textContent = '关闭终端';
+    closeRow.onclick = () => { closeContextMenu(); this.closeTab(sess.id); };
+    menu.appendChild(closeRow);
+
+    document.body.appendChild(menu);
+    const mw = menu.offsetWidth, mh = menu.offsetHeight;
+    menu.style.left = Math.min(ev.clientX, window.innerWidth - mw - 8) + 'px';
+    menu.style.top = Math.min(ev.clientY, window.innerHeight - mh - 8) + 'px';
+  },
+  openGroupMenu(ev, grp) {
+    ev.preventDefault();
+    ev.stopPropagation();
+    closeContextMenu();
+    const menu = document.createElement('div');
+    menu.id = 'context-menu';
+    menu.className = 'context-menu tab-ctx-menu';
+
+    const addItem = (label, fn, danger = false) => {
+      const b = document.createElement('div');
+      b.className = 'ctx-item' + (danger ? ' danger' : '');
+      b.textContent = label;
+      b.onclick = () => { closeContextMenu(); fn(); };
+      menu.appendChild(b);
+    };
+    addItem('在此组新建终端', () => { this.closeGroupPop(); this.newTab(undefined, undefined, grp.id); });
+    addItem('重命名分组…', async () => {
+      const nm = await inputDialog('重命名分组', grp.name, '输入新的分组名称');
+      if (nm) this.renameGroup(grp.id, nm);
+    });
+
+    const swRow = document.createElement('div');
+    swRow.className = 'ctx-colors';
+    this.GROUP_COLORS.forEach((c) => {
+      const dot = document.createElement('button');
+      dot.className = 'ctx-color-dot' + (grp.color === c ? ' active' : '');
+      dot.style.background = c;
+      dot.title = '切换分组颜色';
+      dot.onclick = (e) => { e.stopPropagation(); closeContextMenu(); this.setGroupColor(grp.id, c); };
+      swRow.appendChild(dot);
+    });
+    menu.appendChild(swRow);
+
+    const sep = document.createElement('div'); sep.className = 'ctx-sep'; menu.appendChild(sep);
+    addItem('解散分组（终端移回默认）', async () => {
+      const cnt = this.sessions.filter((x) => x.groupId === grp.id).length;
+      if (cnt > 0) {
+        const ok = await confirmDialog(`解散分组「${grp.name}」？组内 ${cnt} 个终端不会关闭，将移回默认列表。`);
+        if (!ok) return;
+      }
+      const n = this.deleteGroup(grp.id);
+      toast(`已解散分组「${grp.name}」${n ? `，${n} 个终端已移回默认` : ''}`);
+    }, true);
+
+    document.body.appendChild(menu);
+    const mw = menu.offsetWidth, mh = menu.offsetHeight;
+    menu.style.left = Math.min(ev.clientX, window.innerWidth - mw - 8) + 'px';
+    menu.style.top = Math.min(ev.clientY, window.innerHeight - mh - 8) + 'px';
+  },
   renderTabs() {
+    this.loadGroups();
+    // 归一化孤儿 groupId（防止历史残留）
+    this.sessions.forEach((s) => { if (s.groupId && !this.validGroupId(s.groupId)) s.groupId = ''; });
     this.persistTabs(); // 标签的增删/切换/换目录都路过这里，顺手落快照供下次启动还原
     const bar = $('#term-tabs');
     bar.innerHTML = '';
+    const renderedGroups = new Set();
+    const clearDragMarks = () => bar.querySelectorAll('.tab-drop-side, .tab-drop-into').forEach((x) => x.classList.remove('tab-drop-side', 'left', 'right', 'tab-drop-into'));
+
     this.sessions.forEach((s) => {
-      const t = document.createElement('div');
-      // ==== 二开: cockpit ==== 挂了会话的 tab，圆点用侧栏同款四态色（数据同源 sessUI），图标显示对应引擎官方 Logo；
-      // 普通 shell tab 保持上游的 busy/idle/dead 三态与通用终端图标
-      let dotState = s.dead ? 'dead' : (s.status === 'busy' ? 'busy' : 'idle');
-      let dotTitle = s.dead ? '进程已退出' : (s.status === 'busy' ? 'agent 运行中' : '空闲');
-      let sessAg = !s.dead ? (s.sessionAgent || '') : '';
-      if (!s.dead && s.claudeSessionId && typeof sessUI !== 'undefined') {
-        const info = sessUI.projects.flatMap((p) => p.sessions).find((x) => x.id === s.claudeSessionId);
-        if (info && info.agent && !sessAg) sessAg = info.agent;
-        const st = info && SESS_STATUS[info.status];
-        if (st) { dotState = st.cls; dotTitle = st.label; }
+      const meta = this.tabMeta(s);
+      this.applyAgentStyle(s, meta.sessAg);
+
+      // ==== 分组 Tab：同组 N 个 tab 收拢为 1 个专属样式的分组 Tab ====
+      if (s.groupId) {
+        if (renderedGroups.has(s.groupId)) return;
+        renderedGroups.add(s.groupId);
+        const grp = this.groupById(s.groupId);
+        if (!grp) return;
+        const members = this.sessions.filter((x) => x.groupId === grp.id);
+        const activeMem = members.find((x) => x.id === this.active) || null;
+        const agg = this.groupAggStatus(members);
+        const anyUnread = members.some((x) => x.unread && x.id !== this.active);
+        const isPopOpen = !!(this._groupPop && this._groupPop.gid === grp.id);
+
+        const gEl = document.createElement('div');
+        gEl.className = 'term-tab term-group-tab' + (activeMem ? ' active' : '') + (anyUnread ? ' unread' : '') + (isPopOpen ? ' pop-open' : '');
+        gEl.style.setProperty('--grp-c', grp.color);
+        gEl.dataset.gid = grp.id;
+        gEl.title = `分组「${grp.name}」（${members.length} 个终端 · ${agg.dotTitle}）
+单击展开切换 · 右键管理 · 可拖入标签`;
+        const stackIc = `<svg class="tab-grp-ic" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 12 12 17 22 12"/><polyline points="2 17 12 22 22 17"/></svg>`;
+        const activeSub = activeMem ? `<span class="tab-grp-sep">·</span><span class="tab-grp-cur">${escapeHtml(activeMem.title)}</span>` : '';
+        gEl.innerHTML = `<span class="tab-dot ${agg.dotState}" title="${escapeHtml(agg.dotTitle)}"></span>${stackIc}<span class="tab-grp-name">${escapeHtml(grp.name)}</span>${activeSub}<span class="tab-grp-cnt">${members.length}</span><span class="tab-grp-caret">▾</span>`;
+        gEl.onclick = (e) => { e.stopPropagation(); this.toggleGroupPop(grp.id, gEl); };
+        gEl.oncontextmenu = (e) => this.openGroupMenu(e, grp);
+
+        // 拖拽支持：拖普通 tab 到分组 Tab 上 = 移入该组；拖分组 Tab 到其他位置 = 整组排序
+        gEl.draggable = true;
+        gEl.addEventListener('dragstart', (e) => {
+          this.closeGroupPop();
+          e.dataTransfer.setData('application/x-fanbox-tab-group', grp.id);
+          e.dataTransfer.effectAllowed = 'move';
+          gEl.classList.add('tab-dragging');
+        });
+        gEl.addEventListener('dragend', () => { gEl.classList.remove('tab-dragging'); clearDragMarks(); });
+        gEl.addEventListener('dragover', (e) => {
+          const types = [...e.dataTransfer.types];
+          const isTab = types.includes('application/x-fanbox-tab');
+          const isGrp = types.includes('application/x-fanbox-tab-group');
+          if (!isTab && !isGrp) return;
+          e.preventDefault(); e.stopPropagation();
+          e.dataTransfer.dropEffect = 'move';
+          if (isTab) {
+            gEl.classList.remove('tab-drop-side', 'left', 'right');
+            gEl.classList.add('tab-drop-into');
+          } else {
+            gEl.classList.remove('tab-drop-into');
+            const before = e.offsetX < gEl.offsetWidth / 2;
+            gEl.classList.add('tab-drop-side'); gEl.classList.toggle('left', before); gEl.classList.toggle('right', !before);
+          }
+        });
+        gEl.addEventListener('dragleave', () => gEl.classList.remove('tab-drop-side', 'left', 'right', 'tab-drop-into'));
+        gEl.addEventListener('drop', (e) => {
+          const srcTab = e.dataTransfer.getData('application/x-fanbox-tab');
+          const srcGrp = e.dataTransfer.getData('application/x-fanbox-tab-group');
+          clearDragMarks();
+          if (srcTab) {
+            e.preventDefault(); e.stopPropagation();
+            this.moveTabToGroup(srcTab, grp.id);
+            return;
+          }
+          if (srcGrp && srcGrp !== grp.id) {
+            e.preventDefault(); e.stopPropagation();
+            const before = e.offsetX < gEl.offsetWidth / 2;
+            const targetIdx = before
+              ? this.sessions.findIndex((x) => x.groupId === grp.id)
+              : this.sessions.map((x, idx) => (x.groupId === grp.id ? idx : -1)).filter((x) => x >= 0).pop();
+            if (targetIdx >= 0) this.reorderGroupTo(srcGrp, targetIdx, before);
+          }
+        });
+        bar.appendChild(gEl);
+        return;
       }
-      this.applyAgentStyle(s, sessAg);
-      const followed = follow.on && follow.sid === s.id; // 文件跟随正盯着这个 tab
-      t.className = 'term-tab' + (s.id === this.active ? ' active' : '') + (s.unread ? ' unread' : '') + (followed ? ' following' : '');
-      // 终端图标按项目路径染色：同项目同色，和面包屑的配对色点呼应；挂了 agent 会话则直接展示 Claude / Antigravity 图标
-      const hue = this.hueOf(s.cwd || s.startDir);
-      t.title = followed ? '文件跟随正盯着这个终端 · 双击跳到它所在目录' : '双击：文件区跳到该终端所在目录';
-      const eye = followed ? `<span class="tab-eye" title="文件跟随盯着它">${ic('eye', 'currentColor', 11)}</span>` : '';
-      const zap = s.agentTouch && Date.now() - s.agentTouch < 8000 ? '<span class="tab-zap" title="正被 agent 控制">⚡</span>' : ''; // 被 agent 遥控过闪 8 秒：审计 + 围观
-      const tabIc = sessAg ? `<img class="tab-agent-ic" src="${sessAgentMeta(sessAg).icon}" alt="">` : ic('term', `hsl(${hue} 62% 48%)`, 12);
-      t.innerHTML = `<span class="tab-dot ${dotState}" title="${dotTitle}"></span>${eye}${zap}${tabIc}<span>${escapeHtml(s.title)}</span><span class="tab-x" title="关闭">✕</span>`;
-      t.onclick = (e) => { if (e.target.classList.contains('tab-x')) { this.closeTab(s.id); return; } this.activate(s.id); };
+
+      // ==== 普通 Tab（默认组平铺展示）====
+      const t = document.createElement('div');
+      t.className = 'term-tab' + (s.id === this.active ? ' active' : '') + (s.unread ? ' unread' : '') + (meta.followed ? ' following' : '');
+      t.title = meta.followed ? '文件跟随正盯着这个终端 · 双击跳到它所在目录 · 右键分组' : '双击：文件区跳到该终端所在目录 · 右键：移动到组';
+      t.innerHTML = `<span class="tab-dot ${meta.dotState}" title="${escapeHtml(meta.dotTitle)}"></span>${meta.eye}${meta.zap}${meta.tabIc}<span>${escapeHtml(s.title)}</span><span class="tab-x" title="关闭">✕</span>`;
+      t.onclick = (e) => { this.closeGroupPop(); if (e.target.classList.contains('tab-x')) { this.closeTab(s.id); return; } this.activate(s.id); };
       t.ondblclick = (e) => { if (e.target.classList.contains('tab-x')) return; this.locateCwd(); };
+      t.oncontextmenu = (e) => this.openTabMenu(e, s);
       // ==== 二开: tab 拖拽排序（HTML5 drag，只重排 sessions 数组，PTY/xterm 实例不动）====
       t.draggable = true;
       t.dataset.tid = s.id;
       t.addEventListener('dragstart', (e) => {
+        this.closeGroupPop();
         e.dataTransfer.setData('application/x-fanbox-tab', s.id);
         e.dataTransfer.effectAllowed = 'move';
         t.classList.add('tab-dragging');
       });
-      t.addEventListener('dragend', () => { t.classList.remove('tab-dragging'); bar.querySelectorAll('.tab-drop-side').forEach((x) => x.classList.remove('tab-drop-side', 'left', 'right')); });
+      t.addEventListener('dragend', () => { t.classList.remove('tab-dragging'); clearDragMarks(); });
       t.addEventListener('dragover', (e) => {
-        if (![...e.dataTransfer.types].includes('application/x-fanbox-tab')) return;
+        const types = [...e.dataTransfer.types];
+        if (!types.includes('application/x-fanbox-tab') && !types.includes('application/x-fanbox-tab-group')) return;
         e.preventDefault(); e.stopPropagation(); // 别让终端面板的「插入路径」高亮抢戏
         e.dataTransfer.dropEffect = 'move';
         const before = e.offsetX < t.offsetWidth / 2;
@@ -5152,6 +5645,14 @@ const term = {
       t.addEventListener('dragleave', () => t.classList.remove('tab-drop-side', 'left', 'right'));
       t.addEventListener('drop', (e) => {
         const srcId = e.dataTransfer.getData('application/x-fanbox-tab');
+        const srcGrp = e.dataTransfer.getData('application/x-fanbox-tab-group');
+        clearDragMarks();
+        if (srcGrp) {
+          e.preventDefault(); e.stopPropagation();
+          const to = this.sessions.findIndex((x) => x.id === s.id);
+          if (to >= 0) this.reorderGroupTo(srcGrp, to, e.offsetX < t.offsetWidth / 2);
+          return;
+        }
         if (!srcId || srcId === s.id) return;
         e.preventDefault(); e.stopPropagation();
         const from = this.sessions.findIndex((x) => x.id === srcId);
@@ -5165,6 +5666,8 @@ const term = {
       });
       bar.appendChild(t);
     });
+    // 若分组浮层正开着，原地同步成员状态与高亮（不闪关；组空则自动关）
+    if (this._groupPop) this.refreshGroupPop();
     // ==== 二开: cockpit ==== tab 的开/关/换目录都路过这里，顺手翻新侧栏 session 高亮
     try { refreshSessionOpenState(); } catch { /* init 早期侧栏还没渲染 */ }
   },

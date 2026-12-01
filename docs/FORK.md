@@ -194,6 +194,16 @@
   3. **顺手修复 `setWebgl(true)` 图集页数计数**：手动开关 WebGL 重建新图集时同步重置 `_atlasPages = 0` 与 `_atlasSeen = new WeakSet()`，避免计数虚高提前触发 `recycleWebgl()`
 - **实测验证（2026-11-30）**：拿触发故障的真实文件 `/tmp/huanan_docs/2800964006.md`（16.7KB，含 1 个裸 `<style>`）在活 Electron 实例通过 CDP 实测 `mdHtml` 渲染：`<style>`/`<link>`/`<script>` 清零（`styleCount=0`）、8 张表格与 11 级标题完整保留、`document.body` 保持 `display: block`、`#app` 保持 `2560px` 全宽
 
+### 25. v1.7.0 Tab 分组（右键移动到组 + 分组 Tab 收拢 + 单击下拉浮层）
+
+- **交互模型（零侵入顶栏/主进程，默认态与原版一致）**：
+  - **「默认」= 未分组平铺**：所有未归组 tab 原样平铺在 `#term-tabs`；「默认」在二级菜单永远存在且不可删除，将 tab 移回「默认」即恢复平铺
+  - **右键 Tab → hover「移动到组 ▸」展开二级子菜单**（`openTabMenu`）：列出「默认」与全部自定义分组（带色点、成员数、当前勾选 `✓` 与右侧 `×` 删组按钮——删组绝不关闭终端，空组直接删并原地刷新菜单，非空组弹 `confirmDialog` 确认后全部释放回默认）以及「＋ 新建分组…」（`inputDialog` 创建后顺手把当前右键 tab 直接移入新组）
+  - **分组 Tab 收拢与聚合状态**（`renderTabs` / `groupAggStatus`）：移入同一自定义组的 N 个 tab 收拢成 1 个专属样式的 `.term-group-tab`（组色底纹描边 + 叠层图标 + 组名 + 数量角标 + `▾`；激活成员在组内时同步展示 `组名 · 当前子tab名`）；圆点按最高优先级聚合（`st-waiting` > `st-running` > `busy` > `st-background` > `st-done` > `idle` > `dead`）；不放关闭 `×` 防误杀整组；空组（0 成员）不占 tab 栏位，但保留在「移动到组」菜单中
+  - **单击分组 Tab 弹出下拉浮层**（`#tab-group-pop` / `openGroupPop`）：锚定在分组 Tab 正下方、自动避开视口边缘，竖排展示全部成员（状态圆点 + 引擎图标 + 完整标题 + hover `↗` 移回默认 / `✕` 关闭终端），单击切换激活并自动收起，顶部带组内新建终端 / 重命名 / 更多（换色·解散）；`renderTabs()` 重绘期间浮层原地同步不闪关
+  - **拖拽增强与持久化**：拖普通 tab 到分组 Tab 上松手 = 直接移入该组（`.tab-drop-into`）；拖分组 Tab 到其他位置 = 整组所有成员一起重排（`x-fanbox-tab-group` 隔离）；分组定义存 `localStorage` `fb_term_groups`，各 tab 归属 `gid` 随 `fb_term_tabs` 快照一并持久化与重启恢复；关闭组内活跃 tab 时优先切回同组相邻 tab
+- **实测验证（2026-12-01）**：在活 Electron 实例（CDP 9223）原汁原味注入新增 CSS 与 `term` 分组代码端到端验证：右键菜单 hover 展开二级子菜单（`默认` 无 `×`、自定义组带 `×`）、2 个 tab 收拢为 1 个 `.term-group-tab`（13→12 项）、单击弹出 `#tab-group-pop`（视口内无裁剪）、点子项切换激活并更新 `组名 · 子tab名`、空组不占栏位、`fb_term_tabs` 持久化 `gid`/`groups`、删除分组释放全部 2 个成员回默认且零终端关闭，测试后完整恢复现场
+
 ## 已知限制
 
 - xterm canvas 渲染与 CoreText 存在先天字形差异，字重 500 追回约九成观感
