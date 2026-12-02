@@ -24,13 +24,13 @@ grep -an "==== 二开" server.js public/app.js public/style.css electron/main.js
 | 功能 | 服务端 | 前端 |
 |---|---|---|
 | cockpit 布局（隐藏文件区） | — | app.js `applyCockpit`/`fbCockpit`，style.css `#app.cockpit` |
-| 按 tab 隔离的终端右侧文件预览 | `/api/locate`（附带单文件 `entry`） | `cockpitPreview`（`s.cockpitFile` 随 `term.activate` 切换、关闭即清 `#preview-body`）、`mdHtml`（DOMPurify 消毒并禁 `<style>`/`<link>`）、`#term-body` 右侧挂载 `#preview`、`openTermPath`（含 `file://` 与 `:line` 跳行） |
+| 按 tab 隔离的终端右侧文件预览 | `/api/locate`（附带单文件 `entry`） | `cockpitPreview`（`s.cockpitFile` 随 `term.activate` 切换、关闭即清 `#preview-body`）、`mdHtml`（DOMPurify 消毒并禁 `<style>`/`<link>`）、`#term-body` 右侧挂载 `#preview`（`#app.cockpit #preview` 禁过渡动画单帧到位，`onChanged` 仅命中 `state.selected` 重刷）、`openTermPath`（含 `file://` 与 `:line` 跳行） |
 | Office 三件套原地预览 | `/api/office`（OOXML `zlib` 直解 + LibreOffice PDF 缓存 + `textutil`/`xlrd` 兜底） | `renderOfficePreview`（Excel 多 Sheet 表 / Word 富文本含图 / PPT 原版 PDF·卡片流） |
-| 原模型记忆续接 / 重启自动恢复 tab | `parseClaudeSession` & `agyConvMeta` & `listDevinSessions` + `readDefaultAgentModels`（默认模型置空 `resumeModel`） | `buildSessionResumeCmd`（仅非默认模型拼 `--model '...'`，默认模型走裸续接）、`persistTabs`/`restore` |
-| 侧栏三引擎 session 列表 | `/api/agent-sessions`（Claude jsonl + Agy SQLite + Devin SQLite）、`/api/session-name` | app.js `loadAgentProjects`/`sessLi`/`openSession`（项目树默认全部收起 `sessUI.expanded`）、引擎图标 `.sess-agent-ic` |
+| 原模型记忆续接 / 重启自动恢复 tab | `parseClaudeSession` & `agyConvMeta`（含单会话 `.db` 真实落盘时间修正 `lastT`）& `listDevinSessions` + `readDefaultAgentModels`（默认模型置空 `resumeModel`） | `buildSessionResumeCmd`（仅非默认模型拼 `--model '...'`，默认模型走裸续接）、`persistTabs`/`restore` |
+| 侧栏三引擎 session 列表 | `/api/agent-sessions`（Claude jsonl + Agy SQLite `agent_name=''` 滤子代理 + Devin SQLite，`takeWithLive` 保送活会话）、`/api/session-name` | app.js `loadAgentProjects`/`sessLi`/`openSession`（项目树默认全部收起 `sessUI.expanded`）、引擎图标 `.sess-agent-ic` |
 | 四态状态圆点（侧栏+tab 同源） | `decideSessionStatus`（Claude）/ `decideAgySessionStatus`（Agy）/ `decideDevinSessionStatus`（Devin） | `SESS_STATUS`、`.sess-dot.st-*`、`.tab-dot.st-*` |
-| open 探活 / 防双开 | `liveClaudeSessionIds`、`liveAgySessions`、`liveDevinSessions`（`session_locks`）、`/api/session-host` | `refreshSessionOpenState`、`openSession` 三级判定 |
-| tab 会话名标题 / 引擎标 / 置顶 | — | `syncSessTabTitles`、`.tab-agent-ic`、`adoptByHost`（反向认领）、`togglePinSession`（⋯ 菜单） |
+| open 探活 / 防双开 | `liveClaudeSessionIds`、`liveAgySessions`、`liveDevinSessions`（`pgrep -a` + `lsof` `16MB maxBuffer`）、`/api/session-host` | `refreshSessionOpenState`、`openSession` 三级判定 |
+| tab 会话名标题 / 引擎标 / 置顶 | — | `syncSessTabTitles`、`.tab-agent-ic`、`adoptLiveSessions` / `adoptByHost` / `checkSessionTabsAlive`（仅认领 `open` 活会话 & 同 tab 原地接力免拆 WebGL）、`togglePinSession`（⋯ 菜单） |
 | 终端 OSC 8 超链接直开外部浏览器 & 右键菜单保护 | electron `did-create-window` 外部跳转兜底 | app.js `oscLinkHandler`/`registerLinkProvider`（仅左键打开预览/浏览器，右键留给 `contextmenu` 并提供「复制路径/复制链接」） |
 | 输入框 ↑/↓ 边界移动 & 点击落光标 | — | app.js `locateInputBox`/`arrowBoundary`/`bindInputClick`（三引擎 `❯`/`❭`/`>` + 顶底边框夹持 + 剔除暗灰 Placeholder + 点击闭环定位） |
 | Devin 鼠标点击/划词保护 | — | app.js `isDevinMouseGuard`/`bindDevinMouseGuard` + style.css `.is-devin`（拦截 tmux `mouse on` 吞点击与松手弹回输入框，保留滚轮翻页） |
@@ -43,7 +43,7 @@ grep -an "==== 二开" server.js public/app.js public/style.css electron/main.js
 
 - `~/.fanbox/config.json`：`sessionResumeCmd`（默认 `claudex -r {id}`）、`sessionNewCmd`（默认 `claudex`）、`agyResumeCmd`（默认 `agy --conversation {id}`）、`agyNewCmd`（默认 `agy`）、`devinResumeCmd`（默认 `devin -r {id}`）、`devinNewCmd`（默认 `devin`）、`sessionNames`（改名 map）、`sessionActiveWindowMs`（running 活跃窗，默认 60000）
 - localStorage：`fb_cockpit`、`fb_cockpit_pvw`（终端右侧预览宽）、`fb_term_tabs`（含会话 ID/引擎/非默认模型/右侧文件/分组归属的恢复快照）、`fb_term_groups`（自定义 Tab 分组定义）、`fb_term_font`（默认 PT Mono）、`fb_term_fontsize`（默认 18）、`fb_term_fontweight`（默认 500）、`fb_term_scroll`（滚速 1-15，默认 3）、`fb_term_bgimg`/`fb_term_bgmask`（垫图）、`fb_sess_pinned`（置顶）
-- 仓库外配套脚本（`~/bin/`）：`fanbox`（启停器，含 CDP 9223 + 清污染环境 + 修 spawn-helper）、`claudex`、`agy`（默认注入 `--dangerously-skip-permissions`）、`devin`（自适应内网代理 + 登录态兜底 + 默认注入 `--permission-mode dangerous --respect-workspace-trust false` + 交互会话外包 `tmux -L devin` 渲染 `~/.config/devin/statusline/tmux.conf` 状态栏）
+- 仓库外配套脚本（`~/bin/`）：`fanbox`（启停器，含 CDP 9223 + 清污染环境 + 修 spawn-helper）、`claudex`、`agy`（静态注入内网代理 `10.71.96.37:8080` + 默认注入 `--dangerously-skip-permissions`）、`devin`（自适应内网代理 + 登录态兜底 + 默认注入 `--permission-mode dangerous --respect-workspace-trust false` + 交互会话外包 `tmux -L devin` 渲染 `~/.config/devin/statusline/tmux.conf` 状态栏）
 
 ## 踩坑警示（违反必翻车）
 
@@ -58,6 +58,7 @@ grep -an "==== 二开" server.js public/app.js public/style.css electron/main.js
 - **项目身份读会话文件头的 `cwd`，别信 `~/.claude/projects/` 的目录名**：目录名把每个汉字/符号压成 `-`（`BAA定位`/`BAA记忆` 同目录），按目录取 cwd 会吞项目、串会话。用 `sessionFileCwd(fp)`（`agentProjects`/`agentSessions` 已用；`projectMemory` 还没，见 FORK.md 已知限制）
 - **Devin 终端看到的 `alternate` + `mouseTrackingMode:'drag'` 来自外层 `tmux` 而非 Devin CLI**：`~/bin/devin` 为渲染底部状态栏套了 `tmux -L devin`（`set -g mouse on`），Devin 自身 `alt=0 / m_*=0`。`bindDevinMouseGuard` 把点击/划词/右键收归 xterm 原生选择，仅保留 `wheel` 走 SGR 上报给 `tmux` 翻历史——改鼠标/滚轮逻辑时勿拆断这条分工
 - **销毁 xterm `WebglAddon` 必须走 `term.disposeWebgl` / `term.releaseGl`**：`@xterm/addon-webgl` 的 `dispose()` 不调 `WEBGL_lose_context.loseContext()`，裸调会持续泄漏 Chromium 单页 16 个 WebGL 上下文名额并触发 FIFO 踢掉最老活标签，导致其永久退化为 DOM 渲染器（标点裂宽 + 选区错位）
+- **会话认领严禁覆盖活会话或认领死会话，同 tab 换绑须原地接力**：`adoptLiveSessions` 必须校验候选 `x.open === true` 且在 `cur.open` 时禁改绑；`adoptByHost` / `checkSessionTabsAlive` 遇同 tab 新旧会话交接须直接改绑不经 `sessionAgent = null`，否则 `applyAgentStyle` 会反复拆装 `WebglAddon`、跳变 `1.42↔1.2` 行高并连发 `SIGWINCH` 全屏闪烁重绘
 
 ## 验证习惯
 
