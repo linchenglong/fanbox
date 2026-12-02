@@ -2451,22 +2451,26 @@ async function renameSession(pj, s) {
 }
 
 // resume 在部分版本会把续写落到「新 session id」的 jsonl（fork）；「＋ 新会话」的 tab 一开始也没有 id。
-// 认领规则：这个 tab 启动之后仍在更新、同引擎、且没被其它 tab 认领的最新 session。
-// 有旧标签时还要求旧 id 已断更（lastT 停在 tab 启动附近）——正常续写同一个 id 时绝不换标签。
+// 认领规则：仅认领当前真正打开（open=true）、本 tab 启动后仍在更新、同引擎且未被其它 tab 认领的会话；
+// 已挂活会话（cur.open=true）的 tab 绝不换绑，防止死子代理/单次命令把运行中 tab 劫持走引发标题跳变与 WebGL 重建。
 function adoptLiveSessions() {
   const byProj = new Map(sessUI.projects.map((p) => [p.path, p.sessions]));
+  const byId = new Map();
+  sessUI.projects.forEach((p) => p.sessions.forEach((s) => byId.set(s.id, s)));
   const claimed = sessionOpenIds();
   term.sessions.forEach((t) => {
     if (t.dead || !t.claudeProj) return;
     const list = byProj.get(t.claudeProj);
     if (!list) return;
-    const cur = t.claudeSessionId ? list.find((x) => x.id === t.claudeSessionId) : null;
-    const cand = list.find((x) => x.id !== t.claudeSessionId && (!t.sessionAgent || x.agent === t.sessionAgent) && !claimed.has(x.id) && x.lastT > (t.sessSpawnT || 0));
+    const cur = t.claudeSessionId ? byId.get(t.claudeSessionId) : null;
+    if (t.claudeSessionId && (!cur || cur.open)) return; // 旧会话仍存活或不在当前列表时绝不盲目覆盖
+    const cand = list.find((x) => x.id !== t.claudeSessionId && x.open && (!t.sessionAgent || x.agent === t.sessionAgent) && !claimed.has(x.id) && x.lastT > (t.sessSpawnT || 0));
     if (!cand) return;
-    if (!cur || (cand.lastT > cur.lastT && cur.lastT < (t.sessSpawnT || 0) + 15000)) {
+    if (!t.claudeSessionId || (cand.lastT > cur.lastT && cur.lastT < (t.sessSpawnT || 0) + 15000)) {
       t.claudeSessionId = cand.id;
       t.sessionAgent = cand.agent || t.sessionAgent || 'claude';
       t.sessionModel = cand.resumeModel || '';
+      t._aliveMiss = 0;
       claimed.add(cand.id);
       term.persistTabs();
     }
@@ -2475,14 +2479,17 @@ function adoptLiveSessions() {
 }
 
 // ==== 二开: cockpit ==== 反向认领：手动敲 claudex / agy 或重启还原的 tab 没有 claudeSessionId 标记，
-// adoptLiveSessions 只认 claudeProj 轮不到它——侧栏名字换了 tab 标题却不动，点一下侧栏才补上。
-// 用注册表/锁反查（/api/session-host 读 FANBOX_TERM_ID → tab id）自动补标记，不用等用户点击。
+// 以及同 tab 内旧会话已退出/fork 后新起的活会话——统一用注册表/锁反查（/api/session-host 读 FANBOX_TERM_ID → tab id）
+// 原地接力补标记，不经 sessionAgent=null 中间态，避免无故拆装 WebGL 与抖动行高。
 async function adoptByHost() {
   if (adoptByHost._busy) return; // 15s 轮询防重入
   adoptByHost._busy = true;
   try {
+    const srvOpen = new Set();
+    sessUI.projects.forEach((p) => p.sessions.forEach((s) => { if (s.open) srvOpen.add(s.id); }));
+    const isEligible = (t) => !t.dead && (!t.claudeSessionId || !srvOpen.has(t.claudeSessionId));
+    if (!term.sessions.some(isEligible)) return; // 没有待认领或旧会话已离线的 tab
     const claimed = sessionOpenIds();
-    if (!term.sessions.some((t) => !t.dead && !t.claudeSessionId)) return; // 没有待认领的 tab
     let adopted = false;
     for (const p of sessUI.projects) {
       for (const s of p.sessions) {
@@ -2490,18 +2497,24 @@ async function adoptByHost() {
         try {
           const h = await api('/api/session-host?id=' + encodeURIComponent(s.id) + '&agent=' + encodeURIComponent(s.agent || ''));
           if (!h || !h.open || !h.termId) continue; // termId=null → 跑在 iTerm/Warp 等外部宿主
-          const t = term.sessions.find((x) => !x.dead && !x.claudeSessionId && x.id === h.termId);
+          const t = term.sessions.find((x) => isEligible(x) && x.id === h.termId);
           if (!t) continue;
+          if (t.claudeSessionId) {
+            const oldH = await api('/api/session-host?id=' + encodeURIComponent(t.claudeSessionId) + '&agent=' + encodeURIComponent(t.sessionAgent || ''));
+            if (oldH && oldH.ok && oldH.open) continue; // 原会话其实还活着，绝不顶掉
+            claimed.delete(t.claudeSessionId);
+          }
           t.claudeSessionId = s.id;
           t.sessionAgent = s.agent || 'claude';
           t.sessionModel = s.resumeModel || '';
           t.claudeProj = p.path;
+          t._aliveMiss = 0;
           claimed.add(s.id);
           adopted = true;
         } catch { /* 单个查询失败下轮再试 */ }
       }
     }
-    if (adopted) { syncSessTabTitles(); term.renderTabs(); refreshSessionOpenState(); }
+    if (adopted) { syncSessTabTitles(); term.renderTabs(); refreshSessionOpenState(); term.persistTabs(); }
   } finally { adoptByHost._busy = false; }
 }
 
@@ -2512,8 +2525,9 @@ async function adoptByHost() {
 async function checkSessionTabsAlive() {
   if (checkSessionTabsAlive._busy) return; // 防 15s/20s 双定时器重入并发轰炸 /api/session-host
   checkSessionTabsAlive._busy = true;
-  let changed = false;
+  let changed = false, adoptedInPlace = false;
   try {
+    const claimed = sessionOpenIds();
     for (const t of term.sessions) {
       if (t.dead || !t.claudeSessionId) continue;
       if (Date.now() - (t.sessSpawnT || 0) < 15000) continue; // 刚开的 tab 给 15s 宽限（agent 可能还没起来）
@@ -2525,12 +2539,29 @@ async function checkSessionTabsAlive() {
           t._aliveMiss = (t._aliveMiss || 0) + 1;
           if (t._aliveMiss < 2) continue;
           t._aliveMiss = 0;
+          // 摘标前先看同 tab 是否已有新活会话接力（如 resume fork / 重开），原地换绑免拆 WebGL
+          let rebound = false;
+          for (const p of sessUI.projects) {
+            for (const s of p.sessions) {
+              if (!s.open || claimed.has(s.id)) continue;
+              const nh = await api('/api/session-host?id=' + encodeURIComponent(s.id) + '&agent=' + encodeURIComponent(s.agent || ''));
+              if (nh && nh.open && nh.termId === t.id) {
+                claimed.delete(t.claudeSessionId);
+                t.claudeSessionId = s.id; t.sessionAgent = s.agent || 'claude'; t.sessionModel = s.resumeModel || ''; t.claudeProj = p.path;
+                claimed.add(s.id); rebound = true; changed = true; adoptedInPlace = true; break;
+              }
+            }
+            if (rebound) break;
+          }
+          if (rebound) continue;
+          claimed.delete(t.claudeSessionId);
           t.claudeSessionId = null; t.sessionAgent = null; t.sessionModel = null; t.claudeProj = null; changed = true;
           t.title = baseOf(t.cwd || t.startDir || '') || 'shell';
         }
       } catch { /* 服务端没起来就当没变化 */ }
     }
   } finally { checkSessionTabsAlive._busy = false; }
+  if (adoptedInPlace) { syncSessTabTitles(); term.persistTabs(); }
   if (changed) { refreshSessionOpenState(); term.renderTabs(); }
 }
 
@@ -6627,7 +6658,7 @@ if (window.fanboxPty) {
 }
 // 文件变化 → 自动刷新列表（看着 agent 干活）；编辑中不动预览，避免吞掉未保存内容
 if (window.fanboxFs) {
-  let rt = null;
+  let rt = null, pvDirty = false;
   state.changed = new Map(); // 顶层名 → { count, files:Set, ts }
   let sweep = null;
   const scheduleSweep = () => {
@@ -6673,11 +6704,13 @@ if (window.fanboxFs) {
       scheduleSweep();
       igniteCard(top, rec.count); // 当场点亮这张卡（不等 250ms 刷新）
     }
+    if (!filename || dir.replace(/\/$/, '') + '/' + String(filename) === state.selected) pvDirty = true;
     clearTimeout(rt);
     rt = setTimeout(async () => {
+      const needPv = pvDirty; pvDirty = false;
       await refresh();
       if (follow.on && follow.path && state.selected === follow.path) return; // 跟随有自己的实时渲染，别用 openPreview 顶掉（md 会被转进编辑器）
-      if (state.selected && !$('#preview').classList.contains('hidden') && !$('#ed-host') && !imgEditState) {
+      if (needPv && state.selected && !$('#preview').classList.contains('hidden') && !$('#ed-host') && !imgEditState) {
         const e = state.entries.find((x) => x.path === state.selected) || (cockpitOn() ? cockpitPreview.activeFile() : null);
         if (e && (e.kind === 'text' || e.kind === 'image')) openPreview({ ...e, mtime: Date.now() });
       }

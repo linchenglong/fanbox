@@ -212,6 +212,17 @@
   2. **三引擎活会话两级保送**：`listAgySummaries(extraIds)` / `listDevinSessions(extraIds)` 支持把掉出全局 `LIMIT 500` 的活会话 ID 按白名单校验补查回来（若所属项目不在 `agentProjects` 中一并补入）；`agentSessions()` 引入 `takeWithLive(arr, 50, isLive)`，Claude / Agy / Devin 单引擎及合并截断均保证 `open = true` 的活会话永不被切掉
 - **实测验证（2026-12-01）**：用空转装置跑真实数据：`baa-skill-hub` 下 50 条 `research` 及全局 5 条 `self` 子代理全部清零（0 泄漏），原失联的 7 个 + 1 个活 `agy` 会话（8/8）全部回归且 `open = true`；内存极限压测把全局 `LIMIT 500` 压到 `LIMIT 3`、单项目 `50` 压到 `2`，全平台 17/17 活会话（agy + devin）零遗漏保送
 
+### 27. v1.7.3 修复活会话被死会话劫持引发的 Tab 名跳变、终端周期闪烁重绘与分栏过渡重排
+
+- **根因**：
+  1. **Tab 名三态轮回跳变 + 左侧终端每 30~45s 闪烁重绘（主因）**：① `adoptLiveSessions()`（`public/app.js`）未校验候选会话 `x.open === true`，也未保护当前已存活会话 `cur.open === true`——当运行中的老会话（如 `super baa迭代` `5ca7fadf`）因 `conversation_summaries.db` `last_modified_time` 滞后于单会话库 `.db` 落盘时间而满足 `cur.lastT < sessSpawnT + 15000`，且同项目存在更新的已关闭会话（如子代理或单次命令）时，每 15s 被误劫持到死会话；② 随后 20s `checkSessionTabsAlive()` 连续 2 次探测死会话 `open: false`，清空 `sessionAgent = null` 回退目录名，触发 `applyAgentStyle` 摘除 `.is-agy` 28% 暗色遮罩、将 `lineHeight` 从 `1.42` 切回 `1.2`、销毁重建 `WebglAddon` 并调用 `fit()`（`119×44 → 119×51` 发 `SIGWINCH` 迫使 `agy` 全屏重绘）；③ 下一轮 `adoptByHost()` 又按 `FANBOX_TERM_ID` 认回原活会话，再次翻转遮罩、`1.2 → 1.42` 重建 WebGL 并 `fit()`（`119×51 → 119×44` 二次全屏重绘），形成无限循环
+  2. **驾驶舱右侧预览分栏过渡与跨目录监听重刷（次因）**：① 上游 `#main-body.lay-anim #preview` 带 `0.22s` `flex-basis/width` 过渡与 `edIn` 动画，驾驶舱下 `#preview` 与 `#xterm-host` 同处 `#term-body` 横向分栏，过渡期间每帧触发 `ResizeObserver -> fitActive()` 连续向 PTY 轰炸十余次 `SIGWINCH` 重排；② `fanboxFs.onChanged` 未核对变更文件是否等于当前 `state.selected`，`state.cwd` 下任意无关文件变动都会重跑只读预览的 `openPreview`；③ `liveAgySessions`/`liveDevinSessions` 的 `pgrep` 缺 `-a`（被祖先进程自身调用时漏检当前会话）且 `lsof` 未扩 `maxBuffer`（并发多子代理时易触顶 1MB 默认上限）
+- **改法**：
+  1. **收紧会话认领与原地接力（`public/app.js`）**：`adoptLiveSessions` 强制要求候选 `x.open === true`，且当前已挂活会话（`cur.open === true`）绝不覆盖；`adoptByHost` 与 `checkSessionTabsAlive` 支持同 tab 旧会话退出/fork 后直接原地接力新活会话，不经 `sessionAgent = null` 中间态、零 WebGL 拆装
+  2. **补齐单会话库真实活跃时间与探活缓冲（`server.js`）**：`agyConvMeta` 提取单会话 `.db`（及非空 `.db-wal`）真实写入时间与摘要库 `lastT` 取 `Math.max`；`liveAgySessions`/`liveDevinSessions` 补 `pgrep -a` 与 `lsof` `16MB maxBuffer`
+  3. **消除分栏过渡抖动与无关重刷（`public/style.css`、`public/app.js`）**：`#app.cockpit #preview` 显式设 `transition: none !important; animation: none;` 单帧到位；`fanboxFs.onChanged` 仅在变更文件命中 `state.selected` 时刷新预览
+- **实测验证（2026-12-02）**：8 项红→绿回归测试全过（复现原代码 3 态标题跳变 + 2 次 WebGL 重建 + 2 次 `fit()` 重排 → 修复后 0 跳变 / 0 重建 / 0 重排）；空转装置跑真实数据验证 `super baa迭代` `lastT` 同步至真实 `.db` 写入时间且当前 FanBox 会话呈 `running`；经 CDP 9223 热补正在运行的实例实测 `t1` 稳锁 `super baa迭代`、`webglDisposed = 0`、`#preview` `transitionDuration = 0s`
+
 ## 已知限制
 
 - xterm canvas 渲染与 CoreText 存在先天字形差异，字重 500 追回约九成观感

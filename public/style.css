@@ -1452,7 +1452,7 @@ body { transition: background-color 0.28s ease, color 0.28s ease; }
 .xterm-instance.is-devin .xterm.enable-mouse-events { cursor: text; }
 #app.cockpit #preview-resizer { cursor: col-resize !important; flex: 0 0 9px; width: 9px; margin: 0 -4px; height: auto; z-index: 15; }
 #app.cockpit #preview-resizer::after { inset: 0 3.5px; }
-#app.cockpit #preview { border-top: none !important; border-left: 1px solid var(--border); height: 100%; }
+#app.cockpit #preview { border-top: none !important; border-left: 1px solid var(--border); height: 100%; transition: none !important; animation: none; }
 body:has(#preview-resizer.dragging) iframe, body:has(#preview-resizer.dragging) #xterm-host { pointer-events: none; }
 body:has(#preview-resizer.dragging) #preview { transition: none !important; }
 

@@ -949,7 +949,7 @@ async function listAgySummaries(extraIds = []) {
 async function liveAgySessions(force = false) {
   if (!force && Date.now() - liveAgyCache.at < 5000) return liveAgyCache.map;
   const pids = await new Promise((resolve) => {
-    execFile('pgrep', ['-x', 'agy'], { timeout: 2000 }, (err, out) => {
+    execFile('pgrep', ['-a', '-x', 'agy'], { timeout: 2000 }, (err, out) => {
       if (err && err.killed) { resolve(null); return; }
       resolve(String(out || '').split('\n').map((s) => Number(s.trim())).filter(Boolean));
     });
@@ -958,8 +958,8 @@ async function liveAgySessions(force = false) {
   const map = new Map();
   if (pids.length) {
     const out = await new Promise((resolve) => {
-      execFile('/usr/sbin/lsof', ['-nP', '-a', '-p', pids.join(','), '-F', 'pn'], { timeout: 3000 }, (err, stdout) => {
-        if (err && err.killed) { resolve(null); return; }
+      execFile('/usr/sbin/lsof', ['-nP', '-a', '-p', pids.join(','), '-F', 'pn'], { timeout: 3000, maxBuffer: 16 * 1024 * 1024 }, (err, stdout) => {
+        if (err && (err.killed || err.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER')) { resolve(null); return; }
         resolve(String(stdout || ''));
       });
     });
@@ -995,8 +995,12 @@ function decodeAgyTailModel(hexStr) {
 
 async function agyConvMeta(convId) {
   const fp = path.join(AGY_CONV_DIR, convId + '.db');
-  const sig = await sqliteDbSig(fp);
-  if (!sig) return { stepStatus: 0, model: '' };
+  let st, wal = null;
+  try { st = await fsp.stat(fp); } catch { return { stepStatus: 0, model: '', dbMtime: 0 }; }
+  try { wal = await fsp.stat(fp + '-wal'); } catch { /* 非 WAL 或已 checkpoint */ }
+  const sig = `${st.size}:${st.mtimeMs}:${wal ? wal.size + ':' + wal.mtimeMs : 0}`;
+  // wal.size === 0 时只读查询/checkpoint 也会刷新 .db-wal mtime，仅采信非空 WAL 或主库真实落盘时间
+  const dbMtime = Math.round(wal && wal.size > 0 ? Math.max(st.mtimeMs, wal.mtimeMs) : st.mtimeMs);
   const hit = agyStepCache.get(convId);
   if (hit && hit.sig === sig) return hit;
   let stepStatus = 0, model = '';
@@ -1007,9 +1011,9 @@ async function agyConvMeta(convId) {
       stepStatus = Number(rows[0].step_status) || 0;
       model = decodeAgyTailModel(rows[0].tail_hex);
     }
-  } catch { return hit || { stepStatus: 0, model: '' }; }
+  } catch { return hit || { stepStatus: 0, model: '', dbMtime }; }
   if (agyStepCache.size > 500) agyStepCache.clear();
-  const entry = { sig, stepStatus, model };
+  const entry = { sig, stepStatus, model, dbMtime };
   agyStepCache.set(convId, entry);
   return entry;
 }
@@ -1108,7 +1112,7 @@ async function listDevinSessions(extraIds = []) {
 async function liveDevinSessions(force = false) {
   if (!force && Date.now() - liveDevinCache.at < 5000) return liveDevinCache.map;
   const pids = await new Promise((resolve) => {
-    execFile('pgrep', ['-x', 'devin'], { timeout: 2000 }, (err, out) => {
+    execFile('pgrep', ['-a', '-x', 'devin'], { timeout: 2000 }, (err, out) => {
       if (err && err.killed) { resolve(null); return; }
       resolve(String(out || '').split('\n').map((s) => Number(s.trim())).filter(Boolean));
     });
@@ -1117,8 +1121,8 @@ async function liveDevinSessions(force = false) {
   const map = new Map();
   if (pids.length) {
     const out = await new Promise((resolve) => {
-      execFile('/usr/sbin/lsof', ['-nP', '-a', '-p', pids.join(','), '-F', 'pn'], { timeout: 3000 }, (err, stdout) => {
-        if (err && err.killed) { resolve(null); return; }
+      execFile('/usr/sbin/lsof', ['-nP', '-a', '-p', pids.join(','), '-F', 'pn'], { timeout: 3000, maxBuffer: 16 * 1024 * 1024 }, (err, stdout) => {
+        if (err && (err.killed || err.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER')) { resolve(null); return; }
         resolve(String(stdout || ''));
       });
     });
@@ -3113,11 +3117,12 @@ async function agentSessions() {
       try {
         const open = agyLiveMap.has(r.id);
         const meta = await agyConvMeta(r.id);
-        const status = open ? await decideAgySessionStatus(r, meta.stepStatus, activeWindowMs, now) : null;
+        const lastT = Math.max(r.lastT || 0, meta.dbMtime || 0);
+        const status = open ? await decideAgySessionStatus({ ...r, lastT }, meta.stepStatus, activeWindowMs, now) : null;
         const resumeModel = meta.model && !isSameModel(meta.model, defModels.agyDef) ? meta.model : '';
         sessions.push({
           id: r.id, agent: 'agy', title: r.title, name: names[r.id] || '', model: meta.model || '', resumeModel,
-          lastT: r.lastT, userMsgs: Math.max(1, Math.floor(r.stepCount / 2)),
+          lastT, userMsgs: Math.max(1, Math.floor(r.stepCount / 2)),
           open, status,
         });
       } catch { /* */ }
