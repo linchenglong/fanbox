@@ -4636,6 +4636,7 @@ const term = {
     // ==== 二开: 点击终端输入框任意位置移动光标（覆盖 Claude Code / Antigravity / Devin）====
     this.bindInputClick(sess);
     this.bindDevinMouseGuard(sess);
+    this.bindCursorImeGuard(sess);
 
     // 右键菜单：复制/粘贴
     host.addEventListener('contextmenu', (e) => {
@@ -5216,6 +5217,78 @@ const term = {
       if (this.isDevinMouseGuard(sess, xterm)) return true;
       return origForce(ev);
     };
+  },
+  // ==== 二开: 终端光标与中文输入法防跳动保护（同步输出锚点锁 + 拼音首帧坐标对齐 + 屏蔽非标准制表位）====
+  // 1) stray ESC H / C1 HTS(0x88) 会在 xterm buffer.tabs 永久钉入非 8 倍数幽灵制表位，
+  //    导致 bubbletea/ultraviolet(agy) 发 CBT(\x1b[nZ]) 逢 8 倍数列向右偏 8 格悬空、下字弹回形成行内横跳；
+  // 2) xterm 6 在 DEC Mode 2026 同步输出(\x1b[?2026h..l)期间锁了 WebGL 渲染但未锁 _syncTextArea/updateCompositionElements/handleCursorMove，
+  //    agy 整屏重绘拆成 ~11 个 IPC 分片时会把 IME 锚点与拼音预览条满屏乱甩；
+  // 3) CompositionHelper.compositionstart 切 active 时未刷新坐标，首帧会闪回上一次输入留下的旧 left/top。
+  bindCursorImeGuard(sess) {
+    const xterm = sess && sess.xterm;
+    const core = xterm && xterm._core;
+    if (!core || xterm._fbCursorImeGuarded) return;
+    xterm._fbCursorImeGuarded = true;
+    try {
+      // ① 清理可能残留的非标准制表位，并屏蔽 stray ESC H / C1 HTS
+      const step = (xterm.options && xterm.options.tabStopWidth) || 8;
+      const bufs = core._bufferService && core._bufferService.buffers;
+      for (const b of [bufs && bufs.normal, bufs && bufs.alt]) {
+        if (!b || !b.tabs) continue;
+        for (const k of Object.keys(b.tabs)) {
+          if (Number(k) % step !== 0) delete b.tabs[k];
+        }
+      }
+      if (core._inputHandler && typeof core._inputHandler.tabSet === 'function') {
+        core._inputHandler.tabSet = () => true;
+      }
+      // ② 同步输出期间锁定 IME 锚点、拼音框更新与光标闪烁重置，帧尾落定后统一补齐
+      const dm = core.coreService && core.coreService.decPrivateModes;
+      const rs = core._renderService;
+      const ch = core._compositionHelper;
+      if (dm) {
+        const isSync = () => !!dm.synchronizedOutput;
+        let taDirty = false, compDirty = false, curDirty = false;
+        const origSyncTA = typeof core._syncTextArea === 'function' ? core._syncTextArea.bind(core) : null;
+        const origUpdateComp = ch && typeof ch.updateCompositionElements === 'function' ? ch.updateCompositionElements.bind(ch) : null;
+        const origHandleCur = rs && typeof rs.handleCursorMove === 'function' ? rs.handleCursorMove.bind(rs) : null;
+        if (origSyncTA) {
+          core._syncTextArea = () => {
+            if (isSync()) { taDirty = true; return; }
+            return origSyncTA();
+          };
+        }
+        if (origUpdateComp) {
+          ch.updateCompositionElements = (dontRecurse) => {
+            if (isSync()) { compDirty = true; return; }
+            return origUpdateComp(dontRecurse);
+          };
+        }
+        if (origHandleCur) {
+          rs.handleCursorMove = () => {
+            if (isSync()) { curDirty = true; return; }
+            return origHandleCur();
+          };
+        }
+        const flush = () => {
+          if (isSync() || (!taDirty && !compDirty && !curDirty)) return;
+          if (curDirty) { curDirty = false; if (origHandleCur) origHandleCur(); }
+          if (taDirty) { taDirty = false; if (origSyncTA) origSyncTA(); }
+          if (compDirty) { compDirty = false; if (origUpdateComp) origUpdateComp(true); }
+        };
+        if (typeof xterm.onRender === 'function') xterm.onRender(flush);
+        if (typeof xterm.onWriteParsed === 'function') xterm.onWriteParsed(flush);
+      }
+      // ③ 拼音启动瞬间立刻对齐当前光标坐标，消除首帧残影闪回旧位置
+      if (ch && typeof ch.compositionstart === 'function') {
+        const origStart = ch.compositionstart.bind(ch);
+        ch.compositionstart = () => {
+          const r = origStart();
+          try { if (typeof ch.updateCompositionElements === 'function') ch.updateCompositionElements(true); } catch { /* */ }
+          return r;
+        };
+      }
+    } catch { /* xterm 内部结构变化时静默降级 */ }
   },
   // 轮到你了：终端边缘呼吸几秒，余光可感（agent 干完一段、把球踢回给你）
   awaitGlow() {
