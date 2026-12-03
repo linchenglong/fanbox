@@ -223,6 +223,16 @@
   3. **消除分栏过渡抖动与无关重刷（`public/style.css`、`public/app.js`）**：`#app.cockpit #preview` 显式设 `transition: none !important; animation: none;` 单帧到位；`fanboxFs.onChanged` 仅在变更文件命中 `state.selected` 时刷新预览
 - **实测验证（2026-12-02）**：8 项红→绿回归测试全过（复现原代码 3 态标题跳变 + 2 次 WebGL 重建 + 2 次 `fit()` 重排 → 修复后 0 跳变 / 0 重建 / 0 重排）；空转装置跑真实数据验证 `super baa迭代` `lastT` 同步至真实 `.db` 写入时间且当前 FanBox 会话呈 `running`；经 CDP 9223 热补正在运行的实例实测 `t1` 稳锁 `super baa迭代`、`webglDisposed = 0`、`#preview` `transitionDuration = 0s`
 
+### 28. v1.7.4 驾驶舱预览默认悬浮抽屉（零终端重绘）& Prompt XML 标签 Markdown 渲染修复
+
+- **根因**：
+  1. **长会话开关右侧预览闪屏重绘 2~3 秒**：驾驶舱原采用 `#term-body` flex 并排挤压布局，开/关右侧预览会让 `#xterm-host` 宽度对半变化（如 `224 ↔ 120` 列），触发 `xterm.onResize` → `fanboxPty.resize` 发送 `SIGWINCH`。前端 xterm 重排 5000 行仅需 `4.5ms`，真正耗时 2~3 秒的是底层 `agy` CLI 收到列宽变更后清屏重绘整个长对话历史
+  2. **含 XML 分区标签的 Prompt Markdown 展示错乱**：`<role>`、`<system_confidentiality>`、`<work_protocol>` 等独占一行的非标准 HTML 标签会触发 CommonMark HTML Block（吞到下一个空行），导致首段及无空行的整块列表完全停止 Markdown 解析（`**`、反引号、列表全裸奔），且反引号内标签名落入 DOMPurify 被剥离成空反引号、外层结构标签本身消失；同时触发 Milkdown Crepe 试错创建后再判有损销毁回退
+- **改法**：
+  1. **驾驶舱右侧预览默认悬浮抽屉 + 顶栏一键切并排（`public/style.css`、`public/app.js`）**：`#app.cockpit #term-body.pv-overlay` 下 `#preview`（`:not(.is-max):not(:has(.imgedit-tools))`）改为 `position: absolute` 右侧覆盖抽屉（`--cockpit-pvw` 控宽、左边缘拖拽条精确贴边、柔和左投影），开/关/拖拽/切 tab 均跳过 `animateLayout()` 与 `term.fitActive()`，零 `ResizeObserver`、零 `SIGWINCH`；预览顶栏新增「钉住并排 / 浮层覆盖」图标按钮（`fb_cockpit_pv_dock` 持久化），按需切并排时才触发一次 `term.fitActive()`
+  2. **Prompt 自定义 XML 标签预处理与直进阅读态（`public/app.js`、`public/style.css`）**：`mdHtml()` 接入 `preprocessXmlMd()`（跳过围栏代码块与行内反引号、保留全部标准 HTML5 标签与 URL 自动链接）：独占一行的配对自定义标签转为带标签徽章与左色条的 `.xml-block` 卡片并插入空行恢复内部完整 Markdown 解析，未配对标签渲染为 `.xml-tag-line`，行内裸自定义标签转义为 `code.xml-inline-tag` 防被 DOMPurify 吞空；`mdEditor()` 检出 `hasCustomXmlBlock` 时直接跳过 Crepe 试错直进只读阅读态
+- **实测验证（2026-12-03）**：在活 Electron 实例（CDP 9223）实测：① 真实 `prompts/router-catx.md` 渲染出全部 6 个 `.xml-block`、5 条有序列表、37 条无序列表、26 处加粗，零裸星号/零空反引号，且嵌套标签/孤立标签/代码块内标签/标准 `<details>`/`<style>` 注入拦截全部通过；② 悬浮抽屉模式在 5000 行历史会话上完整走完「打开预览 → 拖拽调宽 `960→780px` → 全屏 `2560px` → 退出全屏 → 关闭预览」，全程 `#xterm-host` 宽度变化 `0px`、`ResizeObserver = 0`、`fanboxPty.resize = 0`，截图肉眼核验卡片排版与列表缩进正常
+
 ## 已知限制
 
 - xterm canvas 渲染与 CoreText 存在先天字形差异，字重 500 追回约九成观感

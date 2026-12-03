@@ -24,7 +24,7 @@ grep -an "==== 二开" server.js public/app.js public/style.css electron/main.js
 | 功能 | 服务端 | 前端 |
 |---|---|---|
 | cockpit 布局（隐藏文件区） | — | app.js `applyCockpit`/`fbCockpit`，style.css `#app.cockpit` |
-| 按 tab 隔离的终端右侧文件预览 | `/api/locate`（附带单文件 `entry`） | `cockpitPreview`（`s.cockpitFile` 随 `term.activate` 切换、关闭即清 `#preview-body`）、`mdHtml`（DOMPurify 消毒并禁 `<style>`/`<link>`）、`#term-body` 右侧挂载 `#preview`（`#app.cockpit #preview` 禁过渡动画单帧到位，`onChanged` 仅命中 `state.selected` 重刷）、`openTermPath`（含 `file://` 与 `:line` 跳行） |
+| 按 tab 隔离的终端右侧文件预览 | `/api/locate`（附带单文件 `entry`） | `cockpitPreview`（`s.cockpitFile` 随 `term.activate` 切换、关闭即清 `#preview-body`）、`mdHtml` + `preprocessXmlMd`（DOMPurify 消毒并禁 `<style>`/`<link>`，Prompt 自定义 XML 块标签渲染为 `.xml-block` 卡片且内部恢复完整 Markdown）、`#term-body.pv-overlay`（默认右侧悬浮抽屉零 SIGWINCH/零重绘 + 顶栏一键切换「钉住并排」`fb_cockpit_pv_dock`，`onChanged` 仅命中 `state.selected` 重刷）、`openTermPath`（含 `file://` 与 `:line` 跳行） |
 | Office 三件套原地预览 | `/api/office`（OOXML `zlib` 直解 + LibreOffice PDF 缓存 + `textutil`/`xlrd` 兜底） | `renderOfficePreview`（Excel 多 Sheet 表 / Word 富文本含图 / PPT 原版 PDF·卡片流） |
 | 原模型记忆续接 / 重启自动恢复 tab | `parseClaudeSession` & `agyConvMeta`（含单会话 `.db` 真实落盘时间修正 `lastT`）& `listDevinSessions` + `readDefaultAgentModels`（默认模型置空 `resumeModel`） | `buildSessionResumeCmd`（仅非默认模型拼 `--model '...'`，默认模型走裸续接）、`persistTabs`/`restore` |
 | 侧栏三引擎 session 列表 | `/api/agent-sessions`（Claude jsonl + Agy SQLite `agent_name=''` 滤子代理 + Devin SQLite，`takeWithLive` 保送活会话）、`/api/session-name` | app.js `loadAgentProjects`/`sessLi`/`openSession`（项目树默认全部收起 `sessUI.expanded`）、引擎图标 `.sess-agent-ic` |
@@ -42,7 +42,7 @@ grep -an "==== 二开" server.js public/app.js public/style.css electron/main.js
 ## 配置键速查
 
 - `~/.fanbox/config.json`：`sessionResumeCmd`（默认 `claudex -r {id}`）、`sessionNewCmd`（默认 `claudex`）、`agyResumeCmd`（默认 `agy --conversation {id}`）、`agyNewCmd`（默认 `agy`）、`devinResumeCmd`（默认 `devin -r {id}`）、`devinNewCmd`（默认 `devin`）、`sessionNames`（改名 map）、`sessionActiveWindowMs`（running 活跃窗，默认 60000）
-- localStorage：`fb_cockpit`、`fb_cockpit_pvw`（终端右侧预览宽）、`fb_term_tabs`（含会话 ID/引擎/非默认模型/右侧文件/分组归属的恢复快照）、`fb_term_groups`（自定义 Tab 分组定义）、`fb_term_font`（默认 PT Mono）、`fb_term_fontsize`（默认 18）、`fb_term_fontweight`（默认 500）、`fb_term_scroll`（滚速 1-15，默认 3）、`fb_term_bgimg`/`fb_term_bgmask`（垫图）、`fb_sess_pinned`（置顶）
+- localStorage：`fb_cockpit`、`fb_cockpit_pvw`（终端右侧预览宽）、`fb_cockpit_pv_dock`（驾驶舱预览并排开关：默认空/`0` 走悬浮抽屉零重绘、`1` 钉住并排）、`fb_term_tabs`（含会话 ID/引擎/非默认模型/右侧文件/分组归属的恢复快照）、`fb_term_groups`（自定义 Tab 分组定义）、`fb_term_font`（默认 PT Mono）、`fb_term_fontsize`（默认 18）、`fb_term_fontweight`（默认 500）、`fb_term_scroll`（滚速 1-15，默认 3）、`fb_term_bgimg`/`fb_term_bgmask`（垫图）、`fb_sess_pinned`（置顶）
 - 仓库外配套脚本（`~/bin/`）：`fanbox`（启停器，含 CDP 9223 + 清污染环境 + 修 spawn-helper）、`claudex`、`agy`（静态注入内网代理 `10.71.96.37:8080` + 默认注入 `--dangerously-skip-permissions`）、`devin`（自适应内网代理 + 登录态兜底 + 默认注入 `--permission-mode dangerous --respect-workspace-trust false` + 交互会话外包 `tmux -L devin` 渲染 `~/.config/devin/statusline/tmux.conf` 状态栏）
 
 ## 踩坑警示（违反必翻车）
