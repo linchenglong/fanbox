@@ -9,10 +9,150 @@ const apiPost = (p, body) => fetch(p, { method: 'POST', headers: { 'Content-Type
 // md 是 agent 和外部写进来的：<style> 会直接污染 FanBox 主窗口布局（如 body{display:flex} 挤扁界面），
 // <img onerror>/<script> 会跑在握着 fanboxPty 的上下文里；DOMPurify 默认放行 <style>，必须显式禁掉。
 const MD_PURIFY = { ADD_ATTR: ['target'], FORBID_TAGS: ['style', 'link'] };
+// ==== 二开: Prompt 自定义 XML 标签 Markdown 预处理 ====
+// 独占一行的 <role>/<system_confidentiality> 等非标准 HTML 标签在 CommonMark 下会触发 HTML Block，
+// 导致后续正文/列表直到下一个空行全部停止 Markdown 解析，且反引号内标签被 DOMPurify 当未知标签吞空。
+// 这里跳过代码块与行内反引号，把非标准 HTML 块标签转为带徽章标题的 .xml-block + 空行，让内部完整走 Markdown 渲染。
+const STD_HTML_TAGS = new Set([
+  'a','abbr','address','area','article','aside','audio','b','base','bdi','bdo','blockquote','body','br','button',
+  'canvas','caption','cite','code','col','colgroup','data','datalist','dd','del','details','dfn','dialog','div','dl','dt',
+  'em','embed','fieldset','figcaption','figure','footer','form','h1','h2','h3','h4','h5','h6','head','header','hgroup',
+  'hr','html','i','iframe','img','input','ins','kbd','label','legend','li','link','main','map','mark','menu','meta',
+  'meter','nav','noscript','object','ol','optgroup','option','output','p','param','picture','pre','progress','q','rp','rt',
+  'ruby','s','samp','script','search','section','select','slot','small','source','span','strong','style','sub','summary',
+  'sup','svg','table','tbody','td','template','textarea','tfoot','th','thead','time','title','tr','track','u','ul','var','video','wbr',
+]);
+const XML_OPEN_LINE_RE = /^\s*<([A-Za-z][A-Za-z0-9_-]*)(\s+(?:[^<>]|"[^"]*"|'[^']*')*)?\s*(\/)?>\s*$/;
+const XML_CLOSE_LINE_RE = /^\s*<\/([A-Za-z][A-Za-z0-9_-]*)\s*>\s*$/;
+const XML_INLINE_TAG_RE = /<(\/?)([A-Za-z][A-Za-z0-9_-]*)(\s+(?:[^<>]|"[^"]*"|'[^']*')*)?\s*(\/?)>/g;
+function isCustomXmlTag(name) {
+  return !!name && !STD_HTML_TAGS.has(name.toLowerCase());
+}
+function hasCustomXmlBlock(md) {
+  const lines = String(md || '').split(/\r?\n/);
+  let fence = null;
+  for (const line of lines) {
+    const fm = /^\s*(`{3,}|~{3,})/.exec(line);
+    if (fm) {
+      if (!fence) fence = { ch: fm[1][0], len: fm[1].length };
+      else if (fm[1][0] === fence.ch && fm[1].length >= fence.len && /^\s*$/.test(line.slice(fm[0].length))) fence = null;
+      continue;
+    }
+    if (fence) continue;
+    const om = XML_OPEN_LINE_RE.exec(line);
+    if (om && isCustomXmlTag(om[1]) && !line.includes('://')) return true;
+    const cm = XML_CLOSE_LINE_RE.exec(line);
+    if (cm && isCustomXmlTag(cm[1])) return true;
+  }
+  return false;
+}
+function escapeInlineCustomXml(line) {
+  if (!line.includes('<')) return line;
+  let out = '', i = 0;
+  const n = line.length;
+  const flushPlain = (seg) => seg.replace(XML_INLINE_TAG_RE, (m, _sl, name) => {
+    if (!isCustomXmlTag(name) || m.includes('://')) return m;
+    return `<code class="xml-inline-tag">${escapeHtml(m)}</code>`;
+  });
+  let plainStart = 0;
+  while (i < n) {
+    if (line[i] === '`') {
+      let j = i;
+      while (j < n && line[j] === '`') j++;
+      const ticks = line.slice(i, j);
+      const end = line.indexOf(ticks, j);
+      if (end !== -1) {
+        if (i > plainStart) out += flushPlain(line.slice(plainStart, i));
+        out += line.slice(i, end + ticks.length);
+        i = end + ticks.length;
+        plainStart = i;
+        continue;
+      }
+      i = j;
+      continue;
+    }
+    i++;
+  }
+  if (plainStart < n) out += flushPlain(line.slice(plainStart));
+  return out;
+}
+function preprocessXmlMd(md) {
+  const src = String(md || '');
+  if (!src.includes('<')) return src;
+  const lines = src.split(/\r?\n/);
+  const openLines = new Map();
+  const closeLines = new Set();
+  const singleLines = new Map();
+  const stack = [];
+  let fence = null;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const fm = /^\s*(`{3,}|~{3,})/.exec(line);
+    if (fm) {
+      if (!fence) fence = { ch: fm[1][0], len: fm[1].length };
+      else if (fm[1][0] === fence.ch && fm[1].length >= fence.len && /^\s*$/.test(line.slice(fm[0].length))) fence = null;
+      continue;
+    }
+    if (fence) continue;
+    const om = XML_OPEN_LINE_RE.exec(line);
+    if (om && isCustomXmlTag(om[1]) && !line.includes('://')) {
+      const raw = line.trim();
+      if (om[3] === '/') singleLines.set(i, raw);
+      else stack.push({ idx: i, tag: om[1].toLowerCase(), raw });
+      continue;
+    }
+    const cm = XML_CLOSE_LINE_RE.exec(line);
+    if (cm && isCustomXmlTag(cm[1])) {
+      const target = cm[1].toLowerCase();
+      let matchPos = -1;
+      for (let k = stack.length - 1; k >= 0; k--) {
+        if (stack[k].tag === target) { matchPos = k; break; }
+      }
+      if (matchPos !== -1) {
+        while (stack.length - 1 > matchPos) {
+          const orphan = stack.pop();
+          singleLines.set(orphan.idx, orphan.raw);
+        }
+        const open = stack.pop();
+        openLines.set(open.idx, open.raw);
+        closeLines.add(i);
+      } else {
+        singleLines.set(i, line.trim());
+      }
+    }
+  }
+  while (stack.length) {
+    const orphan = stack.pop();
+    singleLines.set(orphan.idx, orphan.raw);
+  }
+  const out = [];
+  fence = null;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const fm = /^\s*(`{3,}|~{3,})/.exec(line);
+    if (fm) {
+      if (!fence) fence = { ch: fm[1][0], len: fm[1].length };
+      else if (fm[1][0] === fence.ch && fm[1].length >= fence.len && /^\s*$/.test(line.slice(fm[0].length))) fence = null;
+      out.push(line);
+      continue;
+    }
+    if (fence) { out.push(line); continue; }
+    if (openLines.has(i)) {
+      out.push(`<div class="xml-block"><div class="xml-block-head">${escapeHtml(openLines.get(i))}</div>`, '');
+    } else if (closeLines.has(i)) {
+      out.push('', '</div>', '');
+    } else if (singleLines.has(i)) {
+      out.push(`<div class="xml-tag-line">${escapeHtml(singleLines.get(i))}</div>`, '');
+    } else {
+      out.push(escapeInlineCustomXml(line));
+    }
+  }
+  return out.join('\n');
+}
 function mdHtml(md, opts) {
   const src = String(md || '');
   if (!window.marked || window.__noMarked || !window.DOMPurify) return escapeHtml(src);
-  return window.DOMPurify.sanitize(window.marked.parse(src, opts), MD_PURIFY);
+  return window.DOMPurify.sanitize(window.marked.parse(preprocessXmlMd(src), opts), MD_PURIFY);
 }
 
 // ---------- SVG 图标系统（替代 emoji，统一矢量审美） ----------
@@ -45,6 +185,7 @@ const SVG = {
   gitbranch: '<line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/>',
   eye: '<path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z"/><circle cx="12" cy="12" r="3"/>',
   maximize: '<polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/>',
+  dockcol: '<rect x="3" y="3" width="18" height="18" rx="2"/><line x1="13" y1="3" x2="13" y2="21"/>', // ==== 二开: 预览浮层/并排切换图标 ====
   minimize: '<polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/>',
   undo: '<polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/>',
   redo: '<polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>',
@@ -818,6 +959,8 @@ function renderPreviewActions(e) {
   const clip = window.fanboxClipboard;
   // 图标为主、文字精简：主操作「打开」留字，其余只留图标 + tooltip
   const acts = [
+    // ==== 二开: cockpit 预览浮层/并排切换（默认浮层覆盖零重绘，按需钉住并排）====
+    ...(cockpitOn() ? [{ id: 'preview-dockbtn', icon: ic('dockcol', 'currentColor', 15), cls: cockpitPreviewDocked() ? 'on' : '', title: cockpitPreviewDocked() ? '切回浮层覆盖（不挤终端、零重绘）' : '钉住并排（会挤压终端宽度）', fn: () => toggleCockpitPreviewDock() }] : []),
     { id: 'preview-maxbtn', icon: ic(previewMax ? 'minimize' : 'maximize', 'currentColor', 15), title: previewMax ? '退出全屏' : '全屏放大', fn: () => setPreviewMax() },
     { icon: ic('link', 'currentColor', 14), label: '打开', title: '默认应用打开', cls: 'primary', fn: () => openWith(e.path, 'default') },
     ...(e.kind === 'text' && !isMdName(e.name) ? [{ icon: ic('edit3', 'currentColor', 15), title: '编辑文本', fn: () => enterEditMode(e) }] : []), // md 预览即编辑，无需入口
@@ -858,7 +1001,8 @@ async function closePreview() {
   if (!await guardDirty()) return;
   mona.disposeIfAny(); crepe.disposeIfAny(); imgEditState = null;
   if (previewMax) setPreviewMax(false);
-  animateLayout();
+  const isOverlay = cockpitPreviewOverlay(); // ==== 二开: 浮层抽屉关预览不动终端宽度，跳过布局动画与 SIGWINCH ====
+  if (!isOverlay) animateLayout();
   $('#preview').classList.add('hidden');
   $('#preview-resizer').classList.add('hidden');
   $('#preview-body').innerHTML = ''; // ==== 二开: 关预览即清 DOM，防止旧预览节点/样式残留 ====
@@ -870,7 +1014,7 @@ async function closePreview() {
     cockpitPreview._shownPath = '';
     term.persistTabs();
   }
-  term.fitActive();
+  if (!isOverlay) term.fitActive();
 }
 function lightbox(path, nativeImg, mtime) {
   // heic/heif/tiff 无法渲染原图，放大也用大尺寸缩略图
@@ -978,13 +1122,15 @@ function bindSidebarResizer() {
 function applyPreviewSize() {
   const pv = $('#preview');
   if (!pv || pv.classList.contains('hidden')) return;
-  // ==== 二开: cockpit ==== 驾驶舱下预览在 #term-body 内居终端右侧，按 #term-body 横向算分栏宽度
+  // ==== 二开: cockpit ==== 驾驶舱下预览默认悬浮抽屉（--cockpit-pvw），并排模式走 flexBasis
   if (cockpitOn()) {
     const tb = document.getElementById('term-body') || $('#terminal-panel');
+    if (tb) tb.classList.toggle('pv-overlay', !cockpitPreviewDocked());
     const r = tb && tb.getBoundingClientRect();
     const saved = Number(localStorage.getItem('fb_cockpit_pvw')) || 0;
     let w = saved || (r && r.width ? Math.round(r.width * 0.46) : 520);
     if (r && r.width > 520) w = Math.min(r.width - 240, Math.max(260, w));
+    if (tb) tb.style.setProperty('--cockpit-pvw', w + 'px');
     pv.style.flexBasis = w + 'px';
     return;
   }
@@ -1030,7 +1176,7 @@ function showPreviewPanel() {
   const wasHidden = $('#preview').classList.contains('hidden');
   $('#preview').classList.remove('hidden');
   $('#preview-resizer').classList.remove('hidden');
-  if (wasHidden) animateLayout();
+  if (wasHidden && !cockpitPreviewOverlay()) animateLayout(); // ==== 二开: 浮层抽屉开预览不触发布局过渡 ====
   applyPreviewSize();
 }
 // 预览全屏：让 #preview 铺满整个窗口（盖住文件区/终端/侧边栏）。md 全屏下仍是所见即所得，可继续编辑。
@@ -1437,7 +1583,8 @@ async function mdEditor(e, data, mode = 'rich') {
   let content0 = cleanImgUrls(data.content || ''); // canonical：磁盘原始 markdown（顺手还原历史遗留的内部预览 URL）；唯一事实源，编辑器只从它初始化
   let getValue = null, baseline = '';
   let timer = null, paused = false;
-  let forceCode = false; // 该文件 Milkdown 往返有损 → 禁掉富文本（只剥夺「改」的权利，「看」仍走阅读模式）
+  const forceXmlRead = hasCustomXmlBlock(content0); // ==== 二开: 含结构化 XML 标签的 prompt 文件跳过 Crepe 试错，直进阅读模式 ====
+  let forceCode = forceXmlRead; // 该文件 Milkdown 往返有损 → 禁掉富文本（只剥夺「改」的权利，「看」仍走阅读模式）
   let reloading = false; // 外部变更重载 in-flight 锁：fs.watch 同一文件会连发多个事件，去重防并发 render 互踩
   let chain = Promise.resolve(); // 写盘串行化：防抖到点的保存和离开时的 flush 不互相踩
   const setStatus = (t) => { const s = $('#md-status'); if (s) s.textContent = t; };
@@ -1496,7 +1643,7 @@ async function mdEditor(e, data, mode = 'rich') {
     const seg = (id, label, on) =>
       `<button class="seg-btn${m === id ? ' active' : ''}" data-m="${id}"${on ? '' : ' disabled title="此文件含富文本无法无损保存的语法，改请用源码"'}>${label}</button>`;
     const hint = m === 'typeset' ? '排好了直接粘进公众号'
-      : m === 'read' ? (forceCode ? '只读 · 此文件富文本往返有损，要改请点源码' : '只读 · 要改请点富文本或源码')
+      : m === 'read' ? (forceXmlRead ? '只读 · 含结构化 XML 标签，要改请点源码' : (forceCode ? '只读 · 此文件富文本往返有损，要改请点源码' : '只读 · 要改请点富文本或源码'))
         : '自动保存 · ⌘S 立即保存';
     // 排版档才出样式选择和出口按钮：其余三档的工具栏保持原样，不给写作过程添噪音。
     // 公众号是主战场，主动作外露一键直达；其余去向收进「送去…」，菜单短到一眼看完
@@ -3330,7 +3477,7 @@ function bindEvents() {
   $('#file-follow').onclick = () => setFileFollow(!follow.on);
   // 定位文件按钮已撤（双击终端 tab 即可定位，见 term.locateCwd / renderTabs 的 ondblclick）
   // 终端随窗口尺寸变化重排，避免 TUI 错位
-  window.addEventListener('resize', () => term.fitActive());
+  window.addEventListener('resize', () => { term.fitActive(); if (cockpitOn()) applyPreviewSize(); }); // ==== 二开: 窗口缩放时重算浮层预览上限 ====
   if (window.ResizeObserver) new ResizeObserver(() => term.fitActive()).observe($('#xterm-host'));
   bindTerminalResizer();
   // 拖拽文件/文件夹到终端 → 插入路径
@@ -7245,7 +7392,7 @@ const cockpitPreview = {
       $('#preview-body').innerHTML = '';
       state.selected = null;
       this._shownPath = '';
-      term.fitActive();
+      if (!cockpitPreviewOverlay()) term.fitActive(); // ==== 二开: 浮层切走无预览 tab 时不重排终端 ====
       return;
     }
     if (!$('#preview').classList.contains('hidden') && this._shownPath === want.path) return;
@@ -7337,6 +7484,26 @@ async function renderOfficePreview(e) {
   }
 }
 function cockpitOn() { return localStorage.getItem('fb_cockpit') !== '0'; }
+function cockpitPreviewDocked() { return localStorage.getItem('fb_cockpit_pv_dock') === '1'; }
+function cockpitPreviewOverlay() { return cockpitOn() && !cockpitPreviewDocked(); }
+function applyCockpitPreviewMode(refit) {
+  const tb = document.getElementById('term-body');
+  const docked = cockpitPreviewDocked();
+  if (tb) tb.classList.toggle('pv-overlay', cockpitOn() && !docked);
+  const btn = $('#preview-dockbtn');
+  if (btn) {
+    btn.classList.toggle('on', docked);
+    btn.dataset.tip = docked ? '切回浮层覆盖（不挤终端、零重绘）' : '钉住并排（会挤压终端宽度）';
+  }
+  applyPreviewSize();
+  if (refit) term.fitActive();
+}
+function toggleCockpitPreviewDock() {
+  const next = !cockpitPreviewDocked();
+  localStorage.setItem('fb_cockpit_pv_dock', next ? '1' : '0');
+  applyCockpitPreviewMode(true);
+  toast(next ? '已切为并排模式（会调整终端宽度）' : '已切为浮层覆盖（开关预览不重绘终端）');
+}
 function applyCockpit(on) {
   document.getElementById('app').classList.toggle('cockpit', on);
   let tb = document.getElementById('term-body');
@@ -7349,6 +7516,7 @@ function applyCockpit(on) {
       host.parentNode.insertBefore(tb, host);
       tb.appendChild(host);
     }
+    tb.classList.toggle('pv-overlay', !cockpitPreviewDocked());
     if (pvr && pv && pvr.parentNode !== tb) tb.append(pvr, pv);
     if (term.available() && $('#terminal-panel').classList.contains('hidden') && term.sessions.length) term.open();
     cockpitPreview.sync(term.sessions.find((x) => x.id === term.active));
