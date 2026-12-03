@@ -34,6 +34,7 @@ grep -an "==== 二开" server.js public/app.js public/style.css electron/main.js
 | 终端 OSC 8 超链接直开外部浏览器 & 右键菜单保护 | electron `did-create-window` 外部跳转兜底 | app.js `oscLinkHandler`/`registerLinkProvider`（仅左键打开预览/浏览器，右键留给 `contextmenu` 并提供「复制路径/复制链接」） |
 | 输入框 ↑/↓ 边界移动 & 点击落光标 | — | app.js `locateInputBox`/`arrowBoundary`/`bindInputClick`（三引擎 `❯`/`❭`/`>` + 顶底边框夹持 + 剔除暗灰 Placeholder + 点击闭环定位） |
 | Devin 鼠标点击/划词保护 | — | app.js `isDevinMouseGuard`/`bindDevinMouseGuard` + style.css `.is-devin`（拦截 tmux `mouse on` 吞点击与松手弹回输入框，保留滚轮翻页） |
+| 终端光标与中文输入法防跳动 | — | app.js `bindCursorImeGuard`（屏蔽 stray `ESC H`/`0x88` 幽灵制表位防 `CBT` 逢 8 列偏右 +8 格横跳、DEC 2026 同步输出期间锁 IME 锚点与光标通知、`compositionstart` 首帧对齐） |
 | 蓝莓皮肤 Adeberry | — | `[data-theme="adeberry"]`（色值源自 Warp 官方） |
 | 终端字体/垫图/滚速 / agy·devin 专版优化 / WebGL 零泄漏自愈 | `liveAgySessions`/`liveDevinSessions` 超时保缓存 | `term.setFont`/`term.setBg`、滚轮接管、`term.applyAgentStyle` + `.is-agy`、`disposeWebgl`/`mountWebgl`/`recoverWebgl`（显式 `WEBGL_lose_context` + 丢失自愈） |
 | tab 拖拽排序与分组 | — | renderTabs 内 HTML5 drag（`x-fanbox-tab` 排序/拖入组、`x-fanbox-tab-group` 整组排序）、`openTabMenu`（右键 hover 二级「移动到组」）、`.term-group-tab` 收拢与聚合状态点、`#tab-group-pop` 单击下拉浮层 |
@@ -59,6 +60,7 @@ grep -an "==== 二开" server.js public/app.js public/style.css electron/main.js
 - **Devin 终端看到的 `alternate` + `mouseTrackingMode:'drag'` 来自外层 `tmux` 而非 Devin CLI**：`~/bin/devin` 为渲染底部状态栏套了 `tmux -L devin`（`set -g mouse on`），Devin 自身 `alt=0 / m_*=0`。`bindDevinMouseGuard` 把点击/划词/右键收归 xterm 原生选择，仅保留 `wheel` 走 SGR 上报给 `tmux` 翻历史——改鼠标/滚轮逻辑时勿拆断这条分工
 - **销毁 xterm `WebglAddon` 必须走 `term.disposeWebgl` / `term.releaseGl`**：`@xterm/addon-webgl` 的 `dispose()` 不调 `WEBGL_lose_context.loseContext()`，裸调会持续泄漏 Chromium 单页 16 个 WebGL 上下文名额并触发 FIFO 踢掉最老活标签，导致其永久退化为 DOM 渲染器（标点裂宽 + 选区错位）
 - **会话认领严禁覆盖活会话或认领死会话，同 tab 换绑须原地接力**：`adoptLiveSessions` 必须校验候选 `x.open === true` 且在 `cur.open` 时禁改绑；`adoptByHost` / `checkSessionTabsAlive` 遇同 tab 新旧会话交接须直接改绑不经 `sessionAgent = null`，否则 `applyAgentStyle` 会反复拆装 `WebglAddon`、跳变 `1.42↔1.2` 行高并连发 `SIGWINCH` 全屏闪烁重绘
+- **禁止放行 xterm 非标准制表位或在 DEC 2026 同步输出期间更新 IME 锚点**：stray `ESC H`/`0x88` 钉入非 8 倍数制表位会导致 `agy`（bubbletea）发 `\x1b[nZ` 逢 8 列悬空 +8 格横跳，xterm 6 在 `synchronizedOutput` 期间也未锁 `_syncTextArea`/`updateCompositionElements`，须保留 `bindCursorImeGuard`；另 `~/bin/fanbox` 走 macOS `/bin/bash` 3.2，变量紧贴中文标点一律用 `${VAR}` 防 `unbound variable`
 
 ## 验证习惯
 
