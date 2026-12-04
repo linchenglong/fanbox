@@ -7,7 +7,7 @@
 ## 与上游共存的约定
 
 - 所有二开代码块用 `==== 二开` 注释围起（`grep -an "==== 二开" server.js public/app.js public/style.css electron/main.js electron/preload.js electron/wechat/env.js` 六个文件全量认领；**必须 `-a`**——`public/app.js` 有 7 个上游遗留的 NUL 字节，不带会被当二进制跳过）
-- 上游冲突面实测（2026-12-02，干跑合并上游 v2.22.0，落后 57 个提交）：`public/app.js`、`public/style.css`、`public/index.html`、`electron/main.js`、`package-lock.json` 与 `public/assets/agents/agy.svg`（add/add，上游也新增了同名图标）有冲突，`server.js`/`electron/preload.js`/`public/i18n-dict.js`/`public/typeset.js` 全部自动合并。干跑命令：`git merge-tree --write-tree --name-only master upstream/master`
+- 上游冲突面实测（2026-12-04，干跑合并上游 v2.22.0，落后 57 个提交）：`public/app.js`、`public/style.css`、`public/index.html`、`electron/main.js`、`package-lock.json` 与 `public/assets/agents/agy.svg`（add/add，上游也新增了同名图标）有冲突，`server.js`/`electron/preload.js`/`public/i18n-dict.js`/`public/typeset.js` 全部自动合并。干跑命令：`git merge-tree --write-tree --name-only master upstream/master`
 - 文件区/预览等上游功能**隐藏不删**（`display:none`），代码照常运行——换取 merge 上游时的最小冲突面
 - 控制台 `fbCockpit(false)` 随时切回上游原版三栏布局
 
@@ -22,9 +22,9 @@
 ### 2. 侧栏 session 列表（200ac96, be451d9, 88251b0, f713e6f）
 
 - 「AGENT 项目」区块改为两级：项目行（右侧 session 数 + hover ＋ 开新会话）→ 会话列表（最后活跃降序，默认露 5 条可展开）；**启动/重启默认全部收起**（`sessUI.expanded` 仅记录本次会话手动点 `▸` 展开的项目）
-- 数据：`GET /api/agent-sessions`——复用上游 `agentProjects()`（项目发现）+ `parseClaudeSession()`（单文件解析，size+mtime 缓存），只聚合 Claude 会话
-- 点击 session：已开 tab → 切换；未开 → 项目目录新开 tab 自动跑续接命令
-- 命令模板可配（`~/.fanbox/config.json`）：`sessionResumeCmd` 默认 `claudex -r {id}`，`sessionNewCmd` 默认 `claudex`
+- 数据：`GET /api/agent-sessions`——初版复用上游 `agentProjects()` + `parseClaudeSession()` 聚合 Claude 会话（v1.4.0/v1.6.0 起扩为 Claude + Antigravity + Devin 三引擎同树混排，见第 13、19 节）
+- 点击 session：已开 tab → 切换；未开 → 项目目录新开 tab 自动跑对应引擎续接命令
+- 命令模板可配（`~/.fanbox/config.json`）：`sessionResumeCmd`/`sessionNewCmd`（Claude）、`agyResumeCmd`/`agyNewCmd`（Antigravity）、`devinResumeCmd`/`devinNewCmd`（Devin）
 - ✎ 改名：`POST /api/session-name`，存 config `sessionNames`（超 300 条按插入序裁剪）
 - resume fork 收养：`claude --resume` 可能把续写落到新 session id 的 jsonl；`adoptLiveSessions()` 把 FanBox tab 的标签迁到新 id（防高亮丢失）
 
@@ -229,7 +229,7 @@
   1. **长会话开关右侧预览闪屏重绘 2~3 秒**：驾驶舱原采用 `#term-body` flex 并排挤压布局，开/关右侧预览会让 `#xterm-host` 宽度对半变化（如 `224 ↔ 120` 列），触发 `xterm.onResize` → `fanboxPty.resize` 发送 `SIGWINCH`。前端 xterm 重排 5000 行仅需 `4.5ms`，真正耗时 2~3 秒的是底层 `agy` CLI 收到列宽变更后清屏重绘整个长对话历史
   2. **含 XML 分区标签的 Prompt Markdown 展示错乱**：`<role>`、`<system_confidentiality>`、`<work_protocol>` 等独占一行的非标准 HTML 标签会触发 CommonMark HTML Block（吞到下一个空行），导致首段及无空行的整块列表完全停止 Markdown 解析（`**`、反引号、列表全裸奔），且反引号内标签名落入 DOMPurify 被剥离成空反引号、外层结构标签本身消失；同时触发 Milkdown Crepe 试错创建后再判有损销毁回退
 - **改法**：
-  1. **驾驶舱右侧预览默认悬浮抽屉 + 顶栏一键切并排（`public/style.css`、`public/app.js`）**：`#app.cockpit #term-body.pv-overlay` 下 `#preview`（`:not(.is-max):not(:has(.imgedit-tools))`）改为 `position: absolute` 右侧覆盖抽屉（`--cockpit-pvw` 控宽、左边缘拖拽条精确贴边、柔和左投影），开/关/拖拽/切 tab 均跳过 `animateLayout()` 与 `term.fitActive()`，零 `ResizeObserver`、零 `SIGWINCH`；预览顶栏新增「钉住并排 / 浮层覆盖」图标按钮（`fb_cockpit_pv_dock` 持久化），按需切并排时才触发一次 `term.fitActive()`
+  1. **驾驶舱右侧预览默认悬浮抽屉 + 顶栏一键切并排（`public/style.css`、`public/app.js`）**：`#app.cockpit #term-body.pv-overlay` 下 `#preview`（`:not(.is-max):not(:has(.imgedit-tools))`）改为 `position: absolute` 右侧覆盖抽屉（`--cockpit-pvw` 控宽、左边缘拖拽条精确贴边、柔和左投影），开/关/拖拽/切 tab 均跳过 `animateLayout()` 与 `term.fitActive()`，零 `ResizeObserver`、零 `SIGWINCH`；预览顶栏新增「单次固定并排 / 浮层覆盖」图标按钮（v1.7.7 起改为仅当次打开生效、关闭即恢复默认悬浮，见第 31 节），按需切并排时才触发一次 `term.fitActive()`
   2. **Prompt 自定义 XML 标签预处理与直进阅读态（`public/app.js`、`public/style.css`）**：`mdHtml()` 接入 `preprocessXmlMd()`（跳过围栏代码块与行内反引号、保留全部标准 HTML5 标签与 URL 自动链接）：独占一行的配对自定义标签转为带标签徽章与左色条的 `.xml-block` 卡片并插入空行恢复内部完整 Markdown 解析，未配对标签渲染为 `.xml-tag-line`，行内裸自定义标签转义为 `code.xml-inline-tag` 防被 DOMPurify 吞空；`mdEditor()` 检出 `hasCustomXmlBlock` 时直接跳过 Crepe 试错直进只读阅读态
 - **实测验证（2026-12-03）**：在活 Electron 实例（CDP 9223）实测：① 真实 `prompts/router-catx.md` 渲染出全部 6 个 `.xml-block`、5 条有序列表、37 条无序列表、26 处加粗，零裸星号/零空反引号，且嵌套标签/孤立标签/代码块内标签/标准 `<details>`/`<style>` 注入拦截全部通过；② 悬浮抽屉模式在 5000 行历史会话上完整走完「打开预览 → 拖拽调宽 `960→780px` → 全屏 `2560px` → 退出全屏 → 关闭预览」，全程 `#xterm-host` 宽度变化 `0px`、`ResizeObserver = 0`、`fanboxPty.resize = 0`，截图肉眼核验卡片排版与列表缩进正常
 
@@ -251,10 +251,10 @@
 - **改动（`public/app.js` `openFromPreview`）**：右侧预览顶栏「↗ 打开」（`default`）、「`>_` 在编辑器打开」（`editor`）以及跟随产物卡「打开」统一走 `openFromPreview(path, withApp)`——调起本机应用前若有未落盘自动保存改动先执行 `autosaveFlush()`，`/api/open` 返回 `ok: true` 且当前预览未切走其它文件/标签时自动调用 `closePreview()` 收起右侧预览并解绑当前 Tab 的 `cockpitFile`；打开失败或点击「在访达显示」保留预览不误关
 - **实测验证（2026-12-04）**：经 CDP 9223 热补正在运行的实例并跑 5 项回归实测全过（「↗ 打开」与「`>_` 在编辑器打开」均自动收起预览并清空 `#preview-body`、「在访达显示」与 `ok: false` 保留预览、`autosaveFlush` 严格先于 `/api/open` 执行，悬浮抽屉模式下全程 `fanboxPty.resize = 0`）
 
-### 31. v1.7.7 右侧预览 Pin 改为仅当次打开生效（关闭/重开自动恢复默认悬浮）
+### 31. v1.7.7 右侧预览 Pin 改为仅当次打开生效（关闭/重开自动恢复默认悬浮）（6c9a9b9）
 
-- **根因**：v1.7.4 将右侧预览固定并排状态存入全局 `localStorage` `fb_cockpit_pv_dock`，导致在任意 Tab 点一次固定后，跨 Tab 打开预览、关闭后再打开预览乃至重启后都一直处于挤压终端的并排状态
-- **改法（`public/app.js` `cockpitPreviewDocked` / `setCockpitPreviewDocked`）**：彻底废弃并启动清理 `fb_cockpit_pv_dock`；将 `_docked` 降级为当次预览实例的纯内存瞬态属性（不进 `fb_term_tabs` 快照、不跨 Tab 共享）——每次从隐藏态新开右侧预览或点开新文件一律默认 `_docked = false`（悬浮覆盖零重排），点击顶栏固定按钮仅对当次打开的预览生效，一旦关闭该预览（`✕` / `Esc` / 本地打开自动关）立即销毁固定状态并将 `#term-body` 复位回 `.pv-overlay`（从已固定状态关闭或切走无预览 Tab 时重算一次终端回满全宽）
+- **根因**：初版将右侧预览固定并排状态存入全局 `localStorage`，导致在任意 Tab 点一次固定后，跨 Tab 打开预览、关闭后再打开预览乃至重启后都一直处于挤压终端的并排状态
+- **改法（`public/app.js` `cockpitPreviewDocked` / `setCockpitPreviewDocked`）**：移除全局持久化并在启动时自动清理历史残留键；将 `_docked` 降级为当次预览实例的纯内存瞬态属性（不进 `fb_term_tabs` 快照、不跨 Tab 共享）——每次从隐藏态新开右侧预览或点开新文件一律默认 `_docked = false`（悬浮覆盖零重排），点击顶栏固定按钮仅对当次打开的预览生效，一旦关闭该预览（`✕` / `Esc` / 本地打开自动关）立即销毁固定状态并将 `#term-body` 复位回 `.pv-overlay`（从已固定状态关闭或切走无预览 Tab 时重算一次终端回满全宽）
 - **实测验证（2026-12-04）**：经 CDP 9223 热补运行实例跑 6 场景全链路回归全过（首次打开默认悬浮 `0 fit`、单次点击固定且 `localStorage` 为 `null`、跨 Tab 打开预览保持默认悬浮、切回未关闭预览保持当次固定、关闭后同 Tab 重开恢复默认悬浮 `0 fit`、直接点开另一文件恢复默认悬浮、`fb_term_tabs` 快照零 `_docked` 残留）
 
 ## 已知限制
