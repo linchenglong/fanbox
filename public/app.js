@@ -962,11 +962,12 @@ function renderPreviewActions(e) {
     // ==== 二开: cockpit 预览浮层/并排切换（默认浮层覆盖零重绘，按需钉住并排）====
     ...(cockpitOn() ? [{ id: 'preview-dockbtn', icon: ic('dockcol', 'currentColor', 15), cls: cockpitPreviewDocked() ? 'on' : '', title: cockpitPreviewDocked() ? '切回浮层覆盖（不挤终端、零重绘）' : '钉住并排（会挤压终端宽度）', fn: () => toggleCockpitPreviewDock() }] : []),
     { id: 'preview-maxbtn', icon: ic(previewMax ? 'minimize' : 'maximize', 'currentColor', 15), title: previewMax ? '退出全屏' : '全屏放大', fn: () => setPreviewMax() },
-    { icon: ic('link', 'currentColor', 14), label: '打开', title: '默认应用打开', cls: 'primary', fn: () => openWith(e.path, 'default') },
+    // ==== 二开: 预览区调本机默认应用/编辑器打开文件成功后自动收起右侧预览 ====
+    { icon: ic('link', 'currentColor', 14), label: '打开', title: '默认应用打开', cls: 'primary', fn: () => openFromPreview(e.path, 'default') },
     ...(e.kind === 'text' && !isMdName(e.name) ? [{ icon: ic('edit3', 'currentColor', 15), title: '编辑文本', fn: () => enterEditMode(e) }] : []), // md 预览即编辑，无需入口
     ...(e.kind === 'text' ? [{ icon: ic('gitbranch', 'currentColor', 15), title: '查看改动（HEAD vs 当前）', fn: () => showDiff(e) }] : []),
     ...(e.kind === 'image' ? [{ icon: ic('edit3', 'currentColor', 15), title: '编辑图片', fn: () => enterImageEdit(e) }] : []),
-    { icon: ic('term', 'currentColor', 15), title: '在编辑器打开', fn: () => openWith(e.path, 'editor') },
+    { icon: ic('term', 'currentColor', 15), title: '在编辑器打开', fn: () => openFromPreview(e.path, 'editor') },
     { icon: ic('folder', 'currentColor', 15), title: '在访达显示', fn: () => openWith(e.path, 'reveal') },
     ...(e.kind === 'image' && clip ? [{ icon: ic('image', 'currentColor', 15), title: '复制图片（可粘贴到其它应用）', fn: () => copyImage(e.path) }] : []),
     ...(clip ? [{ icon: ic('copy', 'currentColor', 15), title: '复制文件（访达里可粘贴）', fn: () => copyFile(e.path) }] : []),
@@ -1413,6 +1414,21 @@ async function openWith(p, withApp) {
     else toast('已打开');
     loadFavorites();
   } else toast('打开失败：' + (r.error || ''), true);
+  return !!(r && r.ok);
+}
+// ==== 二开: 预览区调本机默认应用/编辑器打开文件成功后，自动收起当前右侧预览 ====
+async function openFromPreview(p, withApp) {
+  const tabId = cockpitOn() ? term.active : null;
+  if (autosaveFlush) { try { await autosaveFlush(); } catch { /* */ } }
+  const ok = await openWith(p, withApp);
+  if (!ok || $('#preview').classList.contains('hidden')) return ok;
+  if (cockpitOn()) {
+    if (term.active !== tabId || (cockpitPreview._shownPath || state.selected) !== p) return ok;
+  } else if (state.selected !== p) {
+    return ok;
+  }
+  await closePreview();
+  return ok;
 }
 async function copyPath(p) {
   try { await navigator.clipboard.writeText(p); toast('已复制路径'); }
@@ -6657,7 +6673,7 @@ function followArtifactCard(e) {
       <div class="art-btns"><button class="ghost-btn" data-act="reveal">在访达显示</button><button class="ghost-btn" data-act="open">打开</button></div>
     </div>`;
   body.querySelector('[data-act="reveal"]').onclick = () => openWith(e.path, 'reveal');
-  body.querySelector('[data-act="open"]').onclick = () => openWith(e.path, 'default');
+  body.querySelector('[data-act="open"]').onclick = () => openFromPreview(e.path, 'default'); // ==== 二开: 产物卡打开本机应用后同步收起预览 ====
 }
 function followBadge(e) {
   const art = isFollowArtifact(e.name);
