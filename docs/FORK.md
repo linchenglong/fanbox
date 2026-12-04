@@ -246,10 +246,16 @@
 - **配套修复（仓库外 `~/bin/fanbox`）**：macOS `/bin/bash` 3.2 在 UTF-8 locale 下会把变量后紧贴的全角中文标点首字节吞进变量名触发 `set -u` 报 `unbound variable`，将第 31 行 `$PID，` 与第 61 行 `$LOG）` 统一改为 `${PID}` / `${LOG}`
 - **实测验证（2026-12-03）**：在活 Electron 实例（CDP 9223）双轨实测：① 线上 5 个活 tab 热补实测 1.5s 拦截 75 次（长跑累计 92,133 次）同步输出中途非法锚点跳跃，清除 `t3` 幽灵制表位 `106` 后打字光标悬空横跳消失；② 独立离屏 `Terminal` 实例加载真实 `bindCursorImeGuard` 代码跑 4 项回归测试全过（未保护基线 `\x1b[1;107H\x1bH\x1b[1;126H\x1b[7Z` 落 `80` → 保护后精准落 `72` 且非标准制表位 `[]`、`sync=true` 期间 `textarea` 坐标锁死并在 `?2026l` 帧尾精准落位、`compositionstart` 零闪回旧坐标、重复调用幂等）
 
-### 30. v1.7.6 预览区调用本机应用/编辑器打开后自动收起右侧预览
+### 30. v1.7.6 预览区调用本机应用/编辑器打开后自动收起右侧预览（9d319d4）
 
 - **改动（`public/app.js` `openFromPreview`）**：右侧预览顶栏「↗ 打开」（`default`）、「`>_` 在编辑器打开」（`editor`）以及跟随产物卡「打开」统一走 `openFromPreview(path, withApp)`——调起本机应用前若有未落盘自动保存改动先执行 `autosaveFlush()`，`/api/open` 返回 `ok: true` 且当前预览未切走其它文件/标签时自动调用 `closePreview()` 收起右侧预览并解绑当前 Tab 的 `cockpitFile`；打开失败或点击「在访达显示」保留预览不误关
 - **实测验证（2026-12-04）**：经 CDP 9223 热补正在运行的实例并跑 5 项回归实测全过（「↗ 打开」与「`>_` 在编辑器打开」均自动收起预览并清空 `#preview-body`、「在访达显示」与 `ok: false` 保留预览、`autosaveFlush` 严格先于 `/api/open` 执行，悬浮抽屉模式下全程 `fanboxPty.resize = 0`）
+
+### 31. v1.7.7 右侧预览 Pin 改为仅当次打开生效（关闭/重开自动恢复默认悬浮）
+
+- **根因**：v1.7.4 将右侧预览固定并排状态存入全局 `localStorage` `fb_cockpit_pv_dock`，导致在任意 Tab 点一次固定后，跨 Tab 打开预览、关闭后再打开预览乃至重启后都一直处于挤压终端的并排状态
+- **改法（`public/app.js` `cockpitPreviewDocked` / `setCockpitPreviewDocked`）**：彻底废弃并启动清理 `fb_cockpit_pv_dock`；将 `_docked` 降级为当次预览实例的纯内存瞬态属性（不进 `fb_term_tabs` 快照、不跨 Tab 共享）——每次从隐藏态新开右侧预览或点开新文件一律默认 `_docked = false`（悬浮覆盖零重排），点击顶栏固定按钮仅对当次打开的预览生效，一旦关闭该预览（`✕` / `Esc` / 本地打开自动关）立即销毁固定状态并将 `#term-body` 复位回 `.pv-overlay`（从已固定状态关闭或切走无预览 Tab 时重算一次终端回满全宽）
+- **实测验证（2026-12-04）**：经 CDP 9223 热补运行实例跑 6 场景全链路回归全过（首次打开默认悬浮 `0 fit`、单次点击固定且 `localStorage` 为 `null`、跨 Tab 打开预览保持默认悬浮、切回未关闭预览保持当次固定、关闭后同 Tab 重开恢复默认悬浮 `0 fit`、直接点开另一文件恢复默认悬浮、`fb_term_tabs` 快照零 `_docked` 残留）
 
 ## 已知限制
 

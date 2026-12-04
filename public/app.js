@@ -765,15 +765,18 @@ function cursorEnter(editor) {
 async function openPreview(e) {
   if (!await guardDirty()) return;
   mona.disposeIfAny(); crepe.disposeIfAny(); imgEditState = null; // 离开编辑态时回收编辑器（连带 worker），避免泄漏
-  showPreviewPanel();
-  state.selected = e.path;
-  // ==== 二开: cockpit ==== 右侧预览归属当前活跃终端 tab（切换 tab 触发的恢复除外）
+  const wasHidden = $('#preview').classList.contains('hidden');
+  // ==== 二开: cockpit ==== 右侧预览归属当前活跃终端 tab（切换 tab 恢复除外）；每次新开预览默认悬浮不 pin
   if (cockpitOn() && !cockpitPreview._switching) {
     const cur = term.sessions.find((x) => x.id === term.active);
-    if (cur) cur.cockpitFile = e;
+    const keepDock = !wasHidden && !!(cur && cur.cockpitFile && cur.cockpitFile.path === e.path && cur.cockpitFile._docked);
+    if (cur) cur.cockpitFile = { ...e, _docked: keepDock };
+    cockpitPreview._transientDocked = keepDock;
     cockpitPreview._shownPath = e.path;
     term.persistTabs();
   }
+  showPreviewPanel();
+  state.selected = e.path;
   $('#preview-title').textContent = e.name;
   const body = $('#preview-body');
   body.innerHTML = '<div class="cmdk-loading">加载中…</div>';
@@ -959,8 +962,8 @@ function renderPreviewActions(e) {
   const clip = window.fanboxClipboard;
   // 图标为主、文字精简：主操作「打开」留字，其余只留图标 + tooltip
   const acts = [
-    // ==== 二开: cockpit 预览浮层/并排切换（默认浮层覆盖零重绘，按需钉住并排）====
-    ...(cockpitOn() ? [{ id: 'preview-dockbtn', icon: ic('dockcol', 'currentColor', 15), cls: cockpitPreviewDocked() ? 'on' : '', title: cockpitPreviewDocked() ? '切回浮层覆盖（不挤终端、零重绘）' : '钉住并排（会挤压终端宽度）', fn: () => toggleCockpitPreviewDock() }] : []),
+    // ==== 二开: cockpit 预览单次固定并排/浮层切换（默认浮层覆盖零重绘，仅当次打开生效，关闭即复位）====
+    ...(cockpitOn() ? [{ id: 'preview-dockbtn', icon: ic('dockcol', 'currentColor', 15), cls: cockpitPreviewDocked() ? 'on' : '', title: cockpitPreviewDocked() ? '取消固定（切回浮层覆盖，不挤终端）' : '单次固定并排（关闭预览后自动恢复浮层）', fn: () => toggleCockpitPreviewDock() }] : []),
     { id: 'preview-maxbtn', icon: ic(previewMax ? 'minimize' : 'maximize', 'currentColor', 15), title: previewMax ? '退出全屏' : '全屏放大', fn: () => setPreviewMax() },
     // ==== 二开: 预览区调本机默认应用/编辑器打开文件成功后自动收起右侧预览 ====
     { icon: ic('link', 'currentColor', 14), label: '打开', title: '默认应用打开', cls: 'primary', fn: () => openFromPreview(e.path, 'default') },
@@ -1002,17 +1005,21 @@ async function closePreview() {
   if (!await guardDirty()) return;
   mona.disposeIfAny(); crepe.disposeIfAny(); imgEditState = null;
   if (previewMax) setPreviewMax(false);
-  const isOverlay = cockpitPreviewOverlay(); // ==== 二开: 浮层抽屉关预览不动终端宽度，跳过布局动画与 SIGWINCH ====
+  const tb = document.getElementById('term-body');
+  const wasDocked = cockpitOn() && tb && !tb.classList.contains('pv-overlay');
+  const isOverlay = cockpitOn() && !wasDocked; // ==== 二开: 浮层抽屉关预览不动终端宽度，跳过布局动画与 SIGWINCH ====
   if (!isOverlay) animateLayout();
   $('#preview').classList.add('hidden');
   $('#preview-resizer').classList.add('hidden');
   $('#preview-body').innerHTML = ''; // ==== 二开: 关预览即清 DOM，防止旧预览节点/样式残留 ====
   applySelection(null);
-  // ==== 二开: cockpit ==== 关闭右侧预览只解绑当前活跃 tab，不影响其它 tab 已打开的文件
+  // ==== 二开: cockpit ==== 关闭右侧预览只解绑当前活跃 tab，并销毁当次 pin 状态恢复默认浮层
   if (cockpitOn()) {
     const cur = term.sessions.find((x) => x.id === term.active);
     if (cur) cur.cockpitFile = null;
+    cockpitPreview._transientDocked = false;
     cockpitPreview._shownPath = '';
+    if (tb) tb.classList.add('pv-overlay');
     term.persistTabs();
   }
   if (!isOverlay) term.fitActive();
@@ -1174,11 +1181,16 @@ function restoreFileAreaIfHidden() {
   }
 }
 function showPreviewPanel() {
-  const wasHidden = $('#preview').classList.contains('hidden');
-  $('#preview').classList.remove('hidden');
+  const pv = $('#preview');
+  const wasHidden = pv.classList.contains('hidden');
+  const tb = document.getElementById('term-body');
+  const wasDocked = cockpitOn() && !!(tb && !tb.classList.contains('pv-overlay'));
+  if (wasHidden && cockpitOn() && !cockpitPreview._switching) setCockpitPreviewDocked(false); // ==== 二开: 每次打开右侧预览默认悬浮不 pin ====
+  pv.classList.remove('hidden');
   $('#preview-resizer').classList.remove('hidden');
   if (wasHidden && !cockpitPreviewOverlay()) animateLayout(); // ==== 二开: 浮层抽屉开预览不触发布局过渡 ====
   applyPreviewSize();
+  if (cockpitOn() && wasDocked !== cockpitPreviewDocked()) term.fitActive(); // ==== 二开: 并排↔浮层状态切换时同步重算终端列宽 ====
 }
 // 预览全屏：让 #preview 铺满整个窗口（盖住文件区/终端/侧边栏）。md 全屏下仍是所见即所得，可继续编辑。
 let previewMax = false;
@@ -7445,6 +7457,7 @@ const cockpitPreview = {
   _seq: 0,
   _switching: false,
   _shownPath: '',
+  _transientDocked: false,
   entryOf(filePath, srvEntry) {
     const name = baseOf(filePath);
     const ex = (name.includes('.') ? name.split('.').pop() : '').toLowerCase();
@@ -7474,17 +7487,27 @@ const cockpitPreview = {
     if (seq !== this._seq) return;
     const want = targetSess && !targetSess.dead ? targetSess.cockpitFile : null;
     if (!want) {
+      const tb = document.getElementById('term-body');
+      const wasDocked = cockpitOn() && !!(tb && !tb.classList.contains('pv-overlay'));
       mona.disposeIfAny(); crepe.disposeIfAny(); imgEditState = null;
       if (previewMax) setPreviewMax(false);
       $('#preview').classList.add('hidden');
       $('#preview-resizer').classList.add('hidden');
       $('#preview-body').innerHTML = '';
       state.selected = null;
+      this._transientDocked = false;
       this._shownPath = '';
-      if (!cockpitPreviewOverlay()) term.fitActive(); // ==== 二开: 浮层切走无预览 tab 时不重排终端 ====
+      if (tb) tb.classList.add('pv-overlay');
+      if (!cockpitOn() || wasDocked) term.fitActive(); // ==== 二开: 仅从已 pin 并排预览切走时重算终端列宽，浮层零重排 ====
       return;
     }
-    if (!$('#preview').classList.contains('hidden') && this._shownPath === want.path) return;
+    this._transientDocked = !!want._docked;
+    if (!$('#preview').classList.contains('hidden') && this._shownPath === want.path) {
+      const tb = document.getElementById('term-body');
+      const wasDocked = !!(tb && !tb.classList.contains('pv-overlay'));
+      if (wasDocked !== !!want._docked) applyCockpitPreviewMode(true);
+      return;
+    }
     this._switching = true;
     this._shownPath = want.path;
     try {
@@ -7572,8 +7595,20 @@ async function renderOfficePreview(e) {
     }).join('')}</div>`;
   }
 }
+try { localStorage.removeItem('fb_cockpit_pv_dock'); } catch { /* 清理历史全局持久化残留 */ }
 function cockpitOn() { return localStorage.getItem('fb_cockpit') !== '0'; }
-function cockpitPreviewDocked() { return localStorage.getItem('fb_cockpit_pv_dock') === '1'; }
+// ==== 二开: 右侧预览 pin 仅当次打开生效（不存 localStorage、不跨 tab、关闭即复位悬浮）====
+function cockpitPreviewDocked() {
+  if (!cockpitOn() || $('#preview')?.classList.contains('hidden')) return false;
+  const f = cockpitPreview.activeFile();
+  return f ? !!f._docked : !!cockpitPreview._transientDocked;
+}
+function setCockpitPreviewDocked(on) {
+  const v = !!on;
+  const f = cockpitPreview.activeFile();
+  if (f) f._docked = v;
+  cockpitPreview._transientDocked = v;
+}
 function cockpitPreviewOverlay() { return cockpitOn() && !cockpitPreviewDocked(); }
 function applyCockpitPreviewMode(refit) {
   const tb = document.getElementById('term-body');
@@ -7582,16 +7617,16 @@ function applyCockpitPreviewMode(refit) {
   const btn = $('#preview-dockbtn');
   if (btn) {
     btn.classList.toggle('on', docked);
-    btn.dataset.tip = docked ? '切回浮层覆盖（不挤终端、零重绘）' : '钉住并排（会挤压终端宽度）';
+    btn.dataset.tip = docked ? '取消固定（切回浮层覆盖，不挤终端）' : '单次固定并排（关闭预览后自动恢复浮层）';
   }
   applyPreviewSize();
   if (refit) term.fitActive();
 }
 function toggleCockpitPreviewDock() {
   const next = !cockpitPreviewDocked();
-  localStorage.setItem('fb_cockpit_pv_dock', next ? '1' : '0');
+  setCockpitPreviewDocked(next);
   applyCockpitPreviewMode(true);
-  toast(next ? '已切为并排模式（会调整终端宽度）' : '已切为浮层覆盖（开关预览不重绘终端）');
+  toast(next ? '本次预览已固定并排（关闭后恢复悬浮）' : '已切回浮层覆盖');
 }
 function applyCockpit(on) {
   document.getElementById('app').classList.toggle('cockpit', on);
