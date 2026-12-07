@@ -257,6 +257,11 @@
 - **改法（`public/app.js` `cockpitPreviewDocked` / `setCockpitPreviewDocked`）**：移除全局持久化并在启动时自动清理历史残留键；将 `_docked` 降级为当次预览实例的纯内存瞬态属性（不进 `fb_term_tabs` 快照、不跨 Tab 共享）——每次从隐藏态新开右侧预览或点开新文件一律默认 `_docked = false`（悬浮覆盖零重排），点击顶栏固定按钮仅对当次打开的预览生效，一旦关闭该预览（`✕` / `Esc` / 本地打开自动关）立即销毁固定状态并将 `#term-body` 复位回 `.pv-overlay`（从已固定状态关闭或切走无预览 Tab 时重算一次终端回满全宽）
 - **实测验证（2026-12-04）**：经 CDP 9223 热补运行实例跑 6 场景全链路回归全过（首次打开默认悬浮 `0 fit`、单次点击固定且 `localStorage` 为 `null`、跨 Tab 打开预览保持默认悬浮、切回未关闭预览保持当次固定、关闭后同 Tab 重开恢复默认悬浮 `0 fit`、直接点开另一文件恢复默认悬浮、`fb_term_tabs` 快照零 `_docked` 残留）
 
+### 32. v1.7.8 侧栏 Agent 项目展示上限提升至 50（152a9d0）
+
+- **改动（`server.js` `agentProjects` / `agyConvMeta`）**：将 `agentProjects()` 返回的近 30 天活跃项目上限从 `20` 提升至 `50`（与每项目 50 会话对齐），并同步将 `agyStepCache` 容量上限从 `500` 扩至 `2000`，避免项目数增多后触发缓存反复清空重扫 SQLite；`skillsData` 注释一并同步
+- **实测验证（2026-12-07）**：① 空转装置跑真实数据：`agentProjects` / `agentSessions` 从 20 个扩至 38 个项目（260 条会话、热轮询 65ms、`agyStepCache=168`、当前 FanBox 会话 `9b1f6882` 呈 `open: true, status: running`）；模拟 65 个项目精确截断在 50 个；② 经 CDP 9223 实测侧栏渲染 50 个 `.proj-li` 正常且 `#sidebar`（`overflowY: auto`）可顺滑滚到底部第 50 项，测完恢复现场
+
 ## 已知限制
 
 - xterm canvas 渲染与 CoreText 存在先天字形差异，字重 500 追回约九成观感
