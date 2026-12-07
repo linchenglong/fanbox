@@ -1012,7 +1012,7 @@ async function agyConvMeta(convId) {
       model = decodeAgyTailModel(rows[0].tail_hex);
     }
   } catch { return hit || { stepStatus: 0, model: '', dbMtime }; }
-  if (agyStepCache.size > 500) agyStepCache.clear();
+  if (agyStepCache.size > 2000) agyStepCache.clear();
   const entry = { sig, stepStatus, model, dbMtime };
   agyStepCache.set(convId, entry);
   return entry;
@@ -2990,7 +2990,7 @@ async function agentProjects(force = false) {
   const sorted = [...map.entries()].sort((a, b) => b[1].lastActive - a[1].lastActive);
   const projects = [];
   for (const [cwd, info] of sorted) {
-    if (projects.length >= 20) break;
+    if (projects.length >= 50) break;
     try { if (!(await fsp.stat(cwd)).isDirectory()) continue; } catch { continue; }
     projects.push({ path: cwd, name: path.basename(cwd), agents: [...info.agents], lastActive: info.lastActive });
   }
@@ -3357,7 +3357,7 @@ async function skillsData(opts = {}) {
       await scanSkillRoot(path.join(p.path, '.claude', 'skills'), 'project', p.name, items);
     }
   } catch { /* */ }
-  // 额外追加扫描当前浏览目录（不在最近20个项目里也能看到）
+  // 额外追加扫描当前浏览目录（不在最近50个项目里也能看到）
   for (const cwd of extraCwds) {
     if (!cwd || seenCwds.has(cwd)) continue;
     try {
