@@ -129,7 +129,7 @@
   - **Antigravity (`agy`)**：`agyConvMeta` 读取单会话库 `gen_metadata` 末步 protobuf field 21（`0xaa 0x01`）模型显示名（如 `Claude Opus 4.6 (Thinking)`）
   - **默认模型走原旧方式裸续接**：`readDefaultAgentModels` 实时读取 `~/.claude/settings.json`（`env.ANTHROPIC_MODEL || model`）与 `~/.gemini/antigravity-cli/settings.json`（`model`）；若会话模型与当前默认模型一致（含 `deepseek-v4-flash` 网关别名），`resumeModel` 置空，前端直接走原旧方式裸跑 `claudex -r {id}` / `agy --conversation {id}`（自动继承默认 `[1m]` 配置），**仅切过非默认模型的会话才追加 `--model '<resumeModel>'`**
 - **两条续接路径统一出口（`buildSessionResumeCmd`）**：侧栏点击关闭会话（`openSession`）与重启自动恢复（`term.restore`）共用同一命令构建器，单引号安全包裹 `--model` 参数（防 zsh 将 `[1m]` 或空格括号解析为通配符/语法错误）
-- **快照升级（`persistTabs` / `restore`）**：`localStorage` `fb_term_tabs` 持久化每个活 Tab 的 `{ cwd, sid, agent, model, title, file }`（上限 16 个标签，还原期间挂 `_restoring` 锁）；重启后第 0 帧恢复标题、引擎图标与右侧关联文件，排除外部终端已开会话后原位自动续接，并给足 25s 启动宽限期
+- **快照升级（`persistTabs` / `restore`）**：`localStorage` `fb_term_tabs` 持久化每个活 Tab 的 `{ cwd, sid, agent, model, title, file }`（初版上限 16 个标签，v1.8.0 起放宽至 50 个并叠加分组兜底、后台延迟挂 WebGL 与 `agy` 定时任务快照，见第 34 节；还原期间挂 `_restoring` 锁）；重启后第 0 帧恢复标题、引擎图标与右侧关联文件，排除外部终端已开会话后原位自动续接
 - **顺手加固 PTY 污染变量清理**：跟进 Claude Code v2.1.303，在 `pty:spawn` 与 `~/bin/fanbox` 补充剥离 `CLAUDE_CODE_CHILD_SESSION`、`CLAUDE_CODE_SESSION_ATTENDED`、`CLAUDE_CODE_MESSAGING_*`、`CLAUDE_PID`，根绝 `Transcript saving is off`
 
 ### 17. v1.4.0 定向摘入上游三项核心修复（6f1eec9）
@@ -279,7 +279,7 @@
   1. **多 Tab/分组完整恢复与 WebGL 按需 LRU（`public/app.js` `restore` / `newTab` / `activate` / `mountWebgl` / `loadGroups` / `saveGroups`）**：恢复上限从 16 放宽至 50；恢复期后台标签传 `{ deferWebgl: true }` 量完真实列宽即隐藏、仅前景激活标签立刻挂载 WebGL，切到后台标签再由 `recoverWebgl` 按需秒装；`mountWebgl` 引入 `MAX_WEBGL = 12` LRU 主动回收最久未访问的隐藏后台标签，彻底杜绝撞穿 16 上限；`loadGroups` 兼容空数组回退 `saved.groups` 并回写 `fb_term_groups`，`saveGroups` 同步刷 `persistTabs()`
   2. **服务端活跃定时任务精准提取（`server.js` `readAgyActiveSchedules` + `GET /api/session-schedules`）**：结合单会话 SQLite `steps(step_type=132 AND status=2)` 与 `transcript.jsonl` 精准识别运行中的 `schedule`（`Cron` / `Timer`），自动排除 `run_command`/子代理及已触发/已取消/已停止任务；提取完整 `CronExpression`/`ExactTiming`/`IsDaemon`/`MaxIterations`/`DurationSeconds`/`TimerCondition` 与原定触发时刻 `targetAtMs`（一次性 Cron 借 `cronNext` 推算、Timer 按 `createdAt + DurationSeconds` 计算）；按 `.db + -wal + transcript.jsonl` 联合签名缓存（热读 1ms）
   3. **运行期快照 + 重启顶部确认条一键错峰重挂（`public/app.js` `syncSessionSchedules` / `refreshScheduleRestoreBar` / `runPendingScheduleRestore`、`public/style.css` `.sched-restore-bar`）**：每 20s 周期同步运行中 `agy` 会话的定时任务进 `fb_term_tabs[].schedules`（`beforeunload` 同步落盘，抗 `kill -9`）；重启恢复时静默跳过停机期间已过期的一次性任务，对仍有效的任务在 `#terminal-panel` 顶部渲染零 `SIGWINCH` 悬浮确认条（展示总数、可展开明细并单独移除或忽略）；点击「一键恢复」后逐 tab 等待 `agy` `>` 输入框静默就绪、发指令前实时复查 `/api/session-schedules` 幂等防双挂、按当前时刻动态重算 Timer 剩余秒数，错峰 2.5s 以括号粘贴 + 180ms 延时回车下发重挂指令（复用原 `task-xxx` 历史 Prompt）
-- **实测验证（2026-12-09）**：① 空转装置跑真实 21 个运行中 tab 与非法 ID 校验 `13/13` 全过，精准识别全部 9 个活跃定时任务（8 个明早 09:00 + 1 个今晚 23:00），自动排除 `t75`/`t80` 运行中的 shell 命令，热读 1ms；② 经 CDP 9223 跑 7 项前端回归全过（过期静默过滤、幂等匹配、Cron/Timer 动态剩余秒数指令生成、9/9 活 `agy` tab `isAgyPromptReady` 命中、悬浮确认条渲染/明细展开/单条移除/忽略与 `0` 终端列行重排、`loadGroups` 空数组回退、`mountWebgl` `MAX_WEBGL=12` LRU 保护前台回收最老后台）
+- **实测验证（2026-12-09）**：① 空转装置跑真实 21 个运行中 tab 与非法 ID 校验 `13/13` 全过，精准识别全部 9 个活跃定时任务（8 个 2026-12-10 09:00 + 1 个 2026-12-09 23:00），自动排除 `t75`/`t80` 运行中的 shell 命令，热读 1ms；② 经 CDP 9223 跑 7 项前端回归全过（过期静默过滤、幂等匹配、Cron/Timer 动态剩余秒数指令生成、9/9 活 `agy` tab `isAgyPromptReady` 命中、悬浮确认条渲染/明细展开/单条移除/忽略与 `0` 终端列行重排、`loadGroups` 空数组回退、`mountWebgl` `MAX_WEBGL=12` LRU 保护前台回收最老后台）
 
 ## 已知限制
 
@@ -287,12 +287,15 @@
 - `npm run dist` 需先改掉 package.json 里原作者的签名配置（`identity`/`notarize`/`appId`）
 - Codex/kimi/opencode 的会话不进侧栏（只做 Claude Code + Antigravity + Devin）
 - `projectMemory`（项目记忆页，上游代码）仍按目录名读会话，汉字撞车的目录里会混入别的项目的会话——二开只修了侧栏
+- `agy`（1.5.27）OSC 8 `0x9C` 截断导致屏幕多印出的半截重复文字在写出 PTY 前已由上游拼坏，FanBox 仅兜底点击打开与右键「复制路径」
+- 重启后定时任务一键重挂仅覆盖 `agy`（依赖运行期快照 + 顶部确认条人工点击触发、各会话消耗一次极短模型轮次调 `schedule`），Claude Code `/loop` 暂未纳入
 
 ## 验证方式（历次实测手段）
 
 ```bash
 # 服务端数据
 curl -s http://127.0.0.1:4567/api/agent-sessions | jq '.projects[].sessions[] | {id, agent, model, resumeModel, open, status}'
+curl -s 'http://127.0.0.1:4567/api/session-schedules?ids=<convId>' | jq .
 # UI 实测：带 CDP 启动，Playwright connect_over_cdp 驱动真实 App
 fanbox   # ~/bin/fanbox 启动器，已带 --remote-debugging-port=9223；停止 fanbox stop，日志 fanbox log
 ```

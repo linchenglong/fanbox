@@ -23,21 +23,21 @@ grep -an "==== 二开" server.js public/app.js public/style.css electron/main.js
 
 | 功能 | 服务端 | 前端 |
 |---|---|---|
-| cockpit 布局（隐藏文件区） | — | app.js `applyCockpit`/`fbCockpit`，style.css `#app.cockpit` |
-| 按 tab 隔离的终端右侧文件预览 | `/api/locate`（附带单文件 `entry`） | `cockpitPreview`（`s.cockpitFile` 随 `term.activate` 切换、关闭即清 `#preview-body`）、`openFromPreview`（「打开 / 在编辑器打开」调本机应用成功后自动收起预览）、`mdHtml` + `preprocessXmlMd`（DOMPurify 消毒并禁 `<style>`/`<link>`，Prompt 自定义 XML 块标签渲染为 `.xml-block` 卡片且内部恢复完整 Markdown）、`#term-body.pv-overlay` + `cockpitPreviewDocked`/`setCockpitPreviewDocked`（每次打开默认右侧悬浮抽屉零 SIGWINCH/零重绘 + 顶栏「单次固定并排」仅当次打开生效、关闭或换文件自动复位悬浮，`onChanged` 仅命中 `state.selected` 重刷）、`openTermPath`（含 `file://` 与 `:line` 跳行） |
-| Office 三件套原地预览 | `/api/office`（OOXML `zlib` 直解 + LibreOffice PDF 缓存 + `textutil`/`xlrd` 兜底） | `renderOfficePreview`（Excel 多 Sheet 表 / Word 富文本含图 / PPT 原版 PDF·卡片流） |
-| 原模型记忆续接 / 重启自动恢复 tab & 定时任务 | `parseClaudeSession` & `agyConvMeta`（含单会话 `.db` 真实落盘时间修正 `lastT`）& `listDevinSessions` + `readDefaultAgentModels`（默认模型置空 `resumeModel`）、`/api/session-schedules`（`readAgyActiveSchedules` SQLite `RUNNING` 步 + `transcript.jsonl` 参数提取） | `buildSessionResumeCmd`（仅非默认模型拼 `--model '...'`，默认模型走裸续接）、`persistTabs`/`restore`（50 tab 上限 + 后台延迟挂 WebGL + 分组兜底回写）、`syncSessionSchedules` + `#sched-restore-bar`（重启顶部悬浮确认条、静默跳过已过期一次性任务、错峰 2.5s + 幂等复查一键重挂） |
-| 侧栏三引擎 session 列表 | `/api/agent-sessions`（近 30 天最多 50 项目、每项目 50 会话；Claude jsonl + Agy SQLite `agent_name=''` 滤子代理 + Devin SQLite，`takeWithLive` 保送活会话）、`/api/session-name` | app.js `loadAgentProjects`/`sessLi`/`openSession`（项目树默认全部收起 `sessUI.expanded`）、引擎图标 `.sess-agent-ic` |
-| 四态状态圆点（侧栏+tab 同源） | `decideSessionStatus`（Claude）/ `decideAgySessionStatus`（Agy）/ `decideDevinSessionStatus`（Devin） | `SESS_STATUS`、`.sess-dot.st-*`、`.tab-dot.st-*` |
-| open 探活 / 防双开 | `liveClaudeSessionIds`、`liveAgySessions`、`liveDevinSessions`（`pgrep -a` + `lsof` `16MB maxBuffer`）、`/api/session-host` | `refreshSessionOpenState`、`openSession` 三级判定 |
-| tab 会话名标题 / 引擎标 / 置顶 | — | `syncSessTabTitles`、`.tab-agent-ic`、`adoptLiveSessions` / `adoptByHost` / `checkSessionTabsAlive`（仅认领 `open` 活会话 & 同 tab 原地接力免拆 WebGL）、`togglePinSession`（⋯ 菜单） |
-| 终端 OSC 8 超链接直开外部浏览器、右键保护 & 0x9C 断链兜底 | electron `did-create-window` 外部跳转兜底、`locateTruncatedPath`（`0x9C` 截断路径还原 + 粘连前缀步进） | app.js `oscLinkHandler`/`inspectOscFileLink`/`resolveOscHoverLink`/`registerLinkProvider`（仅左键打开预览/浏览器，右键「复制路径/复制链接」与点击均兜底修复 `agy` `0x9C` 截断的 `file://` 链接） |
-| 输入框 ↑/↓ 边界移动 & 点击落光标 | — | app.js `locateInputBox`/`arrowBoundary`/`bindInputClick`（三引擎 `❯`/`❭`/`>` + 顶底边框夹持 + 剔除暗灰 Placeholder + 点击闭环定位） |
-| Devin 鼠标点击/划词保护 | — | app.js `isDevinMouseGuard`/`bindDevinMouseGuard` + style.css `.is-devin`（拦截 tmux `mouse on` 吞点击与松手弹回输入框，保留滚轮翻页） |
-| 终端光标与中文输入法防跳动 | — | app.js `bindCursorImeGuard`（屏蔽 stray `ESC H`/`0x88` 幽灵制表位防 `CBT` 逢 8 列偏右 +8 格横跳、DEC 2026 同步输出期间锁 IME 锚点与光标通知、`compositionstart` 首帧对齐） |
-| 蓝莓皮肤 Adeberry | — | `[data-theme="adeberry"]`（色值源自 Warp 官方） |
-| 终端字体/垫图/滚速 / agy·devin 专版优化 / WebGL 零泄漏自愈 | `liveAgySessions`/`liveDevinSessions` 超时保缓存 | `term.setFont`/`term.setBg`、滚轮接管、`term.applyAgentStyle` + `.is-agy`、`disposeWebgl`/`mountWebgl`（`MAX_WEBGL=12` LRU 主动回收隐藏后台 tab + 恢复期延迟挂载）/`recoverWebgl`（显式 `WEBGL_lose_context` + 丢失自愈） |
-| tab 拖拽排序与分组 | — | renderTabs 内 HTML5 drag（`x-fanbox-tab` 排序/拖入组、`x-fanbox-tab-group` 整组排序）、`openTabMenu`（右键 hover 二级「移动到组」）、`.term-group-tab` 收拢与聚合状态点、`#tab-group-pop` 单击下拉浮层 |
+| cockpit 布局（隐藏文件区） | — | `applyCockpit`/`fbCockpit`，style.css `#app.cockpit` |
+| 按 tab 隔离的终端右侧文件预览 | `/api/locate`（附单文件 `entry`） | `cockpitPreview`、`openFromPreview`（本机打开自动收起）、`mdHtml`+`preprocessXmlMd`（DOMPurify 禁 `<style>`/`<link>` + `.xml-block`）、`.pv-overlay`+`cockpitPreviewDocked`（默认悬浮、单次并排）、`openTermPath` |
+| Office 三件套原地预览 | `/api/office`（OOXML `zlib` / LibreOffice PDF / `textutil`/`xlrd`） | `renderOfficePreview`（Excel 多 Sheet / Word 富文本含图 / PPT PDF·卡片） |
+| 原模型记忆续接 / 重启恢复 tab & 定时任务 | `parseClaudeSession`、`agyConvMeta`、`listDevinSessions`、`readDefaultAgentModels`、`/api/session-schedules`（`readAgyActiveSchedules`） | `buildSessionResumeCmd`、`persistTabs`/`restore`（50 tab 上限 + 后台延迟 WebGL）、`syncSessionSchedules` + `#sched-restore-bar`（顶部悬浮确认条、错峰 2.5s + 幂等重挂） |
+| 侧栏三引擎 session 列表 | `/api/agent-sessions`（近 30 天 50 项目 × 50 会话；`agent_name=''` 滤子代理、`takeWithLive` 保活）、`/api/session-name` | `loadAgentProjects`/`sessLi`/`openSession`（默认收起 `sessUI.expanded`）、`.sess-agent-ic` |
+| 四态状态圆点（侧栏+tab 同源） | `decideSessionStatus` / `decideAgySessionStatus` / `decideDevinSessionStatus` | `SESS_STATUS`、`.sess-dot.st-*`、`.tab-dot.st-*` |
+| open 探活 / 防双开 | `liveClaudeSessionIds`、`liveAgySessions`、`liveDevinSessions`、`/api/session-host` | `refreshSessionOpenState`、`openSession` 三级判定 |
+| tab 会话名标题 / 引擎标 / 置顶 | — | `syncSessTabTitles`、`.tab-agent-ic`、`adoptLiveSessions` / `adoptByHost` / `checkSessionTabsAlive`、`togglePinSession` |
+| 终端 OSC 8 超链接、右键保护 & `0x9C` 断链兜底 | electron `did-create-window`、`locateTruncatedPath`/`walkGluedPath` | `oscLinkHandler` / `inspectOscFileLink` / `resolveOscHoverLink` / `registerLinkProvider`（仅左键打开、右键复制路径） |
+| 输入框 ↑/↓ 边界移动 & 点击落光标 | — | `locateInputBox` / `arrowBoundary` / `bindInputClick`（三引擎 `❯`/`❭`/`>`） |
+| Devin 鼠标点击/划词保护 | — | `isDevinMouseGuard` / `bindDevinMouseGuard` + `.is-devin` |
+| 终端光标与中文输入法防跳动 | — | `bindCursorImeGuard`（禁 stray `ESC H`/`0x88` 制表位 + DEC 2026 锁 IME 锚点） |
+| 蓝莓皮肤 Adeberry | — | `[data-theme="adeberry"]`（Warp 官方色板） |
+| 终端样式 / WebGL 零泄漏与 LRU | `liveAgySessions`/`liveDevinSessions` 超时保缓存 | `term.setFont`/`setBg`、滚轮接管、`applyAgentStyle`+`.is-agy`、`disposeWebgl`/`mountWebgl`（`MAX_WEBGL=12` LRU）/`recoverWebgl` |
+| tab 拖拽排序与分组 | — | HTML5 drag（`x-fanbox-tab`/`x-fanbox-tab-group`）、`openTabMenu`、`.term-group-tab`、`#tab-group-pop`、`loadGroups`/`saveGroups` |
 | 选图对话框桥 | electron `ui:pick-image` | `window.fanboxUi.pickImage` |
 
 ## 配置键速查
@@ -61,6 +61,7 @@ grep -an "==== 二开" server.js public/app.js public/style.css electron/main.js
 - **销毁 xterm `WebglAddon` 必须走 `term.disposeWebgl` / `term.releaseGl`**：`@xterm/addon-webgl` 的 `dispose()` 不调 `WEBGL_lose_context.loseContext()`，裸调会持续泄漏 Chromium 单页 16 个 WebGL 上下文名额并触发 FIFO 踢掉最老活标签，导致其永久退化为 DOM 渲染器（标点裂宽 + 选区错位）
 - **会话认领严禁覆盖活会话或认领死会话，同 tab 换绑须原地接力**：`adoptLiveSessions` 必须校验候选 `x.open === true` 且在 `cur.open` 时禁改绑；`adoptByHost` / `checkSessionTabsAlive` 遇同 tab 新旧会话交接须直接改绑不经 `sessionAgent = null`，否则 `applyAgentStyle` 会反复拆装 `WebglAddon`、跳变 `1.42↔1.2` 行高并连发 `SIGWINCH` 全屏闪烁重绘
 - **禁止放行 xterm 非标准制表位或在 DEC 2026 同步输出期间更新 IME 锚点**：stray `ESC H`/`0x88` 钉入非 8 倍数制表位会导致 `agy`（bubbletea）发 `\x1b[nZ` 逢 8 列悬空 +8 格横跳，xterm 6 在 `synchronizedOutput` 期间也未锁 `_syncTextArea`/`updateCompositionElements`，须保留 `bindCursorImeGuard`；另 `~/bin/fanbox` 走 macOS `/bin/bash` 3.2，变量紧贴中文标点一律用 `${VAR}` 防 `unbound variable`
+- **多标签恢复与 `agy` 定时任务快照红线**：`restore()` 后台标签必须传 `{ deferWebgl: true }` 且 `mountWebgl` 保留 `MAX_WEBGL=12` LRU 回收，否则超过 16 个标签直接撞穿 Chromium 上限；`agy` 进程收 `SIGTERM` 会把 SQLite `steps.status` 从 `2` 翻成 `3`，定时任务必须靠运行期 `syncSessionSchedules()` 提前落盘快照，不可等重启后再反查；OSC 8 断链兜底禁止把无后缀/无斜杠的描述性链接文字喂给 Spotlight 避免误开系统目录
 
 ## 验证习惯
 
