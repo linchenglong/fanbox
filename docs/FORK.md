@@ -272,6 +272,15 @@
   2. **服务端缺字桥接与粘连剥离（`server.js` `locateTruncatedPath` / `walkGluedPath` / `locatePath`）**：① 按 `parentDir` + `segPrefix` + `<1 个缺失字符（优先含 0x9C）>` + `segSuffix/restPath` 实盘 `readdir` + `stat` 精确还原，**同时覆盖文件名截断（首/中/尾）、目录名截断（含单字 `0x9C` 目录与路径多处 `0x9C`）、跨目录文件及自定义描述性链接文案**；② 无前景色区分时用整段下划线文本做前缀扫描 + `walkGluedPath` 逐层最长真实路径步进剥离粘连展示名；③ 历史折行滚出缓冲区时把修复后的目录加入多根搜索并按路径后缀优先排序；④ 非路径描述文案禁止盲目喂给 Spotlight，杜绝误开系统目录
 - **实测验证（2026-12-09）**：① 空转装置跑 13 组服务端用例 `13/13` 全过（真盘 `研究计划-...资本...docx` 含/无色分 + 描述文案、跨目录 `朱琳 V6.docx` `%20` 空格、单行 `评测结果` 目录 `果` 含/无色分、折行滚出后缀匹配、行 106 兄弟拼接、合成多 `0x9C` + `#L42`、单字 `果/` 目录、正常中文 `胡秋琳 V3.docx` 无回归、2 组不存在文件负例严格 `found: false`）；② 经 CDP 9223 实测运行中 `Evaluate DACom`（`t65`）全部 7 条真实 `评测结` 断链 + 模拟 `t78`（本/朱/单行果/胡秋琳）`11/11` 点击定位与右键 hover 全过；未重启正在使用的实例
 
+### 34. v1.8.0 多 Tab/分组完整重启恢复、WebGL 按需 LRU 与 `agy` 定时任务一键重挂（bea032b）
+
+- **问题背景**：① 原 `restore()` 硬编码 `.slice(0, 16)`，开启超过 16 个标签（如 21 个）时第 17 个及之后的标签与分组成员会被静默截断丢弃，且多标签并发创建 `WebglAddon` 会撞穿 Chromium 单页 16 上限引发 FIFO 强杀；② `agy` 的 `schedule` 定时任务（Cron / Timer）存放在进程内存里，FanBox 重启发 `SIGTERM` 后即销毁，交互模式下 `agy --conversation` 恢复会话后不会自动重挂
+- **改动**：
+  1. **多 Tab/分组完整恢复与 WebGL 按需 LRU（`public/app.js` `restore` / `newTab` / `activate` / `mountWebgl` / `loadGroups` / `saveGroups`）**：恢复上限从 16 放宽至 50；恢复期后台标签传 `{ deferWebgl: true }` 量完真实列宽即隐藏、仅前景激活标签立刻挂载 WebGL，切到后台标签再由 `recoverWebgl` 按需秒装；`mountWebgl` 引入 `MAX_WEBGL = 12` LRU 主动回收最久未访问的隐藏后台标签，彻底杜绝撞穿 16 上限；`loadGroups` 兼容空数组回退 `saved.groups` 并回写 `fb_term_groups`，`saveGroups` 同步刷 `persistTabs()`
+  2. **服务端活跃定时任务精准提取（`server.js` `readAgyActiveSchedules` + `GET /api/session-schedules`）**：结合单会话 SQLite `steps(step_type=132 AND status=2)` 与 `transcript.jsonl` 精准识别运行中的 `schedule`（`Cron` / `Timer`），自动排除 `run_command`/子代理及已触发/已取消/已停止任务；提取完整 `CronExpression`/`ExactTiming`/`IsDaemon`/`MaxIterations`/`DurationSeconds`/`TimerCondition` 与原定触发时刻 `targetAtMs`（一次性 Cron 借 `cronNext` 推算、Timer 按 `createdAt + DurationSeconds` 计算）；按 `.db + -wal + transcript.jsonl` 联合签名缓存（热读 1ms）
+  3. **运行期快照 + 重启顶部确认条一键错峰重挂（`public/app.js` `syncSessionSchedules` / `refreshScheduleRestoreBar` / `runPendingScheduleRestore`、`public/style.css` `.sched-restore-bar`）**：每 20s 周期同步运行中 `agy` 会话的定时任务进 `fb_term_tabs[].schedules`（`beforeunload` 同步落盘，抗 `kill -9`）；重启恢复时静默跳过停机期间已过期的一次性任务，对仍有效的任务在 `#terminal-panel` 顶部渲染零 `SIGWINCH` 悬浮确认条（展示总数、可展开明细并单独移除或忽略）；点击「一键恢复」后逐 tab 等待 `agy` `>` 输入框静默就绪、发指令前实时复查 `/api/session-schedules` 幂等防双挂、按当前时刻动态重算 Timer 剩余秒数，错峰 2.5s 以括号粘贴 + 180ms 延时回车下发重挂指令（复用原 `task-xxx` 历史 Prompt）
+- **实测验证（2026-12-09）**：① 空转装置跑真实 21 个运行中 tab 与非法 ID 校验 `13/13` 全过，精准识别全部 9 个活跃定时任务（8 个明早 09:00 + 1 个今晚 23:00），自动排除 `t75`/`t80` 运行中的 shell 命令，热读 1ms；② 经 CDP 9223 跑 7 项前端回归全过（过期静默过滤、幂等匹配、Cron/Timer 动态剩余秒数指令生成、9/9 活 `agy` tab `isAgyPromptReady` 命中、悬浮确认条渲染/明细展开/单条移除/忽略与 `0` 终端列行重排、`loadGroups` 空数组回退、`mountWebgl` `MAX_WEBGL=12` LRU 保护前台回收最老后台）
+
 ## 已知限制
 
 - xterm canvas 渲染与 CoreText 存在先天字形差异，字重 500 追回约九成观感
