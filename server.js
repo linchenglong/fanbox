@@ -1936,30 +1936,271 @@ async function termVerify(b) {
   return { ok: true, results };
 }
 
-async function locatePath(p, name, root, tail, alt, roots) {
+// ==== 二开: osc8-repair —— 兜底修复 agy 等 CLI 因 UTF-8 含 0x9C 字节截断的 OSC 8 file:// 路径 ====
+// 根因：部分 Go/TUI ANSI 解析器按字节扫描 OSC 8，把 UTF-8 多字节里的 0x9C（本/朱/果/在/地/场/月/有/最/机/作 等）
+// 误认作 C1 ST 提前截断 URI（末尾带 U+FFFD），后半段 URI 漏到屏幕上。这里按「前半段 + 缺失 1 字 + 漏出后半段」精确还原。
+function hasUtf8Byte9c(s) {
+  if (!s) return false;
+  const buf = Buffer.from(String(s), 'utf8');
+  for (let i = 0; i < buf.length; i++) if (buf[i] === 0x9c) return true;
+  return false;
+}
+function safeDecodeUriPart(s) {
+  if (!s) return '';
+  try { return decodeURIComponent(s); } catch {
+    return String(s).replace(/%[0-9a-fA-F]{2}/g, (m) => { try { return decodeURIComponent(m); } catch { return m; } });
+  }
+}
+// 当漏出后半段与屏幕可见链接文字同色粘在一起（如 1208/BAA/.../223849.mdanswers/223849.md），
+// 从已定位的父目录逐层按真实目录项做最长前缀步进，精准剥离尾部粘连文字
+async function walkGluedPath(baseDir, gluedRest, tryStat) {
+  let curDir = baseDir;
+  let rem = String(gluedRest || '').replace(/^\/+/, '');
+  for (let depth = 0; depth < 24; depth++) {
+    if (!rem) return await tryStat(curDir);
+    const direct = await tryStat(path.join(curDir, rem));
+    if (direct) return direct;
+    const slash = rem.indexOf('/');
+    if (slash !== -1) {
+      const head = rem.slice(0, slash);
+      const after = rem.slice(slash + 1);
+      const sub = await tryStat(path.join(curDir, head));
+      if (sub && sub.isDir) { curDir = sub.path; rem = after; continue; }
+    }
+    const entries = await fsp.readdir(curDir).catch(() => null);
+    if (!entries || !entries.length) break;
+    const remNfc = rem.normalize('NFC');
+    const sorted = entries.slice().sort((a, b) => b.length - a.length);
+    let advanced = false;
+    for (const e of sorted) {
+      const eNfc = e.normalize('NFC');
+      if (!remNfc.startsWith(eNfc)) continue;
+      const exact = remNfc.length === eNfc.length;
+      const nextIsSlash = remNfc[eNfc.length] === '/';
+      const hasExt = /\.[A-Za-z0-9]{1,10}$/.test(eNfc);
+      if (!exact && !nextIsSlash && !hasExt) continue;
+      const hit = await tryStat(path.join(curDir, e));
+      if (!hit) continue;
+      if (nextIsSlash && hit.isDir) { curDir = hit.path; rem = remNfc.slice(eNfc.length + 1); advanced = true; break; }
+      if (!hit.isDir || exact) return hit;
+    }
+    if (!advanced) break;
+  }
+  return null;
+}
+async function locateTruncatedPath(osc, root, tryStat) {
+  const empty = { hit: null, repairedDirs: [] };
+  if (!osc || !osc.prefix) return empty;
+  let prefix = String(osc.prefix).trim();
+  const fi = prefix.indexOf('\uFFFD');
+  if (fi !== -1) prefix = prefix.slice(0, fi);
+  if (!prefix || (!prefix.startsWith('/') && !prefix.startsWith('~'))) return empty;
+  let parentDir, segPrefix;
+  if (prefix.endsWith('/')) {
+    parentDir = resolvePath(prefix.replace(/\/+$/, '') || '/');
+    segPrefix = '';
+  } else {
+    const norm = resolvePath(prefix);
+    parentDir = path.dirname(norm);
+    segPrefix = path.basename(norm);
+  }
+  const entries = await fsp.readdir(parentDir).catch(() => null);
+  if (!entries || !entries.length) return empty;
+  const pNfc = segPrefix.normalize('NFC');
+
+  // 预筛父目录里以 segPrefix + <1字> 命中的子目录（用于目录被截断时的兜底搜索根）
+  const repairedDirs = [];
+  if (pNfc) {
+    for (const e of entries) {
+      const eNfc = e.normalize('NFC');
+      if (!eNfc.startsWith(pNfc) || eNfc.length <= pNfc.length) continue;
+      const remChars = Array.from(eNfc.slice(pNfc.length));
+      if (remChars.length === 1 && hasUtf8Byte9c(remChars[0])) {
+        const st = await tryStat(path.join(parentDir, e));
+        if (st && st.isDir) repairedDirs.push(st.path);
+      }
+    }
+  }
+
+  const rankGapEntries = (segSuffix, hasRest) => {
+    const sNfc = String(segSuffix || '').normalize('NFC');
+    if (!pNfc && !sNfc && !hasRest) return [];
+    const matched = [];
+    for (const e of entries) {
+      const eNfc = e.normalize('NFC');
+      if (!eNfc.startsWith(pNfc) || !eNfc.endsWith(sNfc)) continue;
+      if (eNfc.length <= pNfc.length + sNfc.length) continue;
+      const mid = eNfc.slice(pNfc.length, sNfc.length ? eNfc.length - sNfc.length : eNfc.length);
+      const midChars = Array.from(mid);
+      // 单字目录名被截断（如 /tmp/果/a.md → pNfc='', sNfc='', rest='a.md'）：仅放行 1 字目录
+      if (!pNfc && !sNfc && midChars.length !== 1) continue;
+      const c0 = midChars[0] || '';
+      const rank = (midChars.length === 1 && hasUtf8Byte9c(mid)) ? 0
+        : (midChars.length === 1 ? 1 : (hasUtf8Byte9c(c0) ? 2 : 3));
+      matched.push({ e, rank, midLen: midChars.length });
+    }
+    matched.sort((a, b) => a.rank - b.rank || a.midLen - b.midLen);
+    return matched.map((x) => x.e);
+  };
+
+  const tryTail = async (rawTail) => {
+    const t = safeDecodeUriPart(String(rawTail || '').trim()).replace(/#L\d+(?:-L?\d+)?$/i, '');
+    if (!t) return null;
+    const slash = t.indexOf('/');
+    const segSuffix = slash !== -1 ? t.slice(0, slash) : t;
+    const rest = slash !== -1 ? t.slice(slash + 1) : '';
+    const cands = rankGapEntries(segSuffix, !!rest).slice(0, 20);
+    for (const e of cands) {
+      const base = path.join(parentDir, e);
+      if (!rest) {
+        const h = await tryStat(base);
+        if (h) return { ...h, viaOscRepair: true };
+      } else {
+        const h = await tryStat(path.join(base, rest));
+        if (h) return { ...h, viaOscRepair: true };
+        const w = await walkGluedPath(base, rest, tryStat);
+        if (w) return { ...w, viaOscRepair: true };
+      }
+    }
+    return null;
+  };
+
+  // A. 优先用前景色切出的精确漏出尾段（覆盖文件名截断 & 目录名截断 & 自定义描述文案链接）
+  if (osc.tail) {
+    const h = await tryTail(osc.tail);
+    if (h) return { hit: h, repairedDirs };
+  }
+
+  // B. 兜底：无颜色区分时，用整段下划线文本反推漏出尾段
+  if (osc.span) {
+    const spanRaw = String(osc.span).trim();
+    if (pNfc.length >= 2) {
+      const idx = spanRaw.indexOf(segPrefix);
+      if (idx > 0) {
+        const h = await tryTail(spanRaw.slice(0, idx));
+        if (h) return { hit: h, repairedDirs };
+      }
+    }
+    const mHome = spanRaw.slice(1).match(/~\/|\/Users\//);
+    if (mHome && mHome.index >= 0) {
+      const h = await tryTail(spanRaw.slice(0, mHome.index + 1));
+      if (h) return { hit: h, repairedDirs };
+    }
+    const spanNfc = safeDecodeUriPart(spanRaw).replace(/#L\d+(?:-L?\d+)?$/i, '').normalize('NFC');
+    const scan = [];
+    for (const e of entries) {
+      const eNfc = e.normalize('NFC');
+      if (!eNfc.startsWith(pNfc) || eNfc.length <= pNfc.length) continue;
+      const remChars = Array.from(eNfc.slice(pNfc.length));
+      const gap = remChars[0] || '';
+      const afterGap = remChars.slice(1).join('');
+      scan.push({ e, rank: hasUtf8Byte9c(gap) ? 0 : 1, afterGap });
+    }
+    scan.sort((a, b) => a.rank - b.rank || b.afterGap.length - a.afterGap.length);
+    for (const { e, afterGap } of scan.slice(0, 60)) {
+      const base = path.join(parentDir, e);
+      if (!afterGap) {
+        if (spanNfc.startsWith('/')) {
+          const w = await walkGluedPath(base, spanNfc.slice(1), tryStat);
+          if (w) return { hit: { ...w, viaOscRepair: true }, repairedDirs };
+        }
+      } else if (spanNfc.startsWith(afterGap + '/')) {
+        const w = await walkGluedPath(base, spanNfc.slice(afterGap.length + 1), tryStat);
+        if (w) return { hit: { ...w, viaOscRepair: true }, repairedDirs };
+      } else if (spanNfc.startsWith(afterGap) && (pNfc.length > 0 || afterGap.length >= 3 || spanNfc === afterGap || /\.[A-Za-z0-9]{1,10}$/.test(e))) {
+        const h = await tryStat(base);
+        if (h) return { hit: { ...h, viaOscRepair: true }, repairedDirs };
+      }
+    }
+  }
+
+  // C. 用可见链接文字结合父目录 / cwd / 修复后子目录直接验证
+  if (osc.label) {
+    const lbl = String(osc.label).trim().replace(/^['"]+|[)\]'"`,:;]+$/g, '');
+    if (lbl) {
+      if (lbl.startsWith('/') || lbl.startsWith('~/')) {
+        const h = await tryStat(lbl);
+        if (h) return { hit: { ...h, viaOscRepair: true }, repairedDirs };
+      }
+      const h1 = await tryStat(path.join(parentDir, lbl));
+      if (h1) return { hit: { ...h1, viaOscRepair: true }, repairedDirs };
+      if (root) {
+        const h2 = await tryStat(path.join(resolvePath(root), lbl));
+        if (h2) return { hit: { ...h2, viaOscRepair: true }, repairedDirs };
+      }
+      for (const rd of repairedDirs.slice(0, 5)) {
+        const h3 = await tryStat(path.join(rd, lbl));
+        if (h3) return { hit: { ...h3, viaOscRepair: true }, repairedDirs };
+      }
+    }
+  }
+
+  // D. 仅当无尾段且父目录内唯一命中「segPrefix + 1个含 0x9C 字符」文件时兜底
+  if (pNfc.length >= 2 && !osc.tail && !osc.span) {
+    const uniq = entries.filter((e) => {
+      const eNfc = e.normalize('NFC');
+      if (!eNfc.startsWith(pNfc) || eNfc.length <= pNfc.length) return false;
+      return hasUtf8Byte9c(Array.from(eNfc.slice(pNfc.length))[0] || '');
+    });
+    if (uniq.length === 1) {
+      const h = await tryStat(path.join(parentDir, uniq[0]));
+      if (h && !h.isDir) return { hit: { ...h, viaOscRepair: true }, repairedDirs };
+    }
+  }
+  return { hit: null, repairedDirs };
+}
+// ==== /二开: osc8-repair ====
+
+async function locatePath(p, name, root, tail, alt, roots, osc) {
   const tryStat = async (cand) => {
     try { const real = resolvePath(cand); const st = await fsp.stat(real); return { found: true, path: real, isDir: st.isDirectory() }; }
     catch { return null; }
   };
-  const direct = await statWithTail(p, tail);
-  if (direct) return direct;
-  // scrollback 回扫候选（最近出现在前）：stat 验证，命中即信——它来自 agent 自己打印的全路径
-  for (const a of String(alt || '').split('\n').filter(Boolean).slice(0, 3)) {
-    const hit = await tryStat(a);
-    if (hit) return { ...hit, viaScrollback: true };
+  const hasBrokenUri = !!(osc && osc.prefix) || String(p || '').includes('\uFFFD');
+  if (!String(p || '').includes('\uFFFD')) {
+    const direct = await statWithTail(p, tail);
+    if (direct) return direct;
   }
-  if (name) {
+  // scrollback 回扫候选 / OSC 8 同 linkId 兄弟路径（最近出现在前）：stat 验证，命中即信
+  for (const a of String(alt || '').split('\n').filter(Boolean).slice(0, 6)) {
+    const hit = await tryStat(a);
+    if (hit) return hasBrokenUri ? { ...hit, viaOscRepair: true } : { ...hit, viaScrollback: true };
+  }
+  // ==== 二开: osc8-repair ==== 截断 file:// URI 精确修复
+  let repairedDirs = [];
+  if (osc && osc.prefix) {
+    const rep = await locateTruncatedPath(osc, root, tryStat);
+    if (rep.hit) return rep.hit;
+    repairedDirs = rep.repairedDirs || [];
+  }
+  let searchName = name;
+  const rawLbl = osc && osc.label ? String(osc.label).trim().replace(/\/+$/, '') : '';
+  const lblLooksLikePath = !!(rawLbl && (rawLbl.includes('/') || /\.[A-Za-z0-9]{1,10}$/.test(rawLbl)));
+  if ((!searchName || String(searchName).includes('\uFFFD')) && lblLooksLikePath) {
+    searchName = rawLbl.split('/').pop();
+  }
+  if (searchName && String(searchName).includes('\uFFFD')) searchName = '';
+  const labelSuffix = (rawLbl && rawLbl.includes('/')) ? rawLbl.replace(/^\.\//, '') : '';
+  // ==== /二开: osc8-repair ====
+  if (searchName) {
     // 多根 basename 搜索：终端 cwd + 活跃项目根（前端传来）；同名多个取 mtime 最新（偏向「我刚生成的」）。
     // 所有根共享一个总截止点，避免点了不存在的名时多根 walk 串成十几秒
     const budget = Date.now() + 6000;
     const seen = []; let fuzzy = null;
-    for (const r of [root, ...(roots || [])].filter(Boolean)) {
+    for (const r of [root, ...repairedDirs, ...(roots || [])].filter(Boolean)) {
       let rr; try { rr = resolvePath(r); } catch { continue; }
       if (seen.some((d) => rr === d || rr.startsWith(d + path.sep))) continue; // 嵌套根去重
       seen.push(rr);
       try {
-        const data = await searchFiles(name, rr, budget);
-        const exact = (data.results || []).filter((x) => x.name === name).sort((a, b) => b.mtime - a.mtime)[0];
+        const data = await searchFiles(searchName, rr, budget);
+        const exact = (data.results || []).filter((x) => x.name === searchName).sort((a, b) => {
+          if (labelSuffix) {
+            const am = a.path.endsWith(labelSuffix) ? 1 : 0;
+            const bm = b.path.endsWith(labelSuffix) ? 1 : 0;
+            if (am !== bm) return bm - am;
+          }
+          return b.mtime - a.mtime;
+        })[0];
         if (exact) return { found: true, path: exact.path, isDir: exact.isDir, viaSearch: true };
         if (!fuzzy) fuzzy = (data.results || [])[0];
       } catch { /* */ }
@@ -1968,10 +2209,10 @@ async function locatePath(p, name, root, tail, alt, roots) {
     // Spotlight 兜底（macOS）：截断路径常指向所有项目根之外（桌面、下载、临时目录），
     // 目录遍历够不着；按文件名全盘查，精确同名里取 mtime 最新的（偏向「刚生成的那个」）
     if (process.platform === 'darwin') {
-      const paths = await mdfind(['-name', name]);
+      const paths = await mdfind(['-name', searchName]);
       let best = null;
       for (const f of (paths || []).slice(0, 200)) {
-        if (path.basename(f) !== name) continue;
+        if (path.basename(f) !== searchName) continue;
         try {
           const st = await fsp.stat(f);
           if (!best || st.mtimeMs > best.m) best = { path: f, isDir: st.isDirectory(), m: st.mtimeMs };
@@ -3787,7 +4028,15 @@ const server = http.createServer(async (req, res) => {
     }
     if (p === '/api/locate') {
       const extraRoots = String(qp.get('roots') || '').split('\n').filter(Boolean).slice(0, 3);
-      const loc = await locatePath(qp.get('path'), qp.get('name'), qp.get('root'), qp.get('tail'), qp.get('alt'), extraRoots);
+      // ==== 二开: osc8-repair ==== 透传被 agy 0x9C 截断的 OSC 8 前后段信息，供服务端精确还原
+      const oscPrefix = qp.get('oscPrefix') || '';
+      const osc = oscPrefix ? {
+        prefix: oscPrefix,
+        tail: qp.get('oscTail') || '',
+        span: qp.get('oscSpan') || '',
+        label: qp.get('oscLabel') || '',
+      } : null;
+      const loc = await locatePath(qp.get('path'), qp.get('name'), qp.get('root'), qp.get('tail'), qp.get('alt'), extraRoots, osc);
       // ==== 二开: cockpit ==== 附带单文件 entry 元信息，驾驶舱内按 tab 打开右侧预览无需再拉整目录 /api/list
       if (loc && loc.found && !loc.isDir && loc.path) {
         try {

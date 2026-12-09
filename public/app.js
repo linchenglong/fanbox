@@ -4362,12 +4362,154 @@ const term = {
     window.fanboxPty.input(id, d);
   },
   // ==== 二开: 接管终端 OSC 8 超链接 —— 仅左键触发（http/https 直呼系统默认浏览器，file:// 交给右侧预览），右键留给复制菜单 ====
+  // ==== 二开: osc8-repair —— 解析并修复被 agy 0x9C 截断的 OSC 8 file:// 链接 ====
+  // agy 把未转码中文放进 OSC 8 后，其 Go ANSI 解析器会把 UTF-8 里的 0x9C（本/朱/果/在/地/场/月/有/最/机/作等）
+  // 误认作 C1 ST 提前截断 URI（末尾带 U+FFFD），并把后半截 URI 漏到屏幕上；折行续段也会保留同 linkId 的完整兄弟 URI。
+  decodeOscFilePath(uri) {
+    const u = String(uri || '').trim();
+    let pathname = '', hash = '';
+    try {
+      const parsed = new URL(u);
+      if (parsed.protocol !== 'file:') return null;
+      pathname = parsed.pathname || '';
+      hash = /^#L\d+/i.test(parsed.hash) ? parsed.hash : '';
+    } catch {
+      if (!/^file:\/\//i.test(u)) return null;
+      const mh = u.match(/(#L\d+(?:-L?\d+)?)$/i);
+      hash = mh ? mh[1] : '';
+      pathname = u.replace(/^file:\/\/(localhost)?/i, '').replace(/#.*$/, '');
+    }
+    let p = pathname;
+    try { p = decodeURIComponent(p); } catch {
+      p = p.replace(/%[0-9a-fA-F]{2}/g, (m) => { try { return decodeURIComponent(m); } catch { return m; } });
+    }
+    return { path: p, hash };
+  },
+  inspectOscFileLink(id, uri, range) {
+    const dec = this.decodeOscFilePath(uri);
+    if (!dec) return null;
+    const isTruncated = dec.path.includes('\uFFFD');
+    const out = { path: dec.path, hash: dec.hash, isTruncated, linkId: '', siblings: [], leakedTail: '', visibleLabel: '', rawSpan: '' };
+    const s = id && this.sessions.find((x) => x.id === id);
+    if (!s || !s.xterm || !range || !range.start) return out;
+    try {
+      const buf = s.xterm.buffer && s.xterm.buffer.active;
+      const linkSvc = s.xterm._core && s.xterm._core._oscLinkService;
+      if (!buf) return out;
+      const row = range.start.y - 1;
+      const startCol = Math.max(0, range.start.x - 1);
+      const firstLine = buf.getLine(row);
+      if (!firstLine) return out;
+      const c0 = firstLine.getCell(startCol);
+      const urlId = (c0 && c0.extended && c0.extended.urlId) || 0;
+      const linkData = urlId && linkSvc && linkSvc.getLinkData ? linkSvc.getLinkData(urlId) : null;
+      const linkId = (linkData && linkData.id) || '';
+      out.linkId = linkId;
+
+      // 1) 同 linkId 的完整兄弟 URI（折行链接首行通常保留了完整路径，续行被 0x9C 截断）
+      if (linkId && linkSvc && linkSvc._entriesWithId) {
+        const seen = new Set();
+        const sibs = [];
+        for (const v of linkSvc._entriesWithId.values()) {
+          const su = v && v.data && v.data.id === linkId ? String(v.data.uri || '') : '';
+          if (!su || su === uri || seen.has(su) || !su.startsWith('file://') || su.includes('\uFFFD')) continue;
+          seen.add(su);
+          const sd = this.decodeOscFilePath(su);
+          if (sd && sd.path) sibs.push({ uri: su, path: sd.path, hash: sd.hash });
+        }
+        sibs.sort((a, b) => b.path.length - a.path.length);
+        out.siblings = sibs;
+      }
+
+      // 2) 提取该链接下划线区域的屏幕文本，按前景色拆分「漏出的 URI 尾段」与「真实链接展示名」
+      if (urlId) {
+        const runs = [];
+        const readLine = (rIdx, fromCol) => {
+          const ln = buf.getLine(rIdx);
+          if (!ln) return false;
+          const len = ln.getTrimmedLength ? ln.getTrimmedLength() : ln.length;
+          const scratch = ln.getCell(0);
+          let sawUl = false;
+          let lastUlCol = -1;
+          for (let c = fromCol; c < len; c++) {
+            const cl = ln.getCell(c, scratch);
+            if (!cl) continue;
+            const uid = (cl.extended && cl.extended.urlId) || 0;
+            if (uid !== urlId) { if (sawUl || runs.length) return false; break; }
+            const ul = cl.isUnderline ? !!cl.isUnderline() : false;
+            if (!ul) { if (sawUl || runs.length) return false; continue; }
+            sawUl = true;
+            lastUlCol = c;
+            const w = cl.getWidth ? cl.getWidth() : 1;
+            if (w === 0) continue; // 宽字符第 2 列占位格
+            const ch = (cl.getChars && cl.getChars()) || ' ';
+            const fgKey = (cl.getFgColorMode ? cl.getFgColorMode() : 0) + ':' + (cl.getFgColor ? cl.getFgColor() : -1);
+            if (runs.length && runs[runs.length - 1].fgKey === fgKey) runs[runs.length - 1].text += ch;
+            else runs.push({ fgKey, text: ch });
+          }
+          return sawUl && lastUlCol >= len - 2;
+        };
+        let cont = readLine(row, startCol);
+        for (let r2 = row + 1; cont && r2 < buf.length && r2 <= row + 3; r2++) {
+          const l2 = buf.getLine(r2);
+          const f0 = l2 && l2.getCell(0);
+          const fUid = (f0 && f0.extended && f0.extended.urlId) || 0;
+          const fUl = f0 && f0.isUnderline ? !!f0.isUnderline() : false;
+          if (!l2 || (!l2.isWrapped && !(fUid === urlId && fUl))) break;
+          cont = readLine(r2, 0);
+        }
+        if (!runs.length && range.end && range.end.y === range.start.y) {
+          const txt = firstLine.translateToString(true, startCol, Math.min(firstLine.length, range.end.x)).trim();
+          if (txt) runs.push({ fgKey: '', text: txt });
+        }
+        out.rawSpan = runs.map((x) => x.text).join('').trim();
+        if (runs.length >= 2) {
+          out.leakedTail = runs[0].text.trim();
+          out.visibleLabel = runs[1].text.trim(); // 第 2 段前景色即真实链接文字，避免把后续切回正文色/默认色的文字粘进来
+        } else if (runs.length === 1) {
+          out.visibleLabel = runs[0].text.trim();
+        }
+      }
+    } catch { /* 退回原路径 */ }
+    return out;
+  },
+  resolveOscHoverLink(id, uri, range) {
+    const u = String(uri || '').trim();
+    if ((!u.includes('\uFFFD') && !/%ef%bf%bd/i.test(u)) || !/^file:\/\//i.test(u)) return u;
+    const info = this.inspectOscFileLink(id, u, range);
+    if (!info) return u;
+    const safeDec = (s) => {
+      try { return decodeURIComponent(s); } catch {
+        return String(s || '').replace(/%[0-9a-fA-F]{2}/g, (m) => { try { return decodeURIComponent(m); } catch { return m; } });
+      }
+    };
+    if (info.siblings.length) {
+      const s0 = info.siblings[0];
+      if (info.leakedTail && !/\.[A-Za-z0-9]{1,10}$/.test(s0.path)) {
+        return s0.path + safeDec(info.leakedTail).replace(/#L\d+(?:-L?\d+)?$/i, '');
+      }
+      return s0.path;
+    }
+    const prefix = info.path.slice(0, info.path.indexOf('\uFFFD'));
+    if (info.visibleLabel) {
+      if (info.visibleLabel.startsWith('/') || info.visibleLabel.startsWith('~/')) return info.visibleLabel;
+      if (!info.visibleLabel.includes('/') && prefix.includes('/')) {
+        const segPrefix = prefix.endsWith('/') ? '' : prefix.split('/').pop();
+        if (/\.[A-Za-z0-9]{1,10}$/.test(info.visibleLabel) || (segPrefix && info.visibleLabel.startsWith(segPrefix))) {
+          const dir = prefix.endsWith('/') ? prefix.replace(/\/+$/, '') : dirOf(prefix);
+          return dir + '/' + info.visibleLabel;
+        }
+      }
+    }
+    return u;
+  },
+  // ==== /二开: osc8-repair ====
   oscLinkHandler(id) {
     return {
       allowNonHttpProtocols: !!id,
-      hover: (_ev, uri) => {
+      hover: (_ev, uri, range) => {
         const s = id && this.sessions.find((x) => x.id === id);
-        if (s) s._hoverLink = String(uri || '').trim();
+        if (s) s._hoverLink = this.resolveOscHoverLink(id, uri, range);
       },
       leave: () => {
         const s = id && this.sessions.find((x) => x.id === id);
@@ -4385,7 +4527,9 @@ const term = {
         if (parsed.protocol === 'file:' && id) {
           const hash = /^#L\d+/i.test(parsed.hash) ? parsed.hash : '';
           const fileUri = 'file://' + parsed.pathname + hash;
-          this.openTermPath(id, fileUri, '', range && range.end ? range.end.y - 1 : undefined);
+          // ==== 二开: osc8-repair ==== 仅在检测到截断 URI（含 U+FFFD）时提取同 linkId 兄弟 URI 与屏幕漏出文本
+          const oscRepair = (u.includes('\uFFFD') || /%ef%bf%bd/i.test(u)) ? this.inspectOscFileLink(id, u, range) : null;
+          this.openTermPath(id, fileUri, '', range && range.end ? range.end.y - 1 : undefined, oscRepair ? { oscRepair } : undefined);
         }
       },
     };
@@ -4393,16 +4537,23 @@ const term = {
   // 点终端里的文件名/路径 → 结合 cwd + 回扫 scrollback + 搜索定位真实文件，在翻箱里打开
   // tail：路径在该逻辑行里的后续文本，服务端用它做「空格扩展」stat 验证（带空格的文件名靠它补全）
   // rowHint：点击处逻辑行的末物理行号（buffer 绝对行），回扫 scrollback 的起点
-  async openTermPath(id, raw, tail, rowHint) {
+  async openTermPath(id, raw, tail, rowHint, opts) {
     let p = String(raw).replace(/^['"]+/, '').replace(/[)\]'"`,:;]+$/, '');
     // ==== 二开: cockpit ==== 兼容 file:// URI 与末尾 :line(:col) / #Lline 行号后缀；基准目录取该 tab 自身目录
     if (/^file:\/\//i.test(p)) {
       try { p = decodeURIComponent(p.replace(/^file:\/\/(localhost)?/i, '')); } catch { p = p.replace(/^file:\/\/(localhost)?/i, ''); }
     }
+    const oscRep = opts && opts.oscRepair;
     let lineJump = 0;
     const mLine = p.match(/^(.+?)(?::(\d+)(?::\d+)?|#L(\d+)(?:-L?\d+)?)$/);
     if (mLine) { p = mLine[1]; lineJump = Number(mLine[2] || mLine[3]) || 0; }
     else { const mt = String(tail || '').match(/^:(\d+)/); if (mt) lineJump = Number(mt[1]) || 0; }
+    // ==== 二开: osc8-repair ==== 从漏出尾段或同 linkId 兄弟 URI 兜底提取 #L 行号跳转
+    if (!lineJump && oscRep) {
+      const mOscLine = String(oscRep.leakedTail || '').match(/#L(\d+)(?:-L?\d+)?$/i)
+        || (oscRep.siblings && oscRep.siblings[0] && String(oscRep.siblings[0].hash || '').match(/#L(\d+)/i));
+      if (mOscLine) lineJump = Number(mOscLine[1]) || 0;
+    }
     const ownSess = this.sessions.find((x) => x.id === id);
     let cwd = (ownSess && (ownSess.claudeProj || ownSess.cwd || ownSess.startDir)) || state.cwd;
     try { const r0 = await window.fanboxPty.cwd(id); if (r0 && r0.ok && r0.cwd) cwd = r0.cwd; } catch { /* */ }
@@ -4413,15 +4564,43 @@ const term = {
     }
     const name = p.replace(/\/+$/, '').split('/').pop(); // 去掉目录结尾 / 再取 basename，否则名为空 basename 搜索失效
     // 回扫 scrollback：agent 生成文件时几乎总打印过全路径（裸文件名常常不在 cwd 下），比模糊搜索可信
-    const alt = isRel ? this.scanScrollbackFor(id, name, rowHint) : '';
+    let alt = isRel ? this.scanScrollbackFor(id, name, rowHint) : '';
+    // ==== 二开: osc8-repair ==== 组装截断链接精确候选（兄弟 URI / 兄弟 URI+尾段 / 绝对可见路径 / 同前缀同目录可见名）
+    let oscQuery = '';
+    const q = encodeURIComponent;
+    if (oscRep && oscRep.isTruncated) {
+      const prefix = p.includes('\uFFFD') ? p.slice(0, p.indexOf('\uFFFD')) : p;
+      const safeDec = (s) => {
+        try { return decodeURIComponent(s); } catch {
+          return String(s || '').replace(/%[0-9a-fA-F]{2}/g, (m) => { try { return decodeURIComponent(m); } catch { return m; } });
+        }
+      };
+      const cleanTail = safeDec(oscRep.leakedTail || '').replace(/#L\d+(?:-L?\d+)?$/i, '');
+      const altCands = [];
+      const addAlt = (v) => { if (v && !v.includes('\uFFFD') && !altCands.includes(v)) altCands.push(v); };
+      for (const sib of (oscRep.siblings || [])) {
+        addAlt(sib.path);
+        if (cleanTail) addAlt(sib.path + cleanTail);
+      }
+      const lbl = (oscRep.visibleLabel || '').trim();
+      if (lbl) {
+        if (lbl.startsWith('/') || lbl.startsWith('~/')) addAlt(lbl);
+        else if (!lbl.includes('/') && prefix.includes('/')) {
+          const segPrefix = prefix.endsWith('/') ? '' : prefix.split('/').pop();
+          if (segPrefix && lbl.startsWith(segPrefix)) addAlt(dirOf(prefix) + '/' + lbl);
+        }
+      }
+      if (altCands.length) alt = altCands.concat(alt ? alt.split('\n') : []).slice(0, 6).join('\n');
+      oscQuery = `&oscPrefix=${q(prefix)}&oscTail=${q(oscRep.leakedTail || '')}&oscSpan=${q((oscRep.rawSpan || '').slice(0, 400))}&oscLabel=${q(lbl.slice(0, 300))}`;
+    }
     // 活跃项目根（浏览目录 + 各终端项目目录）作 basename 搜索的额外根
     const roots = [];
     if (cwd) roots.push(cwd);
     if (state.cwd && !roots.includes(state.cwd)) roots.push(state.cwd);
     this.sessions.forEach((x) => { const d = x.claudeProj || x.cwd || x.startDir; if (d && !roots.includes(d)) roots.push(d); });
-    const q = encodeURIComponent;
-    const r = await api(`/api/locate?path=${q(candidate)}&name=${q(name)}&root=${q(cwd || state.home)}&tail=${q(tail || '')}&alt=${q(alt)}&roots=${q(roots.join('\n'))}`);
-    if (!r.found) { toast('没找到「' + name + '」', true); return; }
+    const r = await api(`/api/locate?path=${q(candidate)}&name=${q(name)}&root=${q(cwd || state.home)}&tail=${q(tail || '')}&alt=${q(alt)}&roots=${q(roots.join('\n'))}${oscQuery}`);
+    const dispName = (oscRep && oscRep.visibleLabel) ? oscRep.visibleLabel : name.replace(/\uFFFD/g, '');
+    if (!r.found) { toast('没找到「' + (dispName || name) + '」', true); return; }
     if (r.isDir) { navigate(r.path); toast('已跳到目录：' + baseOf(r.path)); return; }
     if (cockpitOn()) {
       const e = cockpitPreview.entryOf(r.path, r.entry);
