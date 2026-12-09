@@ -2738,6 +2738,8 @@ async function checkSessionTabsAlive() {
   } finally { checkSessionTabsAlive._busy = false; }
   if (adoptedInPlace) { syncSessTabTitles(); term.persistTabs(); }
   if (changed) { refreshSessionOpenState(); term.renderTabs(); }
+  // ==== 二开: tab-schedules ==== 周期同步活跃 agy 会话的运行中定时任务快照（抗 kill -9/意外退出）
+  term.syncSessionSchedules();
 }
 
 // 开新会话/续会话后，新 jsonl 要几秒才落盘——追加两次延时刷新把它捞进列表
@@ -4135,39 +4137,54 @@ const term = {
     $('#btn-terminal').classList.remove('active');
     localStorage.setItem('fb_term_open', '0');
   },
-  // ==== 二开: cockpit —— 标签快照升级（连同绑定的会话 ID、引擎、上次模型、标题与右侧打开的文件一并持久化，重启自动原位续接）====
+  // ==== 二开: cockpit —— 标签快照升级（连同绑定的会话 ID、引擎、上次模型、标题、分组归属、右侧文件与活跃定时任务一并持久化，重启自动原位续接）====
   persistTabs() {
     if (this._restoring) return;
     try {
       this.loadGroups();
       localStorage.setItem('fb_term_tabs', JSON.stringify({
-        tabs: this.sessions.map((s) => ({
-          cwd: s.claudeProj || s.cwd || s.startDir || '',
-          sid: (!s.dead && s.claudeSessionId) || '',
-          agent: (!s.dead && s.sessionAgent) || '',
-          model: (!s.dead && s.sessionModel) || '',
-          title: (!s.dead && s.claudeSessionId && s.title) || '',
-          file: s.cockpitFile ? { name: s.cockpitFile.name, path: s.cockpitFile.path, kind: s.cockpitFile.kind, isDir: false } : null,
-          gid: this.validGroupId(s.groupId),
-        })),
+        tabs: this.sessions.map((s) => {
+          const rawScheds = (s._activeSchedules && s._activeSchedules.length)
+            ? s._activeSchedules
+            : (s._pendingSchedules && s._pendingSchedules.length ? s._pendingSchedules : []);
+          const schedules = (!s.dead && s.claudeSessionId) ? this.filterPendingSchedules(rawScheds) : [];
+          return {
+            cwd: s.claudeProj || s.cwd || s.startDir || '',
+            sid: (!s.dead && s.claudeSessionId) || '',
+            agent: (!s.dead && s.sessionAgent) || '',
+            model: (!s.dead && s.sessionModel) || '',
+            title: (!s.dead && s.claudeSessionId && s.title) || '',
+            file: s.cockpitFile ? { name: s.cockpitFile.name, path: s.cockpitFile.path, kind: s.cockpitFile.kind, isDir: false } : null,
+            gid: this.validGroupId(s.groupId),
+            schedules,
+          };
+        }),
         groups: this.groups,
         active: this.sessions.findIndex((s) => s.id === this.active),
+        savedAt: Date.now(),
       }));
     } catch { /* */ }
   },
-  // 下次打开时还原上面的快照：挂着 claude/agy 会话的标签自动在对应项目目录以原模型原位续接，右侧开着的文件一并恢复
+  // 下次打开时还原上面的快照：挂着 claude/agy 会话的标签自动在对应项目目录以原模型原位续接，分组、右侧文件与定时任务重挂确认条一并恢复
   async restore(saved) {
     this._restoring = true;
     let resumedAny = false;
+    let wantSess = null;
     try {
       this.loadGroups(saved && saved.groups);
       $('#terminal-panel').classList.remove('hidden');
       $('#terminal-resizer').classList.remove('hidden');
       this.applyDock();
       $('#btn-terminal').classList.add('active');
-      for (const t of (saved.tabs || []).slice(0, 16)) {
-        const sess = await this.newTab(t.cwd || undefined, t.sid ? (t.agent || 'claude') : '', this.validGroupId(t.gid));
+      // ==== 二开: tab-schedules & multi-tab restore ==== 解除 16 标签硬上限至 50；仅激活态前景标签立即挂 WebGL，后台标签延迟按需挂（杜绝撞穿 Chromium 16 上限）
+      const tabsToRestore = (saved.tabs || []).slice(0, 50);
+      const wantIdx = (typeof saved.active === 'number' && saved.active >= 0 && saved.active < tabsToRestore.length) ? saved.active : 0;
+      for (let idx = 0; idx < tabsToRestore.length; idx++) {
+        const t = tabsToRestore[idx];
+        const isWant = idx === wantIdx;
+        const sess = await this.newTab(t.cwd || undefined, t.sid ? (t.agent || 'claude') : '', this.validGroupId(t.gid), { deferWebgl: !isWant });
         if (!sess || sess.dead) continue;
+        if (isWant) wantSess = sess;
         if (t.file && t.file.path) sess.cockpitFile = cockpitPreview.entryOf(t.file.path, t.file);
         if (t.sid) {
           const agent = t.agent || 'claude';
@@ -4175,7 +4192,7 @@ const term = {
           sess.sessionAgent = agent;
           sess.sessionModel = t.model || '';
           sess.claudeProj = t.cwd || sess.startDir;
-          sess.sessSpawnT = Date.now() + 10000; // 多标签并发拉起，给足 25s 启动宽限期防误摘标签
+          sess.sessSpawnT = Date.now() + 15000; // 多标签并发拉起，给足 30s 启动宽限期防误摘标签
           if (t.title) sess.title = t.title;
           let extOpen = false;
           try {
@@ -4185,17 +4202,24 @@ const term = {
           if (!extOpen) {
             this.input(sess.id, buildSessionResumeCmd(agent, t.sid, t.model || '') + '\r');
             resumedAny = true;
+            // ==== 二开: tab-schedules ==== 仅对未过期且由本窗口重启拉起的 agy 会话挂入待重挂队列（过期一次性任务静默跳过）
+            if (agent === 'agy' && Array.isArray(t.schedules) && t.schedules.length) {
+              const valid = this.filterPendingSchedules(t.schedules);
+              if (valid.length) sess._pendingSchedules = valid;
+            }
           }
         }
       }
     } finally {
       this._restoring = false;
     }
-    const want = this.sessions[saved.active] || this.sessions[0];
+    const want = wantSess || this.sessions[saved.active] || this.sessions[0];
     if (want) this.activate(want.id);
     if (!this.sessions.length) await this.newTab(); // 快照坏了也保证有一个标签
     this.renderTabs();
     if (resumedAny) { refreshSessionOpenState(); scheduleSessRefresh(); }
+    this.refreshScheduleRestoreBar();
+    setTimeout(() => this.syncSessionSchedules(), 5000);
     player.refreshHint();
     localStorage.setItem('fb_term_open', '1');
   },
@@ -4678,7 +4702,7 @@ const term = {
       }
     } catch { /* 取不到就保持原标题 */ }
   },
-  async newTab(cwdOverride, agentHint, groupId) {
+  async newTab(cwdOverride, agentHint, groupId, opts) {
     const startDir = cwdOverride || state.cwd;
     const id = 't' + (++this.seq);
     const isComfort = agentHint === 'agy' || agentHint === 'devin'; // ==== 二开: agy/devin 一步到位 1.42 行高，免二次建 WebGL ====
@@ -4753,11 +4777,13 @@ const term = {
       } catch { /* 内部 API 变了就放行原生滚动 */ }
     }, { capture: true, passive: false });
     // WebGL 渲染加速（大输出/TUI 不掉帧），失败或上下文丢失回退 DOM 并在条件允许时自动自愈
-    const sess = { id, xterm, fit, host, webgl: null, _agyStyled: isComfort, sessionAgent: agentHint || undefined, groupId: this.validGroupId(groupId), dead: false, status: 'idle', unread: false, startDir, title: baseOf(startDir || '') || 'shell' };
+    const deferWebgl = !!(opts && opts.deferWebgl);
+    const sess = { id, xterm, fit, host, webgl: null, _agyStyled: isComfort, _webglNeedsRecover: deferWebgl, _lastActiveAt: deferWebgl ? 0 : Date.now(), sessionAgent: agentHint || undefined, groupId: this.validGroupId(groupId), dead: false, status: 'idle', unread: false, startDir, title: baseOf(startDir || '') || 'shell' };
     this.sessions.push(sess);
-    this.mountWebgl(sess);
+    if (!deferWebgl) this.mountWebgl(sess);
     if (fit) try { fit.fit(); } catch { /* */ }
-    this.activate(id);
+    if (!deferWebgl) this.activate(id);
+    else host.classList.remove('show'); // 已量出真实 cols/rows，立刻隐藏后台标签避免抢前台或占 WebGL 槽位
     updateWatches(); // 新终端的项目目录也纳入监听
     const r = await window.fanboxPty.spawn({ id, cwd: startDir, cols: xterm.cols, rows: xterm.rows, theme: state.theme });
     if (!r.ok) { sess.dead = true; xterm.write('\r\n  \x1b[31m终端启动失败：' + (r.error || '') + '\x1b[0m\r\n'); }
@@ -5038,7 +5064,7 @@ const term = {
     this.active = id;
     this.sessions.forEach((s) => s.host.classList.toggle('show', s.id === id));
     const cur = this.sessions.find((x) => x.id === id);
-    if (cur) cur.unread = false; // 切到该标签即清未读
+    if (cur) { cur.unread = false; cur._lastActiveAt = Date.now(); } // 切到该标签即清未读并更新 WebGL LRU
     this.renderTabs();
     const s = this.sessions.find((x) => x.id === id);
     // ==== 二开: cockpit ==== 切换 tab 时同步切换右侧文件展开区（各 tab 独立，不串会话）
@@ -5066,6 +5092,7 @@ const term = {
     this.releaseGl(gl);
     s.host.remove();
     this.sessions.splice(i, 1);
+    if (s._pendingSchedules && s._pendingSchedules.length) this.refreshScheduleRestoreBar();
     updateWatches(); // 该终端的项目目录不再需要监听
     if (!this.sessions.length) { if (cockpitOn()) cockpitPreview.sync(null); this.close(); return; }
     // ==== 二开: tab 分组 —— 关闭组内活跃 tab 时优先切回同组相邻 tab ====
@@ -5132,6 +5159,22 @@ const term = {
     if (!s || !s.xterm || !this.webglEnabled()) return false;
     if (s.webgl) { this.disposeWebgl(s.webgl); s.webgl = null; }
     if (s._webglRecoverT) { clearTimeout(s._webglRecoverT); s._webglRecoverT = null; }
+    // ==== 二开: WebGL 活跃上限 LRU 管控 ==== 单页硬上限 16，超过 12 时主动回收最久未访问的隐藏后台标签，切回再按需秒级恢复
+    const MAX_WEBGL = 12;
+    const liveGl = this.sessions.filter((x) => x !== s && x.webgl);
+    if (liveGl.length >= MAX_WEBGL) {
+      const victims = liveGl
+        .filter((x) => x.id !== this.active && (!x.host || !x.host.classList.contains('show')))
+        .sort((a, b) => (a._lastActiveAt || 0) - (b._lastActiveAt || 0));
+      let count = liveGl.length;
+      while (count >= MAX_WEBGL && victims.length) {
+        const v = victims.shift();
+        this.disposeWebgl(v.webgl);
+        v.webgl = null;
+        v._webglNeedsRecover = true;
+        count--;
+      }
+    }
     let wg = null;
     try {
       const Wg = window.WebglAddon.WebglAddon || window.WebglAddon;
@@ -5575,20 +5618,307 @@ const term = {
   groups: null,
   _groupPop: null, // { gid, el, anchor }
   _groupPopBound: false,
+  // ==== 二开: tab-schedules —— agy 定时任务快照同步、过期静默过滤与重启顶部确认条一键错峰重挂 ====
+  isScheduleExpired(task, now = Date.now()) {
+    if (!task) return true;
+    if (task.kind === 'timer') return !task.targetAtMs || task.targetAtMs <= now + 15000;
+    if (task.kind === 'cron') {
+      if (!task.cronExpression) return true;
+      // 一次性 cron（MaxIterations=1）若原定触发时刻已过，静默跳过避免误排到明年同日
+      if (task.targetAtMs > 0 && task.targetAtMs <= now + 5000) return true;
+      return false;
+    }
+    return true;
+  },
+  filterPendingSchedules(list, now = Date.now()) {
+    if (!Array.isArray(list) || !list.length) return [];
+    const seen = new Set();
+    const out = [];
+    for (const t of list) {
+      if (this.isScheduleExpired(t, now)) continue;
+      const key = t.taskId || `${t.kind}:${t.cronExpression || t.targetAtMs}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(t);
+    }
+    return out;
+  },
+  scheduleMatchesActive(pending, activeList) {
+    if (!pending || !Array.isArray(activeList) || !activeList.length) return false;
+    return activeList.some((a) => {
+      if (a.kind !== pending.kind) return false;
+      if (pending.kind === 'cron') return a.cronExpression === pending.cronExpression;
+      if (pending.kind === 'timer') return a.targetAtMs > 0 && pending.targetAtMs > 0 && Math.abs(a.targetAtMs - pending.targetAtMs) <= 120000;
+      return false;
+    });
+  },
+  formatScheduleWhen(t, now = Date.now()) {
+    const pad = (n) => String(n).padStart(2, '0');
+    const fmtTs = (ms) => {
+      const d = new Date(ms);
+      return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    };
+    if (t.kind === 'timer' && t.targetAtMs) {
+      const remMin = Math.max(1, Math.round((t.targetAtMs - now) / 60000));
+      const hh = Math.floor(remMin / 60), mm = remMin % 60;
+      return `倒计时 → ${fmtTs(t.targetAtMs)} (${hh ? hh + 'h' : ''}${mm}m)`;
+    }
+    if (t.kind === 'cron') {
+      const suf = t.targetAtMs ? ` → ${fmtTs(t.targetAtMs)}` : (t.maxIterations > 0 ? ` (${t.maxIterations}次)` : ' (周期)');
+      return `Cron ${t.cronExpression}${suf}`;
+    }
+    return '定时任务';
+  },
+  async syncSessionSchedules() {
+    if (this._restoring || this._schedSyncBusy) return;
+    const targets = this.sessions.filter((s) => !s.dead && s.sessionAgent === 'agy' && s.claudeSessionId);
+    if (!targets.length) return;
+    this._schedSyncBusy = true;
+    try {
+      const ids = [...new Set(targets.map((s) => s.claudeSessionId))];
+      const r = await api('/api/session-schedules?ids=' + encodeURIComponent(ids.join(',')));
+      if (!r || !r.ok || !r.schedules) return;
+      let dirty = false, pendingChanged = false;
+      for (const s of targets) {
+        const list = Array.isArray(r.schedules[s.claudeSessionId]) ? r.schedules[s.claudeSessionId] : [];
+        const prevKey = JSON.stringify(s._activeSchedules || []);
+        const nextKey = JSON.stringify(list);
+        if (prevKey !== nextKey) { s._activeSchedules = list; dirty = true; }
+        // 若用户已手动重新挂上，自动从待确认队列消重并刷新顶部确认条
+        if (s._pendingSchedules && s._pendingSchedules.length && list.length) {
+          const rest = s._pendingSchedules.filter((p) => !this.scheduleMatchesActive(p, list));
+          if (rest.length !== s._pendingSchedules.length) {
+            s._pendingSchedules = rest.length ? rest : null;
+            pendingChanged = true;
+            dirty = true;
+          }
+        }
+      }
+      if (dirty) this.persistTabs();
+      if (pendingChanged) this.refreshScheduleRestoreBar();
+    } catch { /* 老后端不支持或暂不可达时静默跳过 */ }
+    finally { this._schedSyncBusy = false; }
+  },
+  collectPendingSchedules() {
+    const now = Date.now();
+    const entries = [];
+    for (const s of this.sessions) {
+      if (s.dead || !s._pendingSchedules || !s._pendingSchedules.length) continue;
+      const valid = this.filterPendingSchedules(s._pendingSchedules, now);
+      if (!valid.length) { s._pendingSchedules = null; continue; }
+      s._pendingSchedules = valid;
+      entries.push({ sess: s, tasks: valid });
+    }
+    return entries;
+  },
+  refreshScheduleRestoreBar() {
+    const panel = $('#terminal-panel');
+    let bar = $('#sched-restore-bar');
+    if (this._schedRestoring) return;
+    const entries = this.collectPendingSchedules();
+    const totalTasks = entries.reduce((sum, e) => sum + e.tasks.length, 0);
+    if (!panel || !totalTasks) {
+      if (bar) bar.remove();
+      return;
+    }
+    const expanded = !!(bar && bar.dataset.expanded === '1');
+    if (!bar) {
+      bar = document.createElement('div');
+      bar.id = 'sched-restore-bar';
+      bar.className = 'sched-restore-bar';
+      panel.appendChild(bar);
+    }
+    bar.dataset.expanded = expanded ? '1' : '0';
+    const now = Date.now();
+    const rowsHtml = entries.flatMap(({ sess, tasks }) => {
+      const grp = sess.groupId ? this.groupById(sess.groupId) : null;
+      const grpHtml = grp ? `<span class="sched-restore-grp" style="border-color:${escapeHtml(grp.color)}55;color:${escapeHtml(grp.color)}">${escapeHtml(grp.name)}</span>` : '';
+      return tasks.map((t, idx) => `
+        <div class="sched-restore-item">
+          ${grpHtml}
+          <span class="sched-restore-tab" title="${escapeHtml(sess.title || '')}">${escapeHtml(sess.title || baseOf(sess.cwd || '') || sess.id)}</span>
+          <span class="sched-restore-when">${escapeHtml(this.formatScheduleWhen(t, now))}</span>
+          <span class="sched-restore-preview" title="${escapeHtml(t.promptPreview || '')}">${escapeHtml(t.promptPreview || t.shortTaskId || '')}</span>
+          <button class="sched-restore-drop" data-tid="${escapeHtml(sess.id)}" data-idx="${idx}" title="移除此条">×</button>
+        </div>
+      `);
+    }).join('');
+    bar.innerHTML = `
+      <div class="sched-restore-row">
+        <span class="sched-restore-dot"></span>
+        <span class="sched-restore-msg">检测到 <b>${totalTasks}</b> 个定时任务待重挂（${entries.length} 个标签）</span>
+        <button class="sched-restore-btn" id="sched-restore-toggle">${expanded ? '收起 ▴' : '明细 ▾'}</button>
+        <button class="sched-restore-btn primary" id="sched-restore-go">一键恢复</button>
+        <button class="sched-restore-x" id="sched-restore-dismiss" title="忽略本次重挂">✕</button>
+      </div>
+      <div class="sched-restore-list${expanded ? '' : ' hidden'}" id="sched-restore-list">${rowsHtml}</div>
+    `;
+    const toggleBtn = bar.querySelector('#sched-restore-toggle');
+    const listEl = bar.querySelector('#sched-restore-list');
+    if (toggleBtn && listEl) {
+      toggleBtn.onclick = () => {
+        const next = bar.dataset.expanded !== '1';
+        bar.dataset.expanded = next ? '1' : '0';
+        listEl.classList.toggle('hidden', !next);
+        toggleBtn.textContent = next ? '收起 ▴' : '明细 ▾';
+      };
+    }
+    const goBtn = bar.querySelector('#sched-restore-go');
+    if (goBtn) goBtn.onclick = () => this.runPendingScheduleRestore();
+    const dismissBtn = bar.querySelector('#sched-restore-dismiss');
+    if (dismissBtn) {
+      dismissBtn.onclick = () => {
+        this.sessions.forEach((s) => { s._pendingSchedules = null; });
+        this.persistTabs();
+        bar.remove();
+      };
+    }
+    bar.querySelectorAll('.sched-restore-drop').forEach((btn) => {
+      btn.onclick = () => {
+        const tid = btn.dataset.tid;
+        const idx = Number(btn.dataset.idx);
+        const s = this.sessions.find((x) => x.id === tid);
+        if (s && Array.isArray(s._pendingSchedules)) {
+          s._pendingSchedules.splice(idx, 1);
+          if (!s._pendingSchedules.length) s._pendingSchedules = null;
+          this.persistTabs();
+        }
+        this.refreshScheduleRestoreBar();
+      };
+    });
+  },
+  isAgyPromptReady(sess) {
+    if (!sess || sess.dead || !sess.xterm || !sess.xterm.buffer) return false;
+    if (Date.now() - (sess._lastOutputAt || 0) < 1200) return false;
+    const buf = sess.xterm.buffer.active;
+    if (!buf || buf.length < 4) return false;
+    const start = Math.max(0, buf.length - 18);
+    let hasRule = false, hasPrompt = false, hasStatus = false;
+    const sidPrefix = sess.claudeSessionId ? sess.claudeSessionId.slice(0, 8) : '';
+    for (let i = start; i < buf.length; i++) {
+      const ln = buf.getLine(i);
+      if (!ln) continue;
+      const t = ln.translateToString(true);
+      if (/[─━]{10,}/.test(t)) hasRule = true;
+      if (/^\s*[>❯❭]\s*$/.test(t) || /^\s*[>❯❭]\s/.test(t)) hasPrompt = true;
+      if ((sidPrefix && t.includes(sidPrefix)) || /(Gemini|Claude|Opus|Sonnet|Neon|Carbon)/.test(t)) hasStatus = true;
+    }
+    return hasRule && hasPrompt && hasStatus;
+  },
+  async waitForAgyReady(sess, timeoutMs = 45000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (!sess || sess.dead || !this.sessions.includes(sess)) return false;
+      try {
+        const h = await api('/api/session-host?id=' + encodeURIComponent(sess.claudeSessionId || '') + '&agent=agy');
+        if (h && h.ok && h.open && h.termId === sess.id && this.isAgyPromptReady(sess)) return true;
+      } catch { /* 继续等 */ }
+      await new Promise((r) => setTimeout(r, 600));
+    }
+    return false;
+  },
+  buildScheduleRearmPrompt(tasks, now = Date.now()) {
+    const pad = (n) => String(n).padStart(2, '0');
+    const fmtFull = (ms) => {
+      const d = new Date(ms);
+      return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+    };
+    const descOne = (t) => {
+      const ref = t.shortTaskId ? `历史记录中 ${t.shortTaskId}` : '上一轮';
+      if (t.kind === 'cron') {
+        const ps = [`CronExpression="${t.cronExpression}"`];
+        if (t.exactTiming) ps.push('ExactTiming=true');
+        if (t.isDaemon) ps.push('IsDaemon=true');
+        if (t.maxIterations > 0) ps.push(`MaxIterations=${t.maxIterations}`);
+        return `原样复用${ref}的完整 Prompt 参数，按参数（${ps.join(', ')}）重新挂上定时任务`;
+      }
+      const remSec = Math.max(15, Math.round((t.targetAtMs - now) / 1000));
+      const cond = t.timerCondition || 'never';
+      return `原样复用${ref}的完整 Prompt 参数，按原定触发时间 ${fmtFull(t.targetAtMs)} 重新挂上倒计时（DurationSeconds=${remSec}, TimerCondition="${cond}"）`;
+    };
+    if (tasks.length === 1) {
+      return `刚才终端 agy 进程重启过，之前内存里的定时任务已随旧进程销毁。请现在只调一次 schedule 工具，${descOne(tasks[0])}，不要执行其他命令，挂好后一句话确认即可。`;
+    }
+    const items = tasks.map((t, i) => `${i + 1}. ${descOne(t)}`).join('；');
+    return `刚才终端 agy 进程重启过，之前内存里的定时任务已随旧进程销毁。请现在调用 ${tasks.length} 次 schedule 工具分别重新挂上：${items}。不要执行其他命令，全部挂好后一句话确认即可。`;
+  },
+  async runPendingScheduleRestore() {
+    if (this._schedRestoring) return;
+    const entries = this.collectPendingSchedules();
+    if (!entries.length) { this.refreshScheduleRestoreBar(); return; }
+    this._schedRestoring = true;
+    const bar = $('#sched-restore-bar');
+    const msgEl = bar && bar.querySelector('.sched-restore-msg');
+    const goBtn = bar && bar.querySelector('#sched-restore-go');
+    const dismissBtn = bar && bar.querySelector('#sched-restore-dismiss');
+    if (goBtn) { goBtn.disabled = true; goBtn.textContent = '恢复中…'; }
+    if (dismissBtn) dismissBtn.disabled = true;
+    let sentTabs = 0, sentTasks = 0, skippedDup = 0, failedTabs = 0;
+    try {
+      for (let i = 0; i < entries.length; i++) {
+        const { sess } = entries[i];
+        if (!this.sessions.includes(sess) || sess.dead) continue;
+        const fresh = this.filterPendingSchedules(sess._pendingSchedules || []);
+        if (!fresh.length) { sess._pendingSchedules = null; continue; }
+        if (msgEl) msgEl.innerHTML = `正在重挂 <b>${i + 1}/${entries.length}</b>：${escapeHtml(sess.title || sess.id)}…`;
+        const ready = await this.waitForAgyReady(sess, 45000);
+        if (!ready) { failedTabs++; continue; }
+        // 幂等复查：发指令前查实时数据库，避免已挂任务重复创建
+        let need = fresh;
+        try {
+          const cur = await api('/api/session-schedules?ids=' + encodeURIComponent(sess.claudeSessionId));
+          const live = (cur && cur.ok && cur.schedules && cur.schedules[sess.claudeSessionId]) || [];
+          need = fresh.filter((p) => !this.scheduleMatchesActive(p, live));
+          skippedDup += fresh.length - need.length;
+        } catch { /* 查询失败时按原队列发送 */ }
+        if (!need.length) {
+          sess._pendingSchedules = null;
+          this.persistTabs();
+          continue;
+        }
+        const prompt = this.buildScheduleRearmPrompt(need, Date.now());
+        this.input(sess.id, '\x1b[200~' + prompt + '\x1b[201~');
+        await new Promise((r) => setTimeout(r, 180));
+        this.input(sess.id, '\r');
+        sess._pendingSchedules = null;
+        this.persistTabs();
+        sentTabs++;
+        sentTasks += need.length;
+        // 错峰 2.5s 防多标签并发打爆模型限流
+        if (i + 1 < entries.length) await new Promise((r) => setTimeout(r, 2500));
+      }
+    } finally {
+      this._schedRestoring = false;
+      this.persistTabs();
+      this.refreshScheduleRestoreBar();
+      setTimeout(() => this.syncSessionSchedules(), 12000);
+    }
+    const parts = [];
+    if (sentTasks) parts.push(`已向 ${sentTabs} 个标签发送 ${sentTasks} 个定时任务重挂指令`);
+    if (skippedDup) parts.push(`${skippedDup} 个已在运行跳过`);
+    if (failedTabs) parts.push(`${failedTabs} 个标签未就绪待重试`);
+    if (parts.length) toast(parts.join('，'), failedTabs > 0 && !sentTasks);
+  },
+  // ==== /二开: tab-schedules ====
   loadGroups(fallback) {
-    if (Array.isArray(this.groups)) return this.groups;
+    if (Array.isArray(this.groups) && (this.groups.length || !Array.isArray(fallback) || !fallback.length)) return this.groups;
     let list = null;
     try { list = JSON.parse(localStorage.getItem('fb_term_groups') || 'null'); } catch { list = null; }
-    if (!Array.isArray(list) && Array.isArray(fallback)) list = fallback;
+    const usedFallback = (!Array.isArray(list) || !list.length) && Array.isArray(fallback) && fallback.length;
+    if (usedFallback) list = fallback;
     this.groups = Array.isArray(list)
       ? list.filter((g) => g && typeof g.id === 'string' && g.id && typeof g.name === 'string' && g.name.trim())
             .map((g, idx) => ({ id: g.id, name: g.name.trim(), color: g.color || this.GROUP_COLORS[idx % this.GROUP_COLORS.length] }))
       : [];
+    if (usedFallback && this.groups.length) {
+      try { localStorage.setItem('fb_term_groups', JSON.stringify(this.groups)); } catch { /* */ }
+    }
     return this.groups;
   },
   saveGroups() {
     this.loadGroups();
     try { localStorage.setItem('fb_term_groups', JSON.stringify(this.groups)); } catch { /* */ }
+    this.persistTabs();
   },
   validGroupId(gid) {
     if (!gid) return '';
@@ -7072,7 +7402,8 @@ function igniteCard(top, count) {
 
 // pty 数据回流（全局一次）
 if (window.fanboxPty) {
-  window.fanboxPty.onData(({ id, data }) => { const s = term.sessions.find((x) => x.id === id); if (s) { s.xterm.write(data); term.markBusy(s); } });
+  window.fanboxPty.onData(({ id, data }) => { const s = term.sessions.find((x) => x.id === id); if (s) { s._lastOutputAt = Date.now(); s.xterm.write(data); term.markBusy(s); } });
+  window.addEventListener('beforeunload', () => { term.persistTabs(); });
   window.fanboxPty.onExit(({ id }) => {
     const s = term.sessions.find((x) => x.id === id);
     if (s) {

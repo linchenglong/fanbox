@@ -26,7 +26,7 @@ grep -an "==== 二开" server.js public/app.js public/style.css electron/main.js
 | cockpit 布局（隐藏文件区） | — | app.js `applyCockpit`/`fbCockpit`，style.css `#app.cockpit` |
 | 按 tab 隔离的终端右侧文件预览 | `/api/locate`（附带单文件 `entry`） | `cockpitPreview`（`s.cockpitFile` 随 `term.activate` 切换、关闭即清 `#preview-body`）、`openFromPreview`（「打开 / 在编辑器打开」调本机应用成功后自动收起预览）、`mdHtml` + `preprocessXmlMd`（DOMPurify 消毒并禁 `<style>`/`<link>`，Prompt 自定义 XML 块标签渲染为 `.xml-block` 卡片且内部恢复完整 Markdown）、`#term-body.pv-overlay` + `cockpitPreviewDocked`/`setCockpitPreviewDocked`（每次打开默认右侧悬浮抽屉零 SIGWINCH/零重绘 + 顶栏「单次固定并排」仅当次打开生效、关闭或换文件自动复位悬浮，`onChanged` 仅命中 `state.selected` 重刷）、`openTermPath`（含 `file://` 与 `:line` 跳行） |
 | Office 三件套原地预览 | `/api/office`（OOXML `zlib` 直解 + LibreOffice PDF 缓存 + `textutil`/`xlrd` 兜底） | `renderOfficePreview`（Excel 多 Sheet 表 / Word 富文本含图 / PPT 原版 PDF·卡片流） |
-| 原模型记忆续接 / 重启自动恢复 tab | `parseClaudeSession` & `agyConvMeta`（含单会话 `.db` 真实落盘时间修正 `lastT`）& `listDevinSessions` + `readDefaultAgentModels`（默认模型置空 `resumeModel`） | `buildSessionResumeCmd`（仅非默认模型拼 `--model '...'`，默认模型走裸续接）、`persistTabs`/`restore` |
+| 原模型记忆续接 / 重启自动恢复 tab & 定时任务 | `parseClaudeSession` & `agyConvMeta`（含单会话 `.db` 真实落盘时间修正 `lastT`）& `listDevinSessions` + `readDefaultAgentModels`（默认模型置空 `resumeModel`）、`/api/session-schedules`（`readAgyActiveSchedules` SQLite `RUNNING` 步 + `transcript.jsonl` 参数提取） | `buildSessionResumeCmd`（仅非默认模型拼 `--model '...'`，默认模型走裸续接）、`persistTabs`/`restore`（50 tab 上限 + 后台延迟挂 WebGL + 分组兜底回写）、`syncSessionSchedules` + `#sched-restore-bar`（重启顶部悬浮确认条、静默跳过已过期一次性任务、错峰 2.5s + 幂等复查一键重挂） |
 | 侧栏三引擎 session 列表 | `/api/agent-sessions`（近 30 天最多 50 项目、每项目 50 会话；Claude jsonl + Agy SQLite `agent_name=''` 滤子代理 + Devin SQLite，`takeWithLive` 保送活会话）、`/api/session-name` | app.js `loadAgentProjects`/`sessLi`/`openSession`（项目树默认全部收起 `sessUI.expanded`）、引擎图标 `.sess-agent-ic` |
 | 四态状态圆点（侧栏+tab 同源） | `decideSessionStatus`（Claude）/ `decideAgySessionStatus`（Agy）/ `decideDevinSessionStatus`（Devin） | `SESS_STATUS`、`.sess-dot.st-*`、`.tab-dot.st-*` |
 | open 探活 / 防双开 | `liveClaudeSessionIds`、`liveAgySessions`、`liveDevinSessions`（`pgrep -a` + `lsof` `16MB maxBuffer`）、`/api/session-host` | `refreshSessionOpenState`、`openSession` 三级判定 |
@@ -36,14 +36,14 @@ grep -an "==== 二开" server.js public/app.js public/style.css electron/main.js
 | Devin 鼠标点击/划词保护 | — | app.js `isDevinMouseGuard`/`bindDevinMouseGuard` + style.css `.is-devin`（拦截 tmux `mouse on` 吞点击与松手弹回输入框，保留滚轮翻页） |
 | 终端光标与中文输入法防跳动 | — | app.js `bindCursorImeGuard`（屏蔽 stray `ESC H`/`0x88` 幽灵制表位防 `CBT` 逢 8 列偏右 +8 格横跳、DEC 2026 同步输出期间锁 IME 锚点与光标通知、`compositionstart` 首帧对齐） |
 | 蓝莓皮肤 Adeberry | — | `[data-theme="adeberry"]`（色值源自 Warp 官方） |
-| 终端字体/垫图/滚速 / agy·devin 专版优化 / WebGL 零泄漏自愈 | `liveAgySessions`/`liveDevinSessions` 超时保缓存 | `term.setFont`/`term.setBg`、滚轮接管、`term.applyAgentStyle` + `.is-agy`、`disposeWebgl`/`mountWebgl`/`recoverWebgl`（显式 `WEBGL_lose_context` + 丢失自愈） |
+| 终端字体/垫图/滚速 / agy·devin 专版优化 / WebGL 零泄漏自愈 | `liveAgySessions`/`liveDevinSessions` 超时保缓存 | `term.setFont`/`term.setBg`、滚轮接管、`term.applyAgentStyle` + `.is-agy`、`disposeWebgl`/`mountWebgl`（`MAX_WEBGL=12` LRU 主动回收隐藏后台 tab + 恢复期延迟挂载）/`recoverWebgl`（显式 `WEBGL_lose_context` + 丢失自愈） |
 | tab 拖拽排序与分组 | — | renderTabs 内 HTML5 drag（`x-fanbox-tab` 排序/拖入组、`x-fanbox-tab-group` 整组排序）、`openTabMenu`（右键 hover 二级「移动到组」）、`.term-group-tab` 收拢与聚合状态点、`#tab-group-pop` 单击下拉浮层 |
 | 选图对话框桥 | electron `ui:pick-image` | `window.fanboxUi.pickImage` |
 
 ## 配置键速查
 
 - `~/.fanbox/config.json`：`sessionResumeCmd`（默认 `claudex -r {id}`）、`sessionNewCmd`（默认 `claudex`）、`agyResumeCmd`（默认 `agy --conversation {id}`）、`agyNewCmd`（默认 `agy`）、`devinResumeCmd`（默认 `devin -r {id}`）、`devinNewCmd`（默认 `devin`）、`sessionNames`（改名 map）、`sessionActiveWindowMs`（running 活跃窗，默认 60000）
-- localStorage：`fb_cockpit`、`fb_cockpit_pvw`（终端右侧预览宽）、`fb_term_tabs`（含会话 ID/引擎/非默认模型/右侧文件/分组归属的恢复快照）、`fb_term_groups`（自定义 Tab 分组定义）、`fb_term_font`（默认 PT Mono）、`fb_term_fontsize`（默认 18）、`fb_term_fontweight`（默认 500）、`fb_term_scroll`（滚速 1-15，默认 3）、`fb_term_bgimg`/`fb_term_bgmask`（垫图）、`fb_sess_pinned`（置顶）
+- localStorage：`fb_cockpit`、`fb_cockpit_pvw`（终端右侧预览宽）、`fb_term_tabs`（含会话 ID/引擎/非默认模型/右侧文件/分组归属/活跃 `agy` 定时任务快照的恢复记录）、`fb_term_groups`（自定义 Tab 分组定义）、`fb_term_font`（默认 PT Mono）、`fb_term_fontsize`（默认 18）、`fb_term_fontweight`（默认 500）、`fb_term_scroll`（滚速 1-15，默认 3）、`fb_term_bgimg`/`fb_term_bgmask`（垫图）、`fb_sess_pinned`（置顶）
 - 仓库外配套脚本（`~/bin/`）：`fanbox`（启停器，含 CDP 9223 + 清污染环境 + 修 spawn-helper）、`claudex`、`agy`（静态注入内网代理 `10.71.96.37:8080` + 默认注入 `--dangerously-skip-permissions`）、`devin`（自适应内网代理 + 登录态兜底 + 默认注入 `--permission-mode dangerous --respect-workspace-trust false` + 交互会话外包 `tmux -L devin` 渲染 `~/.config/devin/statusline/tmux.conf` 状态栏）
 
 ## 踩坑警示（违反必翻车）
