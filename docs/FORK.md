@@ -262,6 +262,16 @@
 - **改动（`server.js` `agentProjects` / `agyConvMeta`）**：将 `agentProjects()` 返回的近 30 天活跃项目上限从 `20` 提升至 `50`（与每项目 50 会话对齐），并同步将 `agyStepCache` 容量上限从 `500` 扩至 `2000`，避免项目数增多后触发缓存反复清空重扫 SQLite；`skillsData` 注释一并同步
 - **实测验证（2026-12-07）**：① 空转装置跑真实数据：`agentProjects` / `agentSessions` 从 20 个扩至 38 个项目（260 条会话、热轮询 65ms、`agyStepCache=168`、当前 FanBox 会话 `9b1f6882` 呈 `open: true, status: running`）；模拟 65 个项目精确截断在 50 个；② 经 CDP 9223 实测侧栏渲染 50 个 `.proj-li` 正常且 `#sidebar`（`overflowY: auto`）可顺滑滚到底部第 50 项，测完恢复现场
 
+### 33. v1.7.9 OSC 8 `file://` 中文 `0x9C` 截断链接兜底修复（a71c804）
+
+- **根因**：`agy`（1.5.27）将未转码的中文 `file://` 路径写入 OSC 8 超链接，其内嵌 Go ANSI/排版解析器（`charmbracelet/x/ansi` + `uax29.oscLengthC1`）按字节扫描时把 UTF-8 多字节里出现的 `0x9C`（如 **本、朱、果、在、地、场、月、有、最、机、作**）误判为 8-bit C1 `ST` 提前终结超链接：
+  - 底层 URI 在该字处拦腰截断并残留无效字节 `U+FFFD`（如 `.../研究计划-粤港澳大湾区资`、`.../2026-12/`、`.../DAComp/评测结`），点击时 `/api/locate` 按残缺名找不到文件；
+  - 单行/回流场景把后半段 URI 漏印到屏幕上（正文色紧挨蓝色链接文字），折行场景则仅首行保留同 `linkId` 完整 URI、续行被截断
+- **前后端四层兜底（不改上游正常链接行为，仅在 URI 含 `U+FFFD` / `%EF%BF%BD` 时介入）**：
+  1. **前端信息提取与右键修复（`public/app.js` `inspectOscFileLink` / `resolveOscHoverLink` / `oscLinkHandler` / `openTermPath`）**：① 按 xterm `_oscLinkService._entriesWithId` 反查同 `linkId` 完整兄弟 URI（覆盖 `果` 等目录名在折行续行被截断的全部场景，含 `low-` + 漏出尾段拼接）；② 提取下划线区域按前景色拆分「漏出 URI 尾段」与「第 2 段真实链接展示名」（避免粘入后续切回正文/默认色的散文），并保留 `#L` 跳行信息；③ `hover` 同步修复 `sess._hoverLink`，右键「复制路径」直接拿到完整路径
+  2. **服务端缺字桥接与粘连剥离（`server.js` `locateTruncatedPath` / `walkGluedPath` / `locatePath`）**：① 按 `parentDir` + `segPrefix` + `<1 个缺失字符（优先含 0x9C）>` + `segSuffix/restPath` 实盘 `readdir` + `stat` 精确还原，**同时覆盖文件名截断（首/中/尾）、目录名截断（含单字 `0x9C` 目录与路径多处 `0x9C`）、跨目录文件及自定义描述性链接文案**；② 无前景色区分时用整段下划线文本做前缀扫描 + `walkGluedPath` 逐层最长真实路径步进剥离粘连展示名；③ 历史折行滚出缓冲区时把修复后的目录加入多根搜索并按路径后缀优先排序；④ 非路径描述文案禁止盲目喂给 Spotlight，杜绝误开系统目录
+- **实测验证（2026-12-09）**：① 空转装置跑 13 组服务端用例 `13/13` 全过（真盘 `研究计划-...资本...docx` 含/无色分 + 描述文案、跨目录 `朱琳 V6.docx` `%20` 空格、单行 `评测结果` 目录 `果` 含/无色分、折行滚出后缀匹配、行 106 兄弟拼接、合成多 `0x9C` + `#L42`、单字 `果/` 目录、正常中文 `胡秋琳 V3.docx` 无回归、2 组不存在文件负例严格 `found: false`）；② 经 CDP 9223 实测运行中 `Evaluate DACom`（`t65`）全部 7 条真实 `评测结` 断链 + 模拟 `t78`（本/朱/单行果/胡秋琳）`11/11` 点击定位与右键 hover 全过；未重启正在使用的实例
+
 ## 已知限制
 
 - xterm canvas 渲染与 CoreText 存在先天字形差异，字重 500 追回约九成观感

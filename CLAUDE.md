@@ -31,7 +31,7 @@ grep -an "==== 二开" server.js public/app.js public/style.css electron/main.js
 | 四态状态圆点（侧栏+tab 同源） | `decideSessionStatus`（Claude）/ `decideAgySessionStatus`（Agy）/ `decideDevinSessionStatus`（Devin） | `SESS_STATUS`、`.sess-dot.st-*`、`.tab-dot.st-*` |
 | open 探活 / 防双开 | `liveClaudeSessionIds`、`liveAgySessions`、`liveDevinSessions`（`pgrep -a` + `lsof` `16MB maxBuffer`）、`/api/session-host` | `refreshSessionOpenState`、`openSession` 三级判定 |
 | tab 会话名标题 / 引擎标 / 置顶 | — | `syncSessTabTitles`、`.tab-agent-ic`、`adoptLiveSessions` / `adoptByHost` / `checkSessionTabsAlive`（仅认领 `open` 活会话 & 同 tab 原地接力免拆 WebGL）、`togglePinSession`（⋯ 菜单） |
-| 终端 OSC 8 超链接直开外部浏览器 & 右键菜单保护 | electron `did-create-window` 外部跳转兜底 | app.js `oscLinkHandler`/`registerLinkProvider`（仅左键打开预览/浏览器，右键留给 `contextmenu` 并提供「复制路径/复制链接」） |
+| 终端 OSC 8 超链接直开外部浏览器、右键保护 & 0x9C 断链兜底 | electron `did-create-window` 外部跳转兜底、`locateTruncatedPath`（`0x9C` 截断路径还原 + 粘连前缀步进） | app.js `oscLinkHandler`/`inspectOscFileLink`/`resolveOscHoverLink`/`registerLinkProvider`（仅左键打开预览/浏览器，右键「复制路径/复制链接」与点击均兜底修复 `agy` `0x9C` 截断的 `file://` 链接） |
 | 输入框 ↑/↓ 边界移动 & 点击落光标 | — | app.js `locateInputBox`/`arrowBoundary`/`bindInputClick`（三引擎 `❯`/`❭`/`>` + 顶底边框夹持 + 剔除暗灰 Placeholder + 点击闭环定位） |
 | Devin 鼠标点击/划词保护 | — | app.js `isDevinMouseGuard`/`bindDevinMouseGuard` + style.css `.is-devin`（拦截 tmux `mouse on` 吞点击与松手弹回输入框，保留滚轮翻页） |
 | 终端光标与中文输入法防跳动 | — | app.js `bindCursorImeGuard`（屏蔽 stray `ESC H`/`0x88` 幽灵制表位防 `CBT` 逢 8 列偏右 +8 格横跳、DEC 2026 同步输出期间锁 IME 锚点与光标通知、`compositionstart` 首帧对齐） |
