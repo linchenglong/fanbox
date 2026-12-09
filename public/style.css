@@ -1687,3 +1687,67 @@ body:has(#preview-resizer.dragging) #preview { transition: none !important; }
 }
 .ctx-color-dot:hover { transform: scale(1.18); }
 .ctx-color-dot.active { box-shadow: 0 0 0 2px var(--bg-2), 0 0 0 3.5px var(--text); }
+
+/* ==== 二开: tab-schedules —— 重启后顶部定时任务一键重挂确认条（悬浮不挤终端、零 SIGWINCH）==== */
+.sched-restore-bar {
+  position: absolute; top: 42px; left: 50%; transform: translateX(-50%); z-index: 64;
+  max-width: min(680px, calc(100% - 24px));
+  background: var(--bg-2); border: 1px solid var(--border); border-radius: 11px;
+  box-shadow: 0 0 0 0.5px rgba(0,0,0,0.12), 0 10px 30px rgba(0,0,0,0.24);
+  font-size: 12px; color: var(--text); backdrop-filter: blur(12px);
+}
+.sched-restore-row {
+  display: flex; align-items: center; gap: 8px; padding: 7px 10px 7px 12px; white-space: nowrap;
+}
+.sched-restore-dot {
+  width: 7px; height: 7px; border-radius: 50%; background: var(--accent); flex: none;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent);
+}
+.sched-restore-msg { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--text); }
+.sched-restore-msg b { font-weight: 600; }
+.sched-restore-btn {
+  border: 1px solid var(--border); background: var(--bg-3); color: var(--text);
+  border-radius: 7px; padding: 3px 9px; font-size: 12px; cursor: pointer; flex: none;
+  transition: filter 0.12s, border-color 0.12s;
+}
+.sched-restore-btn:hover { border-color: var(--text-dim); }
+.sched-restore-btn.primary {
+  border-color: var(--accent); background: var(--accent); color: var(--accent-ink); font-weight: 600;
+}
+.sched-restore-btn.primary:hover { filter: brightness(1.07); }
+.sched-restore-btn:disabled { opacity: 0.65; cursor: default; }
+.sched-restore-x {
+  width: 22px; height: 22px; border: none; background: transparent; color: var(--text-dim);
+  border-radius: 5px; cursor: pointer; font-size: 12px; flex: none;
+  display: inline-flex; align-items: center; justify-content: center;
+}
+.sched-restore-x:hover { background: var(--bg-3); color: var(--text); }
+.sched-restore-list {
+  border-top: 1px solid var(--border); max-height: 240px; overflow-y: auto; padding: 6px 8px;
+  display: flex; flex-direction: column; gap: 4px;
+}
+.sched-restore-list.hidden { display: none; }
+.sched-restore-item {
+  display: flex; align-items: center; gap: 8px; padding: 5px 6px; border-radius: 6px;
+  background: color-mix(in srgb, var(--bg-3) 55%, transparent);
+}
+.sched-restore-tab {
+  font-weight: 600; max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: none;
+}
+.sched-restore-grp {
+  font-size: 10px; padding: 1px 5px; border-radius: 4px; border: 1px solid var(--border);
+  color: var(--text-dim); flex: none; max-width: 88px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.sched-restore-when {
+  font-family: var(--font-mono); font-size: 11px; color: var(--accent); flex: none;
+}
+.sched-restore-preview {
+  flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--text-dim); font-size: 11px;
+}
+.sched-restore-drop {
+  border: none; background: transparent; color: var(--text-faint); cursor: pointer;
+  width: 18px; height: 18px; border-radius: 4px; font-size: 12px; flex: none;
+}
+.sched-restore-drop:hover { background: #e06a5b24; color: #e06a5b; }
+/* ==== /二开: tab-schedules ==== */

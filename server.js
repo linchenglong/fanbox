@@ -861,10 +861,12 @@ function decideSessionStatus(sess, activeWindowMs, now = Date.now()) {
 const AGY_HOME = path.join(HOME, '.gemini', 'antigravity-cli');
 const AGY_SUM_DB = path.join(AGY_HOME, 'conversation_summaries.db');
 const AGY_CONV_DIR = path.join(AGY_HOME, 'conversations');
+const AGY_BRAIN_DIR = path.join(AGY_HOME, 'brain');
 const { fileURLToPath: agyFileUrlToPath } = require('url');
 let agySumCache = { sig: '', rows: [], convSet: new Set() };
 let liveAgyCache = { at: 0, map: new Map() };
 const agyStepCache = new Map(); // convId -> { sig, stepStatus }
+const agySchedCache = new Map(); // convId -> { sig, tasks }
 
 function parseAgySummaryRows(raw, convSet) {
   const rows = [];
@@ -1026,6 +1028,127 @@ async function decideAgySessionStatus(row, stepSt, activeWindowMs, now = Date.no
   if (row.notFullyIdle) return 'background';
   return 'done';
 }
+
+// ==== 二开: tab-schedules —— 读取 agy 会话当前真正运行中的 schedule 定时任务（SQLite RUNNING 步 + transcript.jsonl 参数精准对齐）====
+function unquoteAgyArg(v) {
+  if (v == null) return '';
+  const s = String(v).trim();
+  if (s.startsWith('"') && s.endsWith('"')) {
+    try { return String(JSON.parse(s)); } catch { return s.slice(1, -1); }
+  }
+  if (s.startsWith('"')) return s.slice(1).replace(/\\n/g, ' ').replace(/\\"/g, '"');
+  return s;
+}
+async function readAgyActiveSchedules(convId) {
+  if (!convId || typeof convId !== 'string' || !/^[a-zA-Z0-9_-]{8,64}$/.test(convId)) return [];
+  const dbPath = path.join(AGY_CONV_DIR, convId + '.db');
+  const trPath = path.join(AGY_BRAIN_DIR, convId, '.system_generated', 'logs', 'transcript.jsonl');
+  let st, wal = null, trSt = null;
+  try { st = await fsp.stat(dbPath); } catch { return []; }
+  try { wal = await fsp.stat(dbPath + '-wal'); } catch { /* */ }
+  try { trSt = await fsp.stat(trPath); } catch { /* */ }
+  const sig = `${st.size}:${st.mtimeMs}:${wal ? wal.size + ':' + wal.mtimeMs : 0}|${trSt ? trSt.size + ':' + trSt.mtimeMs : 0}`;
+  const hit = agySchedCache.get(convId);
+  if (hit && hit.sig === sig) return hit.tasks;
+
+  let runningIdxs = [];
+  try {
+    const rows = await querySqliteJson(dbPath, 'SELECT idx FROM steps WHERE step_type = 132 AND status = 2 ORDER BY idx ASC;');
+    runningIdxs = rows.map((r) => Number(r.idx)).filter((n) => Number.isFinite(n) && n >= 0);
+  } catch {
+    return hit ? hit.tasks : [];
+  }
+  const tasks = [];
+  if (runningIdxs.length && trSt) {
+    try {
+      const raw = await fsp.readFile(trPath, 'utf8');
+      const byIdx = new Map();
+      const fireCounts = new Map();
+      const cancelledIds = new Set();
+      for (const line of raw.split('\n')) {
+        if (!line) continue;
+        let o;
+        try { o = JSON.parse(line); } catch { continue; }
+        if (typeof o.step_index === 'number') byIdx.set(o.step_index, o);
+        const c = typeof o.content === 'string' ? o.content : '';
+        if (c) {
+          const ms = c.match(/sender=(\S+\/task-\d+)/);
+          if (ms) fireCounts.set(ms[1], (fireCounts.get(ms[1]) || 0) + 1);
+          const mc = c.match(/Task "([^"]+)" cancelled/);
+          if (mc) cancelledIds.add(mc[1]);
+        }
+      }
+      for (const idx of runningIdxs) {
+        const stObj = byIdx.get(idx);
+        if (!stObj || typeof stObj.content !== 'string') continue;
+        const m = stObj.content.match(/Tool is running as a background task with task id:\s*(\S+)\r?\nTask Description:\s*(Timer|Cron):\s*([^\r\n]+)/);
+        if (!m) continue; // 排除 run_command / subagent 等非 schedule 后台任务
+        const taskId = m[1];
+        if (cancelledIds.has(taskId)) continue;
+        const kind = m[2].toLowerCase();
+        const descRest = m[3].trim();
+        const descHead = descRest.split(',')[0].trim();
+
+        // 回溯最近 12 步找对应的 schedule 工具调用（支持同轮并行 run_command + schedule）
+        let args = null;
+        for (let k = idx - 1; k >= Math.max(0, idx - 12); k--) {
+          const prev = byIdx.get(k);
+          if (!prev || !Array.isArray(prev.tool_calls)) continue;
+          const schedCalls = prev.tool_calls.filter((tc) => tc && tc.name === 'schedule' && tc.args);
+          if (!schedCalls.length) continue;
+          if (kind === 'cron') {
+            const exact = schedCalls.find((tc) => unquoteAgyArg(tc.args.CronExpression) === descHead);
+            args = (exact || schedCalls.find((tc) => tc.args.CronExpression) || schedCalls[0]).args;
+          } else {
+            args = (schedCalls.find((tc) => tc.args.DurationSeconds) || schedCalls[0]).args;
+          }
+          break;
+        }
+        const a = args || {};
+        const createdAt = String(stObj.created_at || '');
+        const createdAtMs = Date.parse(createdAt) || 0;
+        const shortTaskId = taskId.includes('/') ? taskId.split('/').pop() : taskId;
+        const promptPreview = (unquoteAgyArg(a.Prompt) || descRest.replace(/^[^,]+,\s*Prompt:\s*/i, ''))
+          .replace(/\s+/g, ' ').trim().slice(0, 100);
+
+        if (kind === 'cron') {
+          const cronExpression = unquoteAgyArg(a.CronExpression) || descHead;
+          if (!cronExpression) continue;
+          const exactTiming = unquoteAgyArg(a.ExactTiming) === 'true';
+          const isDaemon = unquoteAgyArg(a.IsDaemon) === 'true';
+          const origMax = Number(unquoteAgyArg(a.MaxIterations)) || 0;
+          const fires = fireCounts.get(taskId) || 0;
+          const remainingIterations = origMax > 0 ? Math.max(0, origMax - fires) : 0;
+          if (origMax > 0 && remainingIterations === 0) continue;
+          let targetAtMs = 0;
+          if (origMax === 1 && createdAtMs > 0) {
+            const n = cronNext(cronExpression, createdAtMs);
+            if (typeof n === 'number' && n > 0) targetAtMs = n;
+          }
+          tasks.push({
+            taskId, shortTaskId, stepIndex: idx, kind: 'cron',
+            createdAt, createdAtMs, cronExpression, exactTiming, isDaemon,
+            maxIterations: remainingIterations, targetAtMs, promptPreview,
+          });
+        } else {
+          const durationSeconds = Number(unquoteAgyArg(a.DurationSeconds)) || 0;
+          const timerCondition = unquoteAgyArg(a.TimerCondition) || 'never';
+          const targetAtMs = (createdAtMs > 0 && durationSeconds > 0) ? (createdAtMs + durationSeconds * 1000) : 0;
+          if (!targetAtMs) continue;
+          tasks.push({
+            taskId, shortTaskId, stepIndex: idx, kind: 'timer',
+            createdAt, createdAtMs, durationSeconds, timerCondition,
+            targetAtMs, promptPreview,
+          });
+        }
+      }
+    } catch { /* 读取失败不阻断其它会话 */ }
+  }
+  if (agySchedCache.size > 1000) agySchedCache.clear();
+  agySchedCache.set(convId, { sig, tasks });
+  return tasks;
+}
+// ==== /二开: tab-schedules ====
 
 // ==== 二开: cockpit —— Devin CLI 会话索引、探活与四态判定 ====
 // 数据源：~/.local/share/devin/cli/sessions.db（SQLite WAL 权威索引，created_at/last_activity_at 为秒级时间戳）
@@ -4187,6 +4310,15 @@ const server = http.createServer(async (req, res) => {
     }
     if (p === '/api/session-host') {
       return sendJSON(res, 200, await sessionHost(qp.get('id') || '', qp.get('agent') || ''));
+    }
+    // ==== 二开: tab-schedules ==== 批量查询活跃 agy 会话运行中的定时任务（供重启前快照与重启后幂等校验）
+    if (p === '/api/session-schedules') {
+      const ids = String(qp.get('ids') || '').split(',').map((s) => s.trim()).filter(Boolean).slice(0, 60);
+      const schedules = {};
+      await Promise.all(ids.map(async (id) => {
+        schedules[id] = await readAgyActiveSchedules(id);
+      }));
+      return sendJSON(res, 200, { ok: true, now: Date.now(), schedules });
     }
     if (p === '/api/session-name' && req.method === 'POST') {
       const b = await readBody(req);
