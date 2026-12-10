@@ -281,6 +281,15 @@
   3. **运行期快照 + 重启顶部确认条一键错峰重挂（`public/app.js` `syncSessionSchedules` / `refreshScheduleRestoreBar` / `runPendingScheduleRestore`、`public/style.css` `.sched-restore-bar`）**：每 20s 周期同步运行中 `agy` 会话的定时任务进 `fb_term_tabs[].schedules`（`beforeunload` 同步落盘，抗 `kill -9`）；重启恢复时静默跳过停机期间已过期的一次性任务，对仍有效的任务在 `#terminal-panel` 顶部渲染零 `SIGWINCH` 悬浮确认条（展示总数、可展开明细并单独移除或忽略）；点击「一键恢复」后逐 tab 等待 `agy` `>` 输入框静默就绪、发指令前实时复查 `/api/session-schedules` 幂等防双挂、按当前时刻动态重算 Timer 剩余秒数，错峰 2.5s 以括号粘贴 + 180ms 延时回车下发重挂指令（复用原 `task-xxx` 历史 Prompt）
 - **实测验证（2026-12-09）**：① 空转装置跑真实 21 个运行中 tab 与非法 ID 校验 `13/13` 全过，精准识别全部 9 个活跃定时任务（8 个 2026-12-10 09:00 + 1 个 2026-12-09 23:00），自动排除 `t75`/`t80` 运行中的 shell 命令，热读 1ms；② 经 CDP 9223 跑 7 项前端回归全过（过期静默过滤、幂等匹配、Cron/Timer 动态剩余秒数指令生成、9/9 活 `agy` tab `isAgyPromptReady` 命中、悬浮确认条渲染/明细展开/单条移除/忽略与 `0` 终端列行重排、`loadGroups` 空数组回退、`mountWebgl` `MAX_WEBGL=12` LRU 保护前台回收最老后台）
 
+### 35. v1.9.0 单 Tab / 跨全部 Tab 终端全文检索跳转 & 20,000 行缓冲扩容
+
+- **需求背景**：多开 15+ 终端标签且长对话动辄数千行时，FanBox 仅有面向本机文件的 `⌘K` 检索，缺乏对终端对话内容的站内检索与点击跳转定位；原 `scrollback: 5000` 对超长会话容易顶出早期历史
+- **改动（`public/app.js` `termSearch` + `scrollback: 20000`、`public/style.css` `.term-search` / `.ts-deco-*`；`public/index.html` 零改动）**：
+  1. **双模式悬浮检索面板（`#term-search` + 顶栏 🔍 按钮 `#term-search-btn`）**：动态挂载于 `#terminal-panel` 右上角（零布局挤压、零 `SIGWINCH`），支持 `⌘F`（当前 Tab，焦点在右侧 `#preview`/Monaco 时不劫持编辑器查找）、`⌘⇧F`（跨全部已开 Tab 分组检索）、`Tab` 键秒切范围、`Aa` 区分大小写、`⌘G`/`⌘⇧G`/`↑`/`↓`/`↵` 顺序翻跳与 `Esc` 关闭归还焦点；macOS 仅拦截 `⌘` 组合键，不抢终端 `Ctrl+F` 光标右移；划选单行短文本按快捷键自动预填关键词，中文输入法组合态（IME）防抖不卡顿
+  2. **20,000 行缓冲与分帧缓存引擎**：将 `new Terminal` 的 `scrollback` 从 `5000` 扩至 `20000`（实测 224 列按需分配约 `2.625 KB/行`，满载单 Tab ~55MB、日常 15~20 Tab ~250~350MB）；扫描期合并 `isWrapped` 软折行构建逻辑行快照，以 `(_outSeq, buf.length, baseY, cols, type)` 五元组缓存防脏读、10ms 时间片分帧扫描不阻塞主线程（关闭搜索即清缓存零常驻内存），并节流中间态列表重绘
+  3. **精准滚动与 CJK 双层高亮定位**：点击结果或键盘翻跳时自动切到对应 Tab、将目标行滚至视口偏上 1/3 处；通过 `mapRowCharsToCols` 逐 cell 精确换算 CJK 双宽字符及跨软折行列坐标，在终端叠加整行柔光带（`.ts-deco-row`）+ 命中词高对比框（`.ts-deco-hit`）与静默选区（`_suppressAutoCopy` 保护不覆盖系统剪贴板）；跨 Tab 键盘预览时不抢走输入框焦点，结果项配 `scroll-margin-top: 34px` 避开粘性分组头遮挡
+- **实测验证（2026-12-10）**：① 离屏 `Terminal` 6 项回归测试全过（20 列窄屏 CJK 跨软折行 `ABC关键词` 与 ASCII 跨折行 `WRAP_KEYWORD` 零偏移选区、`Aa` 大小写切换、19,502 行压测冷扫 `32.5ms`/热搜 `0.6ms`/精确跳转 `L1` 与 `L5001`、`_outSeq` 缓存失效、关闭清理装饰与缓存 + `0` 次误写剪贴板、`5000→20000` 运行期扩容保历史）；② 经 CDP 9223 热注入正在运行的 15 Tab 实例端到端实测并截屏肉眼核验：15 Tab 合计 2,199 条命中冷扫 `204.6ms` / 热搜 `6.8ms`，跨 Tab 点击跳转 `t22` 精准定位、`fanboxPty.resize = 0`、粘性组头零遮挡、关闭后完整复原现场
+
 ## 已知限制
 
 - xterm canvas 渲染与 CoreText 存在先天字形差异，字重 500 追回约九成观感
