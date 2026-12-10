@@ -290,6 +290,17 @@
   3. **精准滚动与 CJK 双层高亮定位**：点击结果或键盘翻跳时自动切到对应 Tab、将目标行滚至视口偏上 1/3 处；通过 `mapRowCharsToCols` 逐 cell 精确换算 CJK 双宽字符及跨软折行列坐标，在终端叠加整行柔光带（`.ts-deco-row`）+ 命中词高对比框（`.ts-deco-hit`）与静默选区（`_suppressAutoCopy` 保护不覆盖系统剪贴板）；跨 Tab 键盘预览时不抢走输入框焦点，结果项配 `scroll-margin-top: 34px` 避开粘性分组头遮挡
 - **实测验证（2026-12-10）**：① 离屏 `Terminal` 6 项回归测试全过（20 列窄屏 CJK 跨软折行 `ABC关键词` 与 ASCII 跨折行 `WRAP_KEYWORD` 零偏移选区、`Aa` 大小写切换、19,502 行压测冷扫 `32.5ms`/热搜 `0.6ms`/精确跳转 `L1` 与 `L5001`、`_outSeq` 缓存失效、关闭清理装饰与缓存 + `0` 次误写剪贴板、`5000→20000` 运行期扩容保历史）；② 经 CDP 9223 热注入正在运行的 15 Tab 实例端到端实测并截屏肉眼核验：15 Tab 合计 2,199 条命中冷扫 `204.6ms` / 热搜 `6.8ms`，跨 Tab 点击跳转 `t22` 精准定位、`fanboxPty.resize = 0`、粘性组头零遮挡、关闭后完整复原现场
 
+### 36. v1.9.1 `agy` 内联模式多行输入撑高防吞行（a39ea50）
+
+- **问题根因**：`agy 1.5.27`（bubbletea/ultraviolet 内联模式）仅维护当前 `rows` 高度的可见屏 diff。当用户多行输入撑高输入框 `d` 行时，`agy` 在 DEC 2026 帧内用 `CSI nA` 原地向上平推并覆写可见屏顶上 `d` 行，但不把被顶出的行推入终端 scrollback（独立 PTY 实测 `fanbox`/`iTerm.app`/`ghostty`/`Apple_Terminal` 四终端完全一致复现），导致历史区末尾（`baseY - 1`）与可见屏首行（`baseY`）之间出现 `d` 行内容黑洞；删行缩回或提交后 `agy` 才会重绘/刷出这些行
+- **改动（`public/app.js` `bindAgyInlineScrollbackGuard`）**：
+  1. **DEC 2026 原子帧对比与精准隔离**：在 `setModePrivate(2026)`（进入同步输出前）与 `resetModePrivate(2026)`（帧解析完、渲染前）对比普通缓冲可见屏；严格限定 `agy` 会话（跳过 Claude Code / Devin / alt-screen），通过底向扫描全宽 `─` 分隔线 + `> ` 定位输入框 `{ top, bottom, height }`
+  2. **三态守卫（补存 / 弹出 / 提交去重）**：
+     - **增高补存**：`dy === 0` 且输入框真实增高（`afterBox.height > before.box.height`）、上方内容区精准上移 `d` 行 → `BufferLine.clone()` 完整保留 ANSI 色板、OSC 8 超链接与 `isWrapped` 软折行，通过 `normalBuf.lines.splice(ybase, 0, ...)` 插入历史区并同步 `ybase`/`ydisp`（用户上翻阅读历史时不跳屏）、滚动条与 `sess._outSeq`
+     - **缩回弹出**：`dy === 0` 且输入框真实缩回、新露出顶行与暂存尾部原文完全一致 → 原子从 `ybase` 前弹出防重复
+     - **提交/刷新去重**：`dy > 0` 时若紧随暂存区后检测到 `agy` 重绘了暂存行则原子去重（全空行需附带下一行锚点防误删）；未重绘且历史区推进超过一屏则永久提交保留；同时挂接 `onTrim`（满载 20,000 行环缓冲移位）、`onResize` 与 `ED 3`/`reset` 清理钩子，绝不误删非暂存历史
+- **实测验证（2026-12-10）**：① 基于 3 组真实 `agy 1.5.27` PTY 原始录屏（22 行长回复→增高 6 行→删 2 行→提交、一次性粘贴 6 行+超限滚动+状态栏折行、全删回空框）与 10 组合成边界用例跑 `16/16` 全过（含 ANSI 颜色与 OSC 8 属性保真、满载环缓冲 `_startIndex > 0` 移位、`top === 0` 极限撑满再缩回、上翻阅读零跳屏、`/clear` 与 Claude/Devin 零误触发、`Marker` 行号同步、`224×44` 压测 `0.14ms/帧`）；② 经 CDP 9223 热补至正在运行的 14 个标签并接入新建 Tab 钩子，实测 `bindCursorImeGuard` + `bindAgyInlineScrollbackGuard` + `termSearch` 协同通过，`14/14` 标签 `ybase + rows === lines.length` 零异常
+
 ## 已知限制
 
 - xterm canvas 渲染与 CoreText 存在先天字形差异，字重 500 追回约九成观感
