@@ -3350,6 +3350,10 @@ const agentsPop = {
         <input type="range" class="ap-scroll-sens" min="1" max="15" step="1" value="${Number(localStorage.getItem('fb_term_scroll')) || 3}">
         <span class="ap-scroll-val">${Number(localStorage.getItem('fb_term_scroll')) || 3}x</span>
       </div>
+      <label class="ap-row" data-clean-copy title="复制终端内容时自动清掉行尾填充空格、剥离 TUI 左边距（保留子级与代码相对缩进）并还原按屏宽硬切的折行；右键可选「复制原文」">
+        <input type="checkbox" ${term.cleanCopyEnabled() ? 'checked' : ''}>
+        <span class="ap-name">复制清理空格与折行</span>
+      </label>
       <div class="ap-head ap-sub">Agent 互控</div>
       <div class="ap-row" title="装进 ~/.claude/skills 后，翻箱终端里的 claude 就能指挥兄弟窗口：新开窗口 / 读输出 / 发指令 / 等结果">
         <span class="ap-name">fanbox-agent skill</span>
@@ -3408,6 +3412,13 @@ const agentsPop = {
         term.sessions.forEach((s) => { try { s.xterm.options.scrollSensitivity = v; } catch { /* */ } });
       };
     }
+    // ==== 二开: 终端复制净化开关（默认开启，右键留「复制原文」逃生口）====
+    const ccCb = pop.querySelector('[data-clean-copy] input');
+    if (ccCb) ccCb.onchange = () => {
+      term.setCleanCopy(ccCb.checked);
+      toast(ccCb.checked ? '已开启终端复制空格与折行清理' : '已关闭终端复制清理（恢复原样复制）');
+    };
+    // ==== 二开 end ====
     pop.querySelectorAll('.ap-list .ap-row input').forEach((cb) => {
       cb.onchange = async () => {
         const ids = [...pop.querySelectorAll('.ap-list .ap-row input:checked')].map((x) => x.closest('.ap-row').dataset.id);
@@ -4846,7 +4857,9 @@ const term = {
         if (xterm.hasSelection()) {
           // 有选中 → 复制到剪贴板，不发给 PTY
           try {
-            const sel = xterm.getSelection();
+            // ==== 二开: 终端复制净化 ====
+            const sel = term.getCleanedSelection(sess, xterm);
+            // ==== 二开 end ====
             navigator.clipboard.writeText(sel);
             xterm.clearSelection();
           } catch { /* 剪贴板不可用时走菜单兜底 */ }
@@ -4923,9 +4936,16 @@ const term = {
       e.preventDefault();
       const hasSel = xterm.hasSelection();
       const items = [];
-      if (hasSel) items.push({ label: '复制', fn: () => {
-        try { navigator.clipboard.writeText(xterm.getSelection()); xterm.clearSelection(); } catch {}
-      }});
+      // ==== 二开: 终端复制净化（右键默认走清理，同时提供「复制原文」逃生口）====
+      if (hasSel) {
+        items.push({ label: '复制', fn: () => {
+          try { navigator.clipboard.writeText(term.getCleanedSelection(sess, xterm)); xterm.clearSelection(); } catch {}
+        }});
+        if (term.cleanCopyEnabled()) items.push({ label: '复制原文', fn: () => {
+          try { navigator.clipboard.writeText(xterm.getSelection()); xterm.clearSelection(); } catch {}
+        }});
+      }
+      // ==== 二开 end ====
       // ==== 二开: 右键悬停在文件路径 / 超链接上时提供直接复制路径或链接（配合左键才打开预览的拦截）====
       const rawLink = (sess._hoverLink || '').trim();
       if (rawLink) {
@@ -4958,11 +4978,24 @@ const term = {
         .catch(() => toast('剪贴板图片存盘失败', true));
     }, true);
 
+    // ==== 二开: 拦截系统菜单「编辑 > 复制」事件，与 ⌘C / 右键 / 划词即复制同口径净化 ====
+    host.addEventListener('copy', (ev) => {
+      if (!xterm.hasSelection() || !ev.clipboardData || !term.cleanCopyEnabled()) return;
+      try {
+        ev.clipboardData.setData('text/plain', term.getCleanedSelection(sess, xterm));
+        ev.preventDefault();
+        ev.stopPropagation();
+      } catch { /* 静默降级走 xterm 原生复制 */ }
+    }, true);
+    // ==== 二开 end ====
+
     // 选中即复制（iTerm2 默认行为）
     xterm.onSelectionChange(() => {
       if (this._suppressAutoCopy) return; // ==== 二开: 搜索跳转高亮选区不覆盖系统剪贴板 ====
       if (xterm.hasSelection()) {
-        try { navigator.clipboard.writeText(xterm.getSelection()); } catch { /* 静默失败，用户仍可右键/菜单复制 */ }
+        // ==== 二开: 终端复制净化 ====
+        try { navigator.clipboard.writeText(term.getCleanedSelection(sess, xterm)); } catch { /* 静默失败，用户仍可右键/菜单复制 */ }
+        // ==== 二开 end ====
       }
     });
 
@@ -5866,6 +5899,228 @@ const term = {
         return ret;
       };
     } catch { /* xterm 内部结构变化时静默降级 */ }
+  },
+  // ==== 二开 end ====
+  // ==== 二开: 终端复制净化（去行尾填充空格 / 剥离 TUI 左边距顶格 / 还原按屏宽硬切的软折行）====
+  // 根因：agy（glamour/bubbletea）用显式 0x20 空格把每行铺满到终端右边界（约 cols-3 列）并给正文/代码块加 2/4 格左边距，
+  // 且按屏宽写入硬换行；xterm getTrimmedLength() 仅跳过空 cell (code=0) 不裁显式空格，导致复制后 60%+ 是尾随空格并夹带断行。
+  cleanCopyEnabled() {
+    try { return localStorage.getItem('fb_term_clean_copy') !== '0'; } catch { return true; }
+  },
+  setCleanCopy(on) {
+    try { localStorage.setItem('fb_term_clean_copy', on ? '1' : '0'); } catch {}
+  },
+  getCleanedSelection(sess, xterm, opts) {
+    if (!xterm || !xterm.hasSelection()) return '';
+    const rawFallback = () => { try { return xterm.getSelection() || ''; } catch { return ''; } };
+    if ((opts && opts.raw) || !this.cleanCopyEnabled()) return rawFallback();
+    try {
+      // 矩形列选（Alt+拖拽）保持列对齐语义，仅清行尾空白与 NBSP
+      const selSvc = xterm._core && xterm._core._selectionService;
+      if (selSvc && selSvc._activeSelectionMode === 3) {
+        return rawFallback().replace(/\u00a0/g, ' ').split('\n').map((l) => l.replace(/[ \t]+$/, '')).join('\n');
+      }
+      const pos = typeof xterm.getSelectionPosition === 'function' ? xterm.getSelectionPosition() : null;
+      if (!pos || !pos.start || !pos.end || !xterm.buffer || !xterm.buffer.active) {
+        return rawFallback().replace(/\u00a0/g, ' ').split('\n').map((l) => l.replace(/[ \t]+$/, '')).join('\n');
+      }
+      return this.cleanBufferRange(sess, xterm, pos.start.x, pos.start.y, pos.end.x, pos.end.y, opts);
+    } catch {
+      return rawFallback();
+    }
+  },
+  cleanBufferRange(sess, xterm, startX, startY, endX, endY, opts) {
+    const buf = xterm && xterm.buffer && xterm.buffer.active;
+    if (!buf) return '';
+    const cols = xterm.cols || 80;
+    const isAgy = !!(sess && sess.sessionAgent === 'agy');
+    const unwrap = !(opts && opts.unwrap === false);
+
+    const isBlankChar = (ch) => !ch || ch === ' ' || ch === '\u00a0' || ch === '\t';
+
+    const TABLE_RE = /[│┃┆┇┊┋┌┐└┘├┤┬┴┼╭╮╰╯═║╔╗╚╝╠╣╦╩╬]/;
+    const RULE_RE = /^[─━═_*·•=-]{3,}$/;
+    const LIST_START_RE = /^(?:[-•●○◦▪▫▸▹►*+] |\d+[.)、] |[①-⑳] |\(?[a-zA-Z0-9]\)[ \t]|\[[ xX]\] )/;
+    const BLOCK_START_RE = /^(?:[#>$❯❭] ?|… |● |○ |▸ |✓ |✗ |⚠ )/;
+    const CODE_START_RE = /^(?:def |class |function |async |const |let |var |import |from |export |return\b|if\s*\(|else\b|elif\b|for\s*\(|while\s*\(|switch\s*\(|case |try\b|catch\s*\(|except\b|finally\b|SELECT |FROM |WHERE |GROUP BY|ORDER BY|HAVING |JOIN |LEFT JOIN|INNER JOIN|CREATE |ALTER |INSERT |UPDATE |DELETE |\/\/|\/\*|\* |# |<!--|\}|\]|\)|"[^"]+"\s*:)/;
+    const SENTENCE_END_RE = /[。！？：；][”’」』）)】"']?$/;
+    const CJK_CHAR_RE = /[\u4e00-\u9fff]/;
+
+    // 识别 agy（glamour）的排版外壳边距（不写死皮肤色，按 ANSI 色彩模式结构判定）：
+    // - 代码块行：0..1 为 default 空格（2 格文档 margin）+ 2..3 为 RGB 空格（2 格代码块外壳）+ 4 为 256 色调色板且默认背景 → 剥 4 格，保留代码内真实缩进；
+    // - 文档/表格行：0..1 为 default 空格且第 2 列进入文档色/非空内容/表格行 → 剥 2 格。
+    const detectShellMargin = (line, rawLead, padEnd, textHint) => {
+      if (rawLead < 2 || line.length < 3) return 0;
+      const c0 = line.getCell(0), c1 = line.getCell(1), c2 = line.getCell(2);
+      if (!c0 || !c1 || !c2) return 0;
+      if (!(isBlankChar(c0.getChars()) && c0.isFgDefault() && c0.isBgDefault())) return 0;
+      if (!(isBlankChar(c1.getChars()) && c1.isFgDefault() && c1.isBgDefault())) return 0;
+      if (rawLead >= 4 && line.length >= 5) {
+        const c3 = line.getCell(3), c4 = line.getCell(4);
+        if (c3 && c4 &&
+            isBlankChar(c2.getChars()) && c2.isFgRGB() && c2.isBgDefault() &&
+            isBlankChar(c3.getChars()) && c3.isFgRGB() && c3.isBgDefault() &&
+            c2.getFgColor() === c3.getFgColor() &&
+            c4.isFgPalette() && c4.isBgDefault()) {
+          return 4;
+        }
+      }
+      if (isAgy || (padEnd >= cols - 8 && !c2.isFgDefault())) {
+        if (!c2.isFgDefault() || !isBlankChar(c2.getChars()) || TABLE_RE.test(textHint)) return 2;
+      }
+      return 0;
+    };
+
+    const shouldUnwrap = (prev, curr) => {
+      if (!prev.text || !curr.text) return null;
+      if (curr.startRow !== prev.endRow + 1) return null;
+      if (prev.shellMargin !== curr.shellMargin) return null;
+      const aTrim = prev.text.trimEnd(), bTrim = curr.text.trimStart();
+      if (!aTrim || !bTrim) return null;
+      if (TABLE_RE.test(aTrim) || TABLE_RE.test(bTrim)) return null;
+      if (RULE_RE.test(aTrim.trim()) || RULE_RE.test(bTrim)) return null;
+      if (LIST_START_RE.test(bTrim) || BLOCK_START_RE.test(bTrim)) return null;
+      if (CODE_START_RE.test(bTrim)) return null;
+      const asciiCount = (aTrim.match(/[\x20-\x7e]/g) || []).length;
+      if (asciiCount / aTrim.length > 0.85 && /[;{},\\]$/.test(aTrim)) return null;
+      const prevIsList = LIST_START_RE.test(aTrim.trimStart());
+      const indentDiff = curr.indent - prev.indent;
+      if (indentDiff !== 0 && !(prevIsList && indentDiff > 0 && indentDiff <= 4)) return null;
+      if (SENTENCE_END_RE.test(aTrim)) return null;
+      const hasEdgePad = prev.padEnd >= prev.cols - 8 && prev.padEnd > prev.visEnd;
+      const wrapW = hasEdgePad ? prev.padEnd : (prev.cols - 2);
+      if (!hasEdgePad && prev.visEnd < prev.cols - 30) return null;
+      if (prev.visEnd < Math.floor(wrapW * 0.55)) return null;
+      const tokW = curr.firstTokW || 0;
+      const hardClipped = prev.visEnd >= wrapW - 2;
+      if (!hardClipped && prev.visEnd + 1 + tokW < wrapW - 1) return null;
+      return { hardClipped, wrapW };
+    };
+
+    const joinUnwrapped = (a, b, info) => {
+      const aEnd = a[a.length - 1];
+      const bStart = b[0];
+      if (info.hardClipped) {
+        const cjkAsciiEdge = (CJK_CHAR_RE.test(aEnd) && /[A-Za-z0-9]/.test(bStart)) ||
+          (/[A-Za-z0-9]/.test(aEnd) && CJK_CHAR_RE.test(bStart));
+        if (cjkAsciiEdge || (/[,;:]/.test(aEnd) && /[A-Za-z0-9]/.test(bStart))) return a + ' ' + b;
+        return a + b;
+      }
+      if ((aEnd === '-' || aEnd === '/') && /[A-Za-z0-9]/.test(bStart)) return a + b;
+      if (aEnd === '.' && (/^[a-z0-9.]/.test(bStart) || /(?:\/|~|\.)\.$/.test(a))) return a + b;
+      return a + ' ' + b;
+    };
+
+    const rows = [];
+    for (let r = startY; r <= endY; r++) {
+      const line = buf.getLine(r);
+      if (!line) continue;
+      const isFirst = r === startY;
+      const isLast = r === endY;
+      const colFrom = isFirst ? startX : 0;
+      const colTo = isLast ? endX : line.length;
+      if (isLast && !isFirst && endX === 0) continue;
+
+      let rawLead = -1, visEnd = 0, padEnd = 0, firstTokW = 0;
+      for (let x = 0; x < line.length; x++) {
+        const c = line.getCell(x);
+        if (c && !isBlankChar(c.getChars())) { rawLead = x; break; }
+      }
+      // 末行只拖到下一行左侧边距空白处（未触及该行任何内容），跳过避免末尾多出假空行
+      if (isLast && !isFirst && rawLead >= 0 && colTo <= rawLead) continue;
+      if (rawLead >= 0) {
+        for (let x = rawLead; x < line.length; x++) {
+          const c = line.getCell(x);
+          if (!c) break;
+          const w = c.getWidth();
+          if (w === 0) continue;
+          if (isBlankChar(c.getChars())) break;
+          firstTokW += w;
+        }
+      }
+      for (let x = line.length - 1; x >= 0; x--) {
+        const c = line.getCell(x);
+        if (!c) continue;
+        const w = c.getWidth() || 1;
+        if (!padEnd && c.getCode() !== 0) padEnd = x + w;
+        if (!visEnd && !isBlankChar(c.getChars())) { visEnd = x + w; break; }
+      }
+
+      const slice = line.translateToString(true, colFrom, colTo).replace(/\u00a0/g, ' ');
+      const shellMargin = rawLead >= 0 ? detectShellMargin(line, rawLead, padEnd, slice) : 0;
+      if (!isFirst && line.isWrapped && rows.length > 0) {
+        const prev = rows[rows.length - 1];
+        prev.slice += slice;
+        prev.endRow = r;
+        prev.visEnd = visEnd;
+        prev.padEnd = padEnd;
+        prev.colTo = colTo;
+        if (prev.empty && slice.trim().length > 0) prev.empty = false;
+      } else {
+        rows.push({
+          startRow: r, endRow: r, cols, colFrom, colTo,
+          rawLead, visEnd, padEnd, firstTokW, shellMargin, slice,
+          empty: slice.trim().length === 0,
+        });
+      }
+    }
+    if (!rows.length) return '';
+
+    // 单逻辑行：行内半句选区保留用户手选边缘；拖到行尾空白或整行选中则清理填充空格与左边距
+    if (rows.length === 1) {
+      const row = rows[0];
+      let s = row.slice;
+      if (row.colTo >= row.visEnd) s = s.replace(/[ \t]+$/, '');
+      if (row.colFrom === 0 && row.colTo >= row.visEnd && s.trim().length > 0) {
+        s = s.replace(/^[ \t]+/, '');
+      } else if (row.shellMargin > row.colFrom && row.rawLead >= row.shellMargin) {
+        const strip = row.shellMargin - row.colFrom;
+        const m = s.match(/^ */)[0].length;
+        s = s.slice(Math.min(strip, m));
+      }
+      return s;
+    }
+
+    // 多逻辑行：先按行剥离 agy 排版外壳，再对剩余真实缩进取最小公共左缩进整体顶格（保留相对缩进与层级）
+    let commonRem = Infinity;
+    for (const row of rows) {
+      if (row.empty || row.rawLead < 0) continue;
+      const rem = Math.max(0, row.rawLead - row.shellMargin);
+      if (rem < commonRem) commonRem = rem;
+    }
+    if (!Number.isFinite(commonRem)) commonRem = 0;
+
+    const items = rows.map((row) => {
+      if (row.empty) return { ...row, text: '', indent: 0 };
+      const totalDrop = row.shellMargin + commonRem;
+      const needDrop = Math.max(0, totalDrop - row.colFrom);
+      let s = row.slice.replace(/[ \t]+$/, '');
+      if (needDrop > 0) {
+        const curLead = s.match(/^ */)[0].length;
+        s = s.slice(Math.min(needDrop, curLead));
+      }
+      const indent = Math.max(0, row.rawLead - totalDrop);
+      return { ...row, text: s, indent };
+    });
+
+    if (!unwrap) return items.map((it) => it.text).join('\n');
+
+    const merged = [];
+    for (const it of items) {
+      if (merged.length > 0) {
+        const prev = merged[merged.length - 1];
+        const info = shouldUnwrap(prev, it);
+        if (info) {
+          prev.text = joinUnwrapped(prev.text, it.text.trimStart(), info);
+          prev.endRow = it.endRow;
+          prev.visEnd = it.visEnd;
+          prev.padEnd = it.padEnd;
+          continue;
+        }
+      }
+      merged.push({ ...it });
+    }
+    return merged.map((it) => it.text).join('\n');
   },
   // ==== 二开 end ====
   // 轮到你了：终端边缘呼吸几秒，余光可感（agent 干完一段、把球踢回给你）
