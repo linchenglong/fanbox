@@ -310,6 +310,7 @@
 - `agy`（1.5.27）OSC 8 `0x9C` 截断导致屏幕多印出的半截重复文字在写出 PTY 前已由上游拼坏，FanBox 仅兜底点击打开与右键「复制路径」
 - 重启后定时任务一键重挂仅覆盖 `agy`（依赖运行期快照 + 顶部确认条人工点击触发、各会话消耗一次极短模型轮次调 `schedule`），Claude Code `/loop` 暂未纳入
 - 终端全文检索（`⌘F`/`⌘⇧F`）仅覆盖已开 Tab 的 xterm 内存缓冲（最近 20,000 行），不检索已关闭的历史会话落盘日志；`devin` 外包 `tmux` 翻页历史位于 `tmux` 缓冲内，xterm 侧仅能检出当前可见屏内容
+- `agy` 内联防吞行守卫（`bindAgyInlineScrollbackGuard`）仅作用于默认内联模式（`altScreenMode: "default"`）挂载后的实时 DEC 2026 帧，不追溯修复挂载/热补前已被覆写的历史缺行；若 `agy` 自身高速连删导致 diff 错位 1 行（首行残留旧行），守卫按“宁留不误删”保守放行（备选方案是在 `agy` 配置切 `"altScreenMode": "always"`，但会失去原生 scrollback 与 `⌘F` 历史检索）
 
 ## 验证方式（历次实测手段）
 
