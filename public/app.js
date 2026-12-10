@@ -3625,6 +3625,33 @@ function bindEvents() {
   document.addEventListener('keydown', (e) => {
     if (!$('#replay-overlay').classList.contains('hidden')) return; // 录像回放开着时，交给它自己的快捷键
     if (e.key === 'Escape' && $('#context-menu')) { closeContextMenu(); return; }
+    // ==== 二开: term-search 快捷键（⌘F 当前 Tab / ⌘⇧F 全部 Tab / ⌘G 翻跳 / Esc 关闭）====
+    if (typeof termSearch !== 'undefined') {
+      const isMac = /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || '');
+      const primary = isMac ? (e.metaKey && !e.ctrlKey) : (e.ctrlKey && !e.metaKey);
+      if (primary && !e.altKey && (e.key === 'f' || e.key === 'F')) {
+        const inPreview = !!document.activeElement?.closest('#preview');
+        // 焦点在右侧预览/Monaco 时，⌘F 留给编辑器文件内查找；⌘⇧F 始终唤起跨 Tab 终端检索
+        if (e.shiftKey || !inPreview) {
+          if (term.available() && term.sessions.length) {
+            e.preventDefault();
+            termSearch.open(e.shiftKey ? 'all' : 'current');
+            return;
+          }
+        }
+      }
+      if (primary && !e.altKey && (e.key === 'g' || e.key === 'G') && termSearch.isOpen()) {
+        e.preventDefault();
+        termSearch.step(e.shiftKey ? -1 : 1);
+        return;
+      }
+      if (e.key === 'Escape' && termSearch.isOpen()) {
+        e.preventDefault();
+        termSearch.close(true);
+        return;
+      }
+    }
+    // ==== /二开: term-search ====
     const cmdkOpen = !$('#cmdk').classList.contains('hidden');
     const lbOpen = !!document.querySelector('.lightbox');
     if ((e.metaKey || e.ctrlKey) && e.key === 'k') { e.preventDefault(); cmdkOpen ? cmdk.close() : cmdk.open(); return; }
@@ -4713,7 +4740,8 @@ const term = {
     const FitCtor = window.FitAddon ? (window.FitAddon.FitAddon || window.FitAddon) : null;
     const xterm = new window.Terminal({
       fontFamily: this.fontFamily(),
-      fontSize: this.fontSize(), fontWeight: this.fontWeight(), lineHeight: isComfort ? 1.42 : 1.2, cursorBlink: true, theme: this.effTheme(), scrollback: 5000,
+      // ==== 二开: scrollback 5000 → 20000（按需分配约 2.6KB/行，支撑长会话跨 Tab 检索跳转）====
+      fontSize: this.fontSize(), fontWeight: this.fontWeight(), lineHeight: isComfort ? 1.42 : 1.2, cursorBlink: true, theme: this.effTheme(), scrollback: 20000,
       allowTransparency: true, // 皮肤垫图：画布透明让 #xterm-host 的背景图透上来（无图时 theme 背景不透明，无损耗）
       allowProposedApi: true, // unicode11 宽度 API 需要
       // claude/codex 等 TUI 会开启鼠标上报，鼠标拖拽被程序吃掉 → 默认无法选中文字。
@@ -4792,7 +4820,7 @@ const term = {
       if (sess.dead) { if (d === '\r' || d === '\n') this.respawn(sess); return; } // 进程退出后回车真重开
       this.input(id, d);
     });
-    xterm.onResize(({ cols, rows }) => { sess.lastInput = Date.now(); window.fanboxPty.resize(id, cols, rows); }); // resize 引发的 TUI 重绘不算 agent 干活
+    xterm.onResize(({ cols, rows }) => { sess.lastInput = Date.now(); sess._outSeq = (sess._outSeq || 0) + 1; window.fanboxPty.resize(id, cols, rows); }); // resize 引发的 TUI 重绘不算 agent 干活
     window.fanboxPty.resize(id, xterm.cols, xterm.rows); // spawn 等待期间 fit 过的 resize 事件无人监听会丢：补发一次对齐 PTY
 
     // #66 豆包等输入法的中文标点不走组合（keyCode 不是 229）：xterm 在 keydown 就按键位发出英文 , . 并拦下默认行为，
@@ -4834,6 +4862,24 @@ const term = {
         term.pasteInto(xterm);
         return false;
       }
+      // ==== 二开: term-search 终端内快捷键拦截（macOS 仅拦 ⌘F/⌘⇧F/⌘G，不抢终端 Ctrl+F 光标右移）====
+      if (typeof termSearch !== 'undefined') {
+        const isMac = /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || '');
+        const primary = isMac ? (e.metaKey && !e.ctrlKey) : (e.ctrlKey && !e.metaKey);
+        if (primary && !e.altKey && (e.key === 'f' || e.key === 'F')) {
+          if (isMac || e.shiftKey) {
+            e.preventDefault();
+            if (e.type === 'keydown') termSearch.open(e.shiftKey ? 'all' : 'current');
+            return false;
+          }
+        }
+        if (primary && !e.altKey && (e.key === 'g' || e.key === 'G') && termSearch.isOpen()) {
+          e.preventDefault();
+          if (e.type === 'keydown') termSearch.step(e.shiftKey ? -1 : 1);
+          return false;
+        }
+      }
+      // ==== /二开: term-search ====
       // ==== 二开: ⌘+Enter / Shift+Enter 换行（claude TUI 默认 Enter 是提交）====
       // 发送 ESC+CR（=Option+Enter 在 iTerm/VS Code 里的等价序列），claude 收到后换行不提交。
       // 只在 keydown 发送——handler 对同一次按键会收到 keydown/keyup 两个事件，不过滤会换两行
@@ -4913,6 +4959,7 @@ const term = {
 
     // 选中即复制（iTerm2 默认行为）
     xterm.onSelectionChange(() => {
+      if (this._suppressAutoCopy) return; // ==== 二开: 搜索跳转高亮选区不覆盖系统剪贴板 ====
       if (xterm.hasSelection()) {
         try { navigator.clipboard.writeText(xterm.getSelection()); } catch { /* 静默失败，用户仍可右键/菜单复制 */ }
       }
@@ -5073,7 +5120,7 @@ const term = {
       // ==== 二开: WebGL 上下文自愈 ==== 后台标签若曾丢上下文，切回前台瞬间自动恢复 WebGL 并重算列宽
       if (!s.webgl && s._webglNeedsRecover) this.recoverWebgl(s);
       this.fitActive();
-      setTimeout(() => s.xterm.focus(), 0);
+      if (!(typeof termSearch !== 'undefined' && termSearch.isOpen() && termSearch._keepFocus)) setTimeout(() => s.xterm.focus(), 0);
       // 延迟刷新标题（避开双击窗口：双击的第二下若撞上 renderTabs 重建会丢 dblclick 事件）
       setTimeout(() => this.refreshCwd(s), 600);
     }
@@ -5092,6 +5139,7 @@ const term = {
     this.releaseGl(gl);
     s.host.remove();
     this.sessions.splice(i, 1);
+    if (typeof termSearch !== 'undefined') termSearch.onTabClosed(id);
     if (s._pendingSchedules && s._pendingSchedules.length) this.refreshScheduleRestoreBar();
     updateWatches(); // 该终端的项目目录不再需要监听
     if (!this.sessions.length) { if (cockpitOn()) cockpitPreview.sync(null); this.close(); return; }
@@ -6491,6 +6539,724 @@ ${m.cwd}` : '');
   retheme() { const th = this.effTheme(); this.sessions.forEach((s) => { try { s.xterm.options.theme = th; s.webgl?.clearTextureAtlas?.(); } catch { /* */ } }); },
 };
 
+// ==== 二开: term-search —— 单 Tab / 跨全部已开 Tab 终端全文检索与点击精准跳转 ====
+// 设计要点：
+// 1. 悬浮面板挂在 #terminal-panel 右上角，零改动 index.html、零布局重排、零 SIGWINCH；
+// 2. 扫描期按 Tab 缓存已合并软折行的逻辑行快照（由 _outSeq/bufLen/baseY/cols/type 五元组校验零脏读），
+//    并以 10ms 时间片分帧扫描（当前 Tab 优先出结果），20,000 行长会话连续打字续搜 < 5ms，关闭即释内存；
+// 3. 跳转时按 CJK 宽字符逐 cell 精确映射列范围（跨软折行同样准确），叠加整行柔光 + 命中词高对比 Decoration
+//    与静默选区（_suppressAutoCopy 防污染剪贴板），且切 Tab 预览时不抢走输入框焦点。
+const termSearch = {
+  _el: null,
+  _open: false,
+  _scope: 'current', // 'current' | 'all'
+  _caseSensitive: false,
+  _listExpanded: false, // 'current' 模式下是否展开命中明细列表（'all' 模式默认展开）
+  _query: '',
+  _composing: false,
+  _debounceT: null,
+  _seq: 0,
+  _scanning: false,
+  _cache: new Map(), // tabId -> { sig, lines: [{ text, lower, segs: [{ row, start, len }] }] }
+  _groups: [], // [{ tabId, title, isCurrent, groupName, groupColor, meta, hits, truncated, collapsed, limit }]
+  _flatHits: [], // 扁平化命中序列，供 ↑/↓/Enter/⌘G 顺序翻跳
+  _activeIdx: -1,
+  _decos: [], // [{ marker, deco }]
+  _keepFocus: false,
+  _PER_TAB_MAX: 500,
+  _RENDER_CHUNK: 40,
+
+  init() {
+    this.mountButton();
+  },
+
+  isOpen() {
+    return !!(this._open && this._el && !this._el.classList.contains('hidden'));
+  },
+
+  mountButton() {
+    if ($('#term-search-btn')) return;
+    const actions = $('.term-actions');
+    if (!actions) return;
+    const btn = document.createElement('button');
+    btn.id = 'term-search-btn';
+    btn.className = 'term-search-trigger';
+    btn.title = '检索终端对话（⌘F 当前 Tab · ⌘⇧F 全部 Tab）';
+    btn.innerHTML = ic('search', 'currentColor', 13);
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      if (this.isOpen() && this._scope === 'all') this.close(true);
+      else this.open('all');
+    };
+    actions.insertBefore(btn, actions.firstChild);
+  },
+
+  ensureDom() {
+    if (this._el && document.body.contains(this._el)) return this._el;
+    const host = $('#terminal-panel');
+    if (!host) return null;
+    const el = document.createElement('div');
+    el.id = 'term-search';
+    el.className = 'term-search hidden';
+    el.innerHTML = `
+      <div class="ts-bar">
+        <span class="ts-ic">${ic('search', 'currentColor', 13)}</span>
+        <input id="ts-input" class="ts-input" type="text" placeholder="搜当前 Tab…" autocomplete="off" spellcheck="false" />
+        <div class="ts-scope" role="tablist" title="切换检索范围（Tab 键）">
+          <button type="button" class="ts-scope-btn" data-scope="current">当前</button>
+          <button type="button" class="ts-scope-btn" data-scope="all">全部</button>
+        </div>
+        <button type="button" class="ts-opt" id="ts-case" title="区分大小写">Aa</button>
+        <button type="button" class="ts-count" id="ts-count" title="点击展开/收起命中列表"></button>
+        <div class="ts-nav">
+          <button type="button" class="ts-btn" id="ts-prev" title="上一处（⇧↵ / ⌘⇧G）">↑</button>
+          <button type="button" class="ts-btn" id="ts-next" title="下一处（↵ / ⌘G）">↓</button>
+          <button type="button" class="ts-btn ts-close" id="ts-close" title="关闭（Esc）">✕</button>
+        </div>
+      </div>
+      <div class="ts-meta hidden" id="ts-meta"></div>
+      <div class="ts-list hidden" id="ts-list"></div>
+    `;
+    host.appendChild(el);
+    this._el = el;
+
+    const inp = el.querySelector('#ts-input');
+    inp.addEventListener('compositionstart', () => { this._composing = true; });
+    inp.addEventListener('compositionend', () => {
+      this._composing = false;
+      this.scheduleSearch(0);
+    });
+    inp.addEventListener('input', () => {
+      if (this._composing) return;
+      this.scheduleSearch(60);
+    });
+    inp.addEventListener('keydown', (e) => {
+      if (e.isComposing) return;
+      if (e.key === 'Escape') {
+        e.preventDefault(); e.stopPropagation();
+        this.close(true);
+      } else if (e.key === 'Tab') {
+        e.preventDefault(); e.stopPropagation();
+        this.setScope(this._scope === 'current' ? 'all' : 'current');
+      } else if (e.key === 'Enter') {
+        e.preventDefault(); e.stopPropagation();
+        if (!this._flatHits.length && inp.value.trim()) this.runSearch(true);
+        else if (this._activeIdx >= 0 && this._flatHits[this._activeIdx] && this._flatHits[this._activeIdx].tabId !== term.active) {
+          // 跨 Tab 尚未切过去的首条：Enter 直接跳到当前高亮项，再按 Enter 才跳下一条
+          this.jumpTo(this._activeIdx, { keepFocus: true });
+        } else {
+          this.step(e.shiftKey ? -1 : 1, true);
+        }
+      } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        if (this._flatHits.length) {
+          e.preventDefault(); e.stopPropagation();
+          this.step(e.key === 'ArrowDown' ? 1 : -1, true);
+        }
+      }
+    });
+
+    el.querySelectorAll('.ts-scope-btn').forEach((b) => {
+      b.onclick = () => this.setScope(b.dataset.scope);
+    });
+    el.querySelector('#ts-case').onclick = () => {
+      this._caseSensitive = !this._caseSensitive;
+      el.querySelector('#ts-case').classList.toggle('on', this._caseSensitive);
+      this.runSearch(true);
+      inp.focus();
+    };
+    el.querySelector('#ts-count').onclick = () => {
+      if (this._scope === 'current') {
+        this._listExpanded = !this._listExpanded;
+        this.renderMeta();
+        this.renderList();
+      }
+      inp.focus();
+    };
+    el.querySelector('#ts-prev').onclick = () => this.step(-1, true);
+    el.querySelector('#ts-next').onclick = () => this.step(1, true);
+    el.querySelector('#ts-close').onclick = () => this.close(true);
+
+    // 结果列表事件委托：点分组头折叠 / 点命中项跳转 / 点展开更多
+    el.querySelector('#ts-list').addEventListener('click', (e) => {
+      const moreBtn = e.target.closest('.ts-more-btn');
+      if (moreBtn) {
+        const g = this._groups.find((x) => x.tabId === moreBtn.dataset.tid);
+        if (g) { g.limit += 80; this.renderList(); }
+        return;
+      }
+      const head = e.target.closest('.ts-grp-head');
+      if (head) {
+        const g = this._groups.find((x) => x.tabId === head.dataset.tid);
+        if (g) { g.collapsed = !g.collapsed; this.renderList(); }
+        return;
+      }
+      const row = e.target.closest('.ts-hit');
+      if (row) {
+        const idx = Number(row.dataset.idx);
+        if (Number.isInteger(idx) && idx >= 0 && idx < this._flatHits.length) {
+          this.jumpTo(idx, { keepFocus: false, fromClick: true });
+        }
+      }
+    });
+    return el;
+  },
+
+  open(scope) {
+    if (!term.available() || !term.sessions.length) return;
+    if ($('#terminal-panel').classList.contains('hidden')) term.open();
+    const el = this.ensureDom();
+    if (!el) return;
+    const wasOpen = this.isOpen();
+    this._open = true;
+    if (scope === 'all' || scope === 'current') this._scope = scope;
+    el.classList.remove('hidden');
+    const trigger = $('#term-search-btn');
+    if (trigger) trigger.classList.add('active');
+
+    // 从终端按 ⌘F/⌘⇧F 时，若用户划选了单行短文本，顺手预填进搜索框
+    const inp = el.querySelector('#ts-input');
+    if (!wasOpen) {
+      const cur = term.sessions.find((s) => s.id === term.active);
+      const sel = cur && cur.xterm && cur.xterm.hasSelection() ? cur.xterm.getSelection().trim() : '';
+      if (sel && sel.length <= 80 && !/[\r\n]/.test(sel)) {
+        inp.value = sel;
+      }
+    }
+    this.syncHeaderUi();
+    inp.focus();
+    inp.select();
+    if (inp.value.trim()) this.runSearch(true);
+    else {
+      this._groups = [];
+      this._flatHits = [];
+      this._activeIdx = -1;
+      this.clearDecorations();
+      this.renderMeta();
+      this.renderList();
+    }
+  },
+
+  close(focusTerm) {
+    this._seq++;
+    this._scanning = false;
+    if (this._debounceT) { clearTimeout(this._debounceT); this._debounceT = null; }
+    this._open = false;
+    this._keepFocus = false;
+    this.clearDecorations();
+    this._cache.clear(); // 关闭即释放快照内存，零常驻开销
+    if (this._el) this._el.classList.add('hidden');
+    const trigger = $('#term-search-btn');
+    if (trigger) trigger.classList.remove('active');
+    if (focusTerm) {
+      const cur = term.sessions.find((s) => s.id === term.active);
+      if (cur && cur.xterm) setTimeout(() => cur.xterm.focus(), 0);
+    }
+  },
+
+  setScope(scope) {
+    if (scope !== 'current' && scope !== 'all') return;
+    if (this._scope === scope && this.isOpen()) return;
+    this._scope = scope;
+    this.syncHeaderUi();
+    const inp = this._el && this._el.querySelector('#ts-input');
+    if (inp) inp.focus();
+    this.runSearch(true);
+  },
+
+  syncHeaderUi() {
+    if (!this._el) return;
+    const n = term.sessions.length;
+    this._el.classList.toggle('is-all', this._scope === 'all');
+    const inp = this._el.querySelector('#ts-input');
+    inp.placeholder = this._scope === 'all' ? `搜全部 ${n} 个 Tab…` : '搜当前 Tab…';
+    this._el.querySelectorAll('.ts-scope-btn').forEach((b) => {
+      b.classList.toggle('active', b.dataset.scope === this._scope);
+      if (b.dataset.scope === 'all') b.textContent = `全部(${n})`;
+    });
+    this._el.querySelector('#ts-case').classList.toggle('on', this._caseSensitive);
+  },
+
+  onTabClosed(tabId) {
+    this._cache.delete(tabId);
+    if (!this.isOpen()) return;
+    if (!term.sessions.length) { this.close(false); return; }
+    this.syncHeaderUi();
+    this.runSearch(false);
+  },
+
+  scheduleSearch(delay = 60) {
+    if (this._debounceT) clearTimeout(this._debounceT);
+    this._debounceT = setTimeout(() => {
+      this._debounceT = null;
+      this.runSearch(true);
+    }, delay);
+  },
+
+  // 构造单 Tab 的逻辑行快照（按需时间片分帧提取，缓存键由 5 项运行时特征校验，零脏读）
+  sigOf(s) {
+    const b = s && s.xterm && s.xterm.buffer && s.xterm.buffer.active;
+    if (!b) return '';
+    return `${s._outSeq || 0}:${b.length}:${b.baseY}:${s.xterm.cols}:${b.type}`;
+  },
+
+  async getLogicalLines(s, mySeq) {
+    const buf = s && s.xterm && s.xterm.buffer && s.xterm.buffer.active;
+    if (!buf) return [];
+    const sig = this.sigOf(s);
+    const cached = this._cache.get(s.id);
+    if (cached && cached.sig === sig) return cached.lines;
+
+    const lines = [];
+    const total = buf.length;
+    let cur = null;
+    const flush = () => {
+      if (cur && cur.text.trim()) {
+        cur.lower = cur.text.toLowerCase();
+        lines.push(cur);
+      }
+      cur = null;
+    };
+
+    const BUDGET_MS = 10;
+    let tSlice = performance.now();
+    for (let y = 0; y < total; y++) {
+      if ((y & 255) === 0 && y > 0 && performance.now() - tSlice >= BUDGET_MS) {
+        await new Promise((r) => requestAnimationFrame(r));
+        if (mySeq !== this._seq || !this._open) return null;
+        tSlice = performance.now();
+      }
+      const ln = buf.getLine(y);
+      if (!ln) continue;
+      const str = ln.translateToString(true);
+      if (ln.isWrapped && cur) {
+        const start = cur.text.length;
+        cur.text += str;
+        cur.segs.push({ row: y, start, len: str.length });
+      } else {
+        flush();
+        cur = { text: str, lower: '', segs: [{ row: y, start: 0, len: str.length }] };
+      }
+    }
+    flush();
+
+    if (mySeq !== this._seq || !this._open) return null;
+    // 校验提取期间是否被新输出改写；未改写才落缓存
+    if (this.sigOf(s) === sig) this._cache.set(s.id, { sig, lines });
+    return lines;
+  },
+
+  matchLines(tabId, lines, query, caseSensitive, maxHits) {
+    const needle = caseSensitive ? query : query.toLowerCase();
+    const nLen = needle.length;
+    const hits = [];
+    let truncated = false;
+    if (!nLen) return { hits, truncated };
+
+    for (let i = 0; i < lines.length; i++) {
+      const item = lines[i];
+      const hay = caseSensitive ? item.text : item.lower;
+      let pos = 0;
+      while ((pos = hay.indexOf(needle, pos)) !== -1) {
+        if (hits.length >= maxHits) { truncated = true; return { hits, truncated }; }
+        // 找到该匹配起始字符所属的物理行
+        let segIdx = 0;
+        for (let k = 0; k < item.segs.length; k++) {
+          const sg = item.segs[k];
+          if (pos < sg.start + sg.len || k === item.segs.length - 1) { segIdx = k; break; }
+        }
+        const physRow = item.segs[segIdx].row;
+        hits.push({
+          tabId,
+          physRow,
+          start: pos,
+          end: pos + nLen,
+          text: item.text,
+          segs: item.segs,
+        });
+        pos += nLen;
+      }
+    }
+    return { hits, truncated };
+  },
+
+  async runSearch(autoJump) {
+    const mySeq = ++this._seq;
+    const inp = this._el && this._el.querySelector('#ts-input');
+    const q = inp ? inp.value : '';
+    this._query = q;
+    if (!q.trim()) {
+      this._scanning = false;
+      this._groups = [];
+      this._flatHits = [];
+      this._activeIdx = -1;
+      this.clearDecorations();
+      this.renderMeta();
+      this.renderList();
+      return;
+    }
+
+    // 目标 Tab 列表：当前激活 Tab 排第一，立即出结果，其余按 Tab 栏顺序依次扫
+    const curSess = term.sessions.find((s) => s.id === term.active);
+    const targets = this._scope === 'current'
+      ? (curSess ? [curSess] : [])
+      : (curSess ? [curSess, ...term.sessions.filter((s) => s.id !== curSess.id)] : [...term.sessions]);
+
+    this._scanning = true;
+    this._groups = [];
+    this._flatHits = [];
+    this._activeIdx = -1;
+    this.renderMeta();
+
+    let jumped = false;
+    let lastPaintAt = performance.now();
+    for (let ti = 0; ti < targets.length; ti++) {
+      const s = targets[ti];
+      const lines = await this.getLogicalLines(s, mySeq);
+      if (lines === null || mySeq !== this._seq || !this._open) return;
+
+      const { hits, truncated } = this.matchLines(s.id, lines, q, this._caseSensitive, this._PER_TAB_MAX);
+      if (hits.length) {
+        const baseFlat = this._flatHits.length;
+        for (let hi = 0; hi < hits.length; hi++) {
+          hits[hi].flatIdx = baseFlat + hi;
+          this._flatHits.push(hits[hi]);
+        }
+        const grp = s.groupId ? term.groupById(s.groupId) : null;
+        this._groups.push({
+          tabId: s.id,
+          title: s.title || baseOf(s.cwd || s.startDir) || s.id,
+          isCurrent: s.id === term.active,
+          groupName: grp ? grp.name : '',
+          groupColor: grp ? grp.color : '',
+          meta: term.tabMeta(s),
+          hits,
+          truncated,
+          collapsed: false,
+          limit: this._RENDER_CHUNK,
+        });
+      }
+
+      if (autoJump && !jumped && this._flatHits.length) {
+        const initIdx = this.pickInitialHitIndex();
+        const targetHit = this._flatHits[initIdx];
+        if (targetHit && targetHit.tabId === term.active) {
+          // 命中在当前 Tab：立即高亮滚动定位
+          jumped = true;
+          this.jumpTo(initIdx, { keepFocus: true });
+        } else if (this._scope === 'all' && this._activeIdx < 0) {
+          // 跨 Tab 打字中且当前 Tab 无命中：先标亮列表第 0 条，不擅自切走当前 Tab；点击或按 ↵/↓ 即刻跳转
+          this._activeIdx = 0;
+        }
+      }
+      // 节流中间态渲染：缓存全命中时仅在结尾渲染 1 次（< 5ms），冷扫长会话每 ~80ms 渐进刷新
+      const now = performance.now();
+      if (ti < targets.length - 1 && (now - lastPaintAt >= 80)) {
+        lastPaintAt = now;
+        this.renderMeta();
+        this.renderList();
+      }
+    }
+
+    if (mySeq !== this._seq || !this._open) return;
+    this._scanning = false;
+    if (!this._flatHits.length) this.clearDecorations();
+    this.renderMeta();
+    this.renderList();
+  },
+
+  // 当前 Tab 内搜索默认落在最接近当前视口的命中（否则最后一条）；跨 Tab 时优先当前 Tab
+  pickInitialHitIndex() {
+    if (!this._flatHits.length) return -1;
+    const cur = term.sessions.find((s) => s.id === term.active);
+    if (!cur || !cur.xterm) return 0;
+    const curHits = this._flatHits.filter((h) => h.tabId === cur.id);
+    if (!curHits.length) return 0;
+    const vpBottom = cur.xterm.buffer.active.viewportY + cur.xterm.rows - 1;
+    for (let i = curHits.length - 1; i >= 0; i--) {
+      if (curHits[i].physRow <= vpBottom) return curHits[i].flatIdx;
+    }
+    return curHits[0].flatIdx;
+  },
+
+  renderMeta() {
+    if (!this._el) return;
+    const cntEl = this._el.querySelector('#ts-count');
+    const metaEl = this._el.querySelector('#ts-meta');
+    const prevBtn = this._el.querySelector('#ts-prev');
+    const nextBtn = this._el.querySelector('#ts-next');
+    const q = this._query.trim();
+    const total = this._flatHits.length;
+    const anyTrunc = this._groups.some((g) => g.truncated);
+
+    if (!q) {
+      cntEl.textContent = '';
+      cntEl.classList.remove('has-hits', 'no-hits');
+      prevBtn.disabled = true;
+      nextBtn.disabled = true;
+      metaEl.classList.add('hidden');
+      return;
+    }
+    prevBtn.disabled = total === 0;
+    nextBtn.disabled = total === 0;
+
+    if (total === 0) {
+      cntEl.textContent = this._scanning ? '扫描中…' : '无结果';
+      cntEl.classList.remove('has-hits');
+      cntEl.classList.toggle('no-hits', !this._scanning);
+    } else {
+      const curNum = this._activeIdx >= 0 ? (this._activeIdx + 1) : 0;
+      const suffix = (anyTrunc ? '+' : '') + (this._scope === 'current' ? (this._listExpanded ? ' ▴' : ' ▾') : '');
+      cntEl.textContent = `${curNum}/${total}${suffix}`;
+      cntEl.classList.add('has-hits');
+      cntEl.classList.remove('no-hits');
+    }
+
+    if (this._scope === 'all' || this._listExpanded) {
+      const gCount = this._groups.length;
+      const status = this._scanning ? '扫描中… ' : '';
+      const tip = total
+        ? `${status}命中 <b>${total}${anyTrunc ? '+' : ''}</b> 处${this._scope === 'all' ? ` · 分布在 <b>${gCount}</b> 个 Tab` : ''} · 点击条目直达对应行`
+        : (this._scanning ? '正在扫描已开 Tab…' : '未找到匹配内容');
+      metaEl.innerHTML = `<span class="ts-meta-txt">${tip}</span><span class="ts-meta-keys">Tab 切范围 · ↑↓/↵ 翻跳</span>`;
+      metaEl.classList.remove('hidden');
+    } else {
+      metaEl.classList.add('hidden');
+    }
+  },
+
+  buildSnippetHtml(hit) {
+    const raw = hit.text;
+    const ms = hit.start, me = hit.end;
+    const leadWs = (raw.match(/^[ \t]*/) || [''])[0].length;
+    const trimStart = Math.min(leadWs, ms);
+    const BEFORE = 34, AFTER = 62;
+    const winStart = Math.max(trimStart, ms - BEFORE);
+    const winEnd = Math.min(raw.length, me + AFTER);
+    const prefix = (winStart > trimStart ? '…' : '') + raw.slice(winStart, ms);
+    const match = raw.slice(ms, me);
+    const suffix = raw.slice(me, winEnd) + (winEnd < raw.length ? '…' : '');
+    return `${escapeHtml(prefix)}<mark>${escapeHtml(match)}</mark>${escapeHtml(suffix)}`;
+  },
+
+  renderList() {
+    if (!this._el) return;
+    const listEl = this._el.querySelector('#ts-list');
+    const showList = this._query.trim() && (this._scope === 'all' || this._listExpanded);
+    if (!showList) {
+      listEl.classList.add('hidden');
+      listEl.innerHTML = '';
+      return;
+    }
+    listEl.classList.remove('hidden');
+    if (!this._groups.length) {
+      listEl.innerHTML = `<div class="ts-empty">${this._scanning ? '正在扫描已开 Tab…' : '没有找到匹配文字'}</div>`;
+      return;
+    }
+
+    const parts = [];
+    for (const g of this._groups) {
+      const showHeader = this._scope === 'all';
+      const grpBadge = g.groupName
+        ? `<span class="ts-grp-tag" style="--gc:${escapeHtml(g.groupColor || 'var(--accent)')}">${escapeHtml(g.groupName)}</span>`
+        : '';
+      const curTag = g.isCurrent ? '<span class="ts-cur-tag">当前</span>' : '';
+      const cntLabel = `${g.hits.length}${g.truncated ? '+' : ''}`;
+      if (showHeader) {
+        parts.push(
+          `<div class="ts-grp-head${g.collapsed ? ' collapsed' : ''}" data-tid="${escapeHtml(g.tabId)}">` +
+          `<span class="ts-grp-chev">${g.collapsed ? '▸' : '▾'}</span>` +
+          `<span class="tab-dot ${g.meta.dotState}" title="${escapeHtml(g.meta.dotTitle)}"></span>` +
+          `${g.meta.tabIc}` +
+          `<span class="ts-grp-title">${escapeHtml(g.title)}</span>` +
+          `${curTag}${grpBadge}` +
+          `<span class="ts-grp-cnt">${cntLabel}</span>` +
+          `</div>`
+        );
+      }
+      if (!g.collapsed) {
+        const visible = g.hits.slice(0, g.limit);
+        for (const h of visible) {
+          const act = h.flatIdx === this._activeIdx ? ' active' : '';
+          parts.push(
+            `<div class="ts-hit${act}" data-idx="${h.flatIdx}">` +
+            `<span class="ts-ln">L${h.physRow + 1}</span>` +
+            `<span class="ts-snip">${this.buildSnippetHtml(h)}</span>` +
+            `</div>`
+          );
+        }
+        if (g.hits.length > g.limit) {
+          const rest = g.hits.length - g.limit;
+          parts.push(`<button type="button" class="ts-more-btn" data-tid="${escapeHtml(g.tabId)}">展开其余 ${rest} 条命中…</button>`);
+        }
+      }
+    }
+    listEl.innerHTML = parts.join('');
+    this.scrollActiveListItem();
+  },
+
+  scrollActiveListItem() {
+    if (!this._el || this._activeIdx < 0) return;
+    const item = this._el.querySelector(`.ts-hit[data-idx="${this._activeIdx}"]`);
+    if (item && item.scrollIntoView) item.scrollIntoView({ block: 'nearest' });
+  },
+
+  step(delta, keepFocus = true) {
+    const n = this._flatHits.length;
+    if (!n) return;
+    const next = this._activeIdx < 0
+      ? (delta > 0 ? 0 : n - 1)
+      : (this._activeIdx + delta + n) % n;
+    this.jumpTo(next, { keepFocus });
+  },
+
+  // 把逻辑行里的 [charStart, charEnd) 精确映射到终端单元格坐标 spans: [{ row, col, width }]
+  // 逐 cell 处理 CJK 双宽字符（width=2）与占位格（width=0），并兼容跨软折行
+  mapMatchToCellSpans(xterm, hit) {
+    const buf = xterm.buffer.active;
+    const spans = [];
+    for (let k = 0; k < hit.segs.length; k++) {
+      const sg = hit.segs[k];
+      const segEnd = sg.start + sg.len;
+      if (segEnd <= hit.start || sg.start >= hit.end) continue;
+      const localStart = Math.max(0, hit.start - sg.start);
+      const localEnd = Math.min(sg.len, hit.end - sg.start);
+      if (localEnd <= localStart) continue;
+
+      const ln = buf.getLine(sg.row);
+      if (!ln) continue;
+      const span = this.mapRowCharsToCols(ln, localStart, localEnd);
+      if (span) spans.push({ row: sg.row, col: span.col, width: span.width });
+    }
+    return spans;
+  },
+
+  mapRowCharsToCols(ln, startCh, endCh) {
+    let chIdx = 0, startCol = -1, endCol = -1;
+    for (let col = 0; col < ln.length; col++) {
+      const cell = ln.getCell(col);
+      if (!cell) break;
+      const w = cell.getWidth();
+      if (w === 0) continue; // 宽字符第二格占位
+      const ch = cell.getChars() || ' ';
+      const nextIdx = chIdx + ch.length;
+      if (startCol === -1 && nextIdx > startCh) startCol = col;
+      if (nextIdx >= endCh) { endCol = col + w; break; }
+      chIdx = nextIdx;
+    }
+    if (startCol < 0) return null;
+    if (endCol <= startCol) endCol = startCol + 1;
+    return { col: startCol, width: endCol - startCol };
+  },
+
+  clearDecorations() {
+    for (const d of this._decos) {
+      try { d.deco && d.deco.dispose(); } catch { /* */ }
+      try { d.marker && d.marker.dispose(); } catch { /* */ }
+    }
+    this._decos = [];
+  },
+
+  applyHighlight(sess, hit) {
+    if (!sess || !sess.xterm) return;
+    const xterm = sess.xterm;
+    const buf = xterm.buffer.active;
+    this.clearDecorations();
+
+    // 滚动到目标行（放在视口偏上 1/3 处，上下文一目了然）
+    const targetRow = Math.max(0, Math.min(hit.physRow, buf.length - 1));
+    const scrollTop = Math.max(0, targetRow - Math.floor(xterm.rows / 3));
+    xterm.scrollToLine(scrollTop);
+
+    // 计算精确的单元格列坐标
+    const spans = this.mapMatchToCellSpans(xterm, hit);
+    if (spans.length) {
+      // 1. 静默选区高亮（不触发选中即复制）
+      const first = spans[0], last = spans[spans.length - 1];
+      const totalCols = (last.row - first.row) * xterm.cols + (last.col + last.width - first.col);
+      term._suppressAutoCopy = true;
+      try { xterm.select(first.col, first.row, Math.max(1, totalCols)); }
+      catch { /* */ }
+      finally { term._suppressAutoCopy = false; }
+
+      // 2. 叠加整行淡光带 + 命中词高对比框（WebGL / DOM 均生效，224 列超宽屏一眼锁定）
+      if (typeof xterm.registerMarker === 'function' && typeof xterm.registerDecoration === 'function') {
+        const curAbs = buf.baseY + buf.cursorY;
+        for (const sp of spans) {
+          const offset = sp.row - curAbs;
+          const mRow = xterm.registerMarker(offset);
+          if (mRow) {
+            const dRow = xterm.registerDecoration({ marker: mRow, x: 0, width: xterm.cols, layer: 'bottom' });
+            if (dRow) {
+              let pulsed = false;
+              dRow.onRender((el) => {
+                el.classList.add('ts-deco-row');
+                if (!pulsed) { pulsed = true; el.classList.add('ts-deco-pulse'); }
+              });
+              this._decos.push({ marker: mRow, deco: dRow });
+            } else mRow.dispose();
+          }
+          const mHit = xterm.registerMarker(offset);
+          if (mHit) {
+            const dHit = xterm.registerDecoration({ marker: mHit, x: sp.col, width: sp.width, layer: 'top' });
+            if (dHit) {
+              dHit.onRender((el) => { el.classList.add('ts-deco-hit'); });
+              this._decos.push({ marker: mHit, deco: dHit });
+            } else mHit.dispose();
+          }
+        }
+      }
+    }
+  },
+
+  jumpTo(idx, opts = {}) {
+    if (idx < 0 || idx >= this._flatHits.length) return;
+    const hit = this._flatHits[idx];
+    const sess = term.sessions.find((s) => s.id === hit.tabId);
+    if (!sess || !sess.xterm) return;
+
+    this._activeIdx = idx;
+    const grp = this._groups.find((g) => g.tabId === hit.tabId);
+    let needRerender = false;
+    if (grp) {
+      if (grp.collapsed) { grp.collapsed = false; needRerender = true; }
+      const localPos = grp.hits.indexOf(hit);
+      if (localPos >= grp.limit) { grp.limit = localPos + 20; needRerender = true; }
+    }
+    this.renderMeta();
+    if (needRerender) this.renderList();
+    else if (this._el) {
+      const prev = this._el.querySelector('.ts-hit.active');
+      if (prev) prev.classList.remove('active');
+      const curEl = this._el.querySelector(`.ts-hit[data-idx="${idx}"]`);
+      if (curEl) curEl.classList.add('active');
+      this.scrollActiveListItem();
+    }
+
+    const switching = term.active !== sess.id;
+    const keepFocus = opts.keepFocus !== false;
+    if (switching) {
+      this._keepFocus = keepFocus;
+      term.activate(sess.id);
+      requestAnimationFrame(() => {
+        if (!this._open || this._activeIdx !== idx) return;
+        this.applyHighlight(sess, hit);
+        if (keepFocus) {
+          const inp = this._el && this._el.querySelector('#ts-input');
+          if (inp && document.activeElement !== inp) inp.focus();
+        }
+      });
+    } else {
+      this.applyHighlight(sess, hit);
+      if (keepFocus) {
+        const inp = this._el && this._el.querySelector('#ts-input');
+        if (inp && document.activeElement !== inp) inp.focus();
+      }
+    }
+  },
+};
+// ==== /二开: term-search ====
+
+
 // ---------- Agent 用量面板（侧栏常驻，可开合）----------
 // Claude Code 是官方限额窗口（5h/周，OAuth 接口）+ 本地 token 统计兜底，Codex 是官方配额快照（来自其会话日志）
 const usagePanel = {
@@ -7402,7 +8168,7 @@ function igniteCard(top, count) {
 
 // pty 数据回流（全局一次）
 if (window.fanboxPty) {
-  window.fanboxPty.onData(({ id, data }) => { const s = term.sessions.find((x) => x.id === id); if (s) { s._lastOutputAt = Date.now(); s.xterm.write(data); term.markBusy(s); } });
+  window.fanboxPty.onData(({ id, data }) => { const s = term.sessions.find((x) => x.id === id); if (s) { s._lastOutputAt = Date.now(); s._outSeq = (s._outSeq || 0) + 1; s.xterm.write(data); term.markBusy(s); } });
   window.addEventListener('beforeunload', () => { term.persistTabs(); });
   window.fanboxPty.onExit(({ id }) => {
     const s = term.sessions.find((x) => x.id === id);
@@ -7895,6 +8661,7 @@ async function init() {
   await loadFavorites();
   powerBar.init();
   verInfo.init();
+  if (typeof termSearch !== 'undefined') termSearch.init();
   cronPanel.syncBadge();
   loadAgentProjects();
   // ==== 二开: cockpit ==== 15s 轮询让状态圆点跟得上（parse 有 size+mtime 缓存，没新写入时只是一圈 stat）

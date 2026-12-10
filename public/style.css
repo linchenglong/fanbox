@@ -1751,3 +1751,152 @@ body:has(#preview-resizer.dragging) #preview { transition: none !important; }
 }
 .sched-restore-drop:hover { background: #e06a5b24; color: #e06a5b; }
 /* ==== /二开: tab-schedules ==== */
+
+/* ==== 二开: term-search —— 单 Tab / 跨全部 Tab 终端全文检索与高亮定位 ==== */
+#term-search-btn.active { color: var(--accent); background: var(--accent-soft); }
+.term-search {
+  position: absolute; top: 42px; right: 14px; z-index: 62;
+  width: min(460px, calc(100% - 28px));
+  background: color-mix(in srgb, var(--bg-2) 93%, transparent);
+  border: 1px solid var(--border); border-radius: 11px;
+  box-shadow: 0 0 0 0.5px rgba(0,0,0,0.12), 0 12px 36px rgba(0,0,0,0.32);
+  backdrop-filter: blur(18px) saturate(1.3); -webkit-backdrop-filter: blur(18px) saturate(1.3);
+  color: var(--text); overflow: hidden;
+  transition: width 0.14s ease;
+}
+.term-search.hidden { display: none; }
+.term-search.is-all, .term-search:has(.ts-list:not(.hidden)) {
+  width: min(580px, calc(100% - 28px));
+}
+.ts-bar {
+  display: flex; align-items: center; gap: 6px; padding: 6px 8px 6px 10px;
+}
+.ts-ic { color: var(--text-dim); display: inline-flex; align-items: center; flex: none; }
+.ts-input {
+  flex: 1 1 120px; min-width: 80px; background: transparent; border: none; outline: none;
+  color: var(--text); font-size: 13px; font-family: var(--font-ui); line-height: 22px;
+}
+.ts-input::placeholder { color: var(--text-faint); }
+.ts-scope {
+  display: inline-flex; align-items: center; padding: 2px; border-radius: 7px;
+  background: var(--bg-3); border: 1px solid var(--border); flex: none;
+}
+.ts-scope-btn {
+  border: none; background: transparent; color: var(--text-dim); font-size: 11px;
+  padding: 2px 7px; border-radius: 5px; cursor: pointer; line-height: 16px; white-space: nowrap;
+  transition: background 0.12s, color 0.12s;
+}
+.ts-scope-btn:hover { color: var(--text); }
+.ts-scope-btn.active { background: var(--accent); color: var(--accent-ink); font-weight: 600; }
+.ts-opt {
+  border: 1px solid transparent; background: transparent; color: var(--text-dim);
+  font-size: 11px; font-family: var(--font-mono); font-weight: 600;
+  padding: 2px 5px; border-radius: 5px; cursor: pointer; flex: none;
+}
+.ts-opt:hover { background: var(--bg-3); color: var(--text); }
+.ts-opt.on { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
+.ts-count {
+  border: none; background: transparent; color: var(--text-dim);
+  font-size: 11px; font-family: var(--font-mono); padding: 2px 5px; border-radius: 5px;
+  white-space: nowrap; flex: none; cursor: default;
+}
+.ts-count:empty { display: none; }
+.ts-count.has-hits { color: var(--text); cursor: pointer; }
+.ts-count.has-hits:hover { background: var(--bg-3); }
+.ts-count.no-hits { color: #e06a5b; }
+.ts-nav { display: inline-flex; align-items: center; gap: 2px; flex: none; }
+.ts-btn {
+  width: 22px; height: 22px; border: none; background: transparent; color: var(--text-dim);
+  border-radius: 5px; cursor: pointer; font-size: 12px;
+  display: inline-flex; align-items: center; justify-content: center;
+}
+.ts-btn:hover:not(:disabled) { background: var(--bg-3); color: var(--text); }
+.ts-btn:disabled { opacity: 0.35; cursor: default; }
+.ts-meta {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 5px 10px; border-top: 1px solid var(--border);
+  font-size: 11px; color: var(--text-dim); background: color-mix(in srgb, var(--bg-3) 42%, transparent);
+}
+.ts-meta.hidden { display: none; }
+.ts-meta b { color: var(--accent); font-weight: 600; }
+.ts-meta-keys { flex: none; opacity: 0.85; }
+.ts-list {
+  border-top: 1px solid var(--border);
+  max-height: min(56vh, 440px); overflow-y: auto; padding: 4px 0 6px;
+}
+.ts-list.hidden { display: none; }
+.ts-empty { padding: 22px 12px; text-align: center; color: var(--text-faint); font-size: 12px; }
+.ts-grp-head {
+  position: sticky; top: 0; z-index: 2;
+  display: flex; align-items: center; gap: 6px; padding: 6px 10px;
+  background: color-mix(in srgb, var(--bg-2) 96%, transparent);
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
+  cursor: pointer; user-select: none; font-size: 12px;
+}
+.ts-grp-head:hover { background: var(--bg-3); }
+.ts-grp-chev { color: var(--text-faint); width: 10px; font-size: 10px; flex: none; }
+.ts-grp-head .tab-dot { width: 6px; height: 6px; flex: none; }
+.ts-grp-head .tab-agent-ic { width: 13px; height: 13px; flex: none; }
+.ts-grp-title {
+  font-weight: 600; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  flex: 1 1 auto; min-width: 0;
+}
+.ts-cur-tag {
+  font-size: 10px; padding: 1px 5px; border-radius: 4px;
+  background: var(--accent-soft); color: var(--accent); flex: none;
+}
+.ts-grp-tag {
+  font-size: 10px; padding: 1px 6px; border-radius: 4px; flex: none; max-width: 96px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  border: 1px solid color-mix(in srgb, var(--gc) 55%, transparent);
+  color: var(--gc); background: color-mix(in srgb, var(--gc) 14%, transparent);
+}
+.ts-grp-cnt {
+  font-family: var(--font-mono); font-size: 10.5px; color: var(--text-dim);
+  background: var(--bg-3); border-radius: 999px; padding: 1px 7px; flex: none;
+}
+.ts-hit {
+  display: flex; align-items: baseline; gap: 8px;
+  padding: 5px 10px 5px 14px; cursor: pointer;
+  scroll-margin-top: 34px; scroll-margin-bottom: 8px;
+  border-left: 2px solid transparent; transition: background 0.08s;
+}
+.ts-hit:hover { background: color-mix(in srgb, var(--bg-3) 72%, transparent); }
+.ts-hit.active { background: var(--accent-soft); border-left-color: var(--accent); }
+.ts-ln {
+  font-family: var(--font-mono); font-size: 10.5px; color: var(--text-dim); opacity: 0.78;
+  min-width: 42px; text-align: right; flex: none;
+}
+.ts-hit.active .ts-ln { color: var(--accent); font-weight: 600; }
+.ts-snip {
+  flex: 1; min-width: 0; font-family: var(--font-mono); font-size: 11.5px; line-height: 1.45;
+  color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.ts-hit:hover .ts-snip, .ts-hit.active .ts-snip { color: var(--text); }
+.ts-snip mark {
+  background: color-mix(in srgb, var(--accent) 30%, transparent);
+  color: var(--text); font-weight: 700; border-radius: 3px; padding: 0 2px;
+}
+.ts-more-btn {
+  display: block; width: calc(100% - 20px); margin: 4px 10px 6px; padding: 4px 8px;
+  border: 1px dashed var(--border); border-radius: 6px; background: transparent;
+  color: var(--text-dim); font-size: 11px; cursor: pointer; text-align: center;
+}
+.ts-more-btn:hover { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+
+/* 终端内定位高亮装饰层（WebGL / DOM 通用，224 列宽屏一眼锁定） */
+.ts-deco-row {
+  background: color-mix(in srgb, var(--accent) 16%, transparent) !important;
+  pointer-events: none !important;
+}
+.ts-deco-pulse { animation: ts-row-pulse 0.55s ease-out; }
+@keyframes ts-row-pulse {
+  0% { background: color-mix(in srgb, var(--accent) 42%, transparent); }
+  100% { background: color-mix(in srgb, var(--accent) 16%, transparent); }
+}
+.ts-deco-hit {
+  background: color-mix(in srgb, var(--accent) 42%, transparent) !important;
+  box-shadow: inset 0 0 0 1.5px var(--accent);
+  border-radius: 2px; pointer-events: none !important;
+}
+/* ==== /二开: term-search ==== */
