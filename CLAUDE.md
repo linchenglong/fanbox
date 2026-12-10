@@ -38,6 +38,7 @@ grep -an "==== 二开" server.js public/app.js public/style.css electron/main.js
 | 蓝莓皮肤 Adeberry | — | `[data-theme="adeberry"]`（Warp 官方色板） |
 | 终端样式 / WebGL 零泄漏与 LRU | `liveAgySessions`/`liveDevinSessions` 超时保缓存 | `term.setFont`/`setBg`、滚轮接管、`applyAgentStyle`+`.is-agy`、`disposeWebgl`/`mountWebgl`（`MAX_WEBGL=12` LRU）/`recoverWebgl` |
 | tab 拖拽排序与分组 | — | HTML5 drag（`x-fanbox-tab`/`x-fanbox-tab-group`）、`openTabMenu`、`.term-group-tab`、`#tab-group-pop`、`loadGroups`/`saveGroups` |
+| 单 Tab / 跨全部 Tab 终端检索与 20k 缓冲 | — | `termSearch`（`⌘F`/`⌘⇧F`/`⌘G` + `#term-search-btn`，五元组快照缓存 + 10ms 分帧扫描 + CJK cell 精准高亮 + `_suppressAutoCopy` 防覆盖剪贴板）、`scrollback: 20000` |
 | 选图对话框桥 | electron `ui:pick-image` | `window.fanboxUi.pickImage` |
 
 ## 配置键速查
