@@ -4916,6 +4916,7 @@ const term = {
     this.bindInputClick(sess);
     this.bindDevinMouseGuard(sess);
     this.bindCursorImeGuard(sess);
+    this.bindAgyInlineScrollbackGuard(sess);
 
     // 右键菜单：复制/粘贴
     host.addEventListener('contextmenu', (e) => {
@@ -5588,6 +5589,285 @@ const term = {
       }
     } catch { /* xterm 内部结构变化时静默降级 */ }
   },
+  // ==== 二开: agy 内联模式多行输入撑高防吞行（保留历史滚屏 + 缩回/提交精准去重）====
+  // 根因：agy(bubbletea/ultraviolet inline) 只维护 rows 高度的可见屏 diff；当多行输入撑高输入框时，
+  // 它在 DEC 2026 帧内用 CSI nA 原地覆写可见屏顶行而不把被顶出的行推进 scrollback，导致历史区末尾与
+  // 可见屏首行之间出现与新增行数等高的黑洞。提交或删行缩回时 agy 会重绘/刷出这些行。
+  // 解法：在 DEC 2026 帧起止对比可见屏：
+  // 1) 输入框真增高且 ybase 未涨、内容区上移 d 行 → 克隆被覆写的顶上 d 行插入 ybase（保留颜色/链接/软折行）；
+  // 2) 输入框真缩回且 ybase 未涨、顶行与暂存尾部一致 → 从 ybase 前弹出对应行数防重复；
+  // 3) 后续提交/刷新使 ybase 增长且紧随其后重绘了暂存行 → 原子去重；若未重绘且已翻过一屏则永久保留。
+  bindAgyInlineScrollbackGuard(sess) {
+    const xterm = sess && sess.xterm;
+    const core = xterm && xterm._core;
+    if (!core || xterm._fbAgyScrollbackGuarded) return;
+    xterm._fbAgyScrollbackGuarded = true;
+    try {
+      const bs = core._bufferService;
+      const ih = core._inputHandler;
+      const dm = core.coreService && core.coreService.decPrivateModes;
+      const normalBuf = bs && bs.buffers && bs.buffers.normal;
+      if (!bs || !ih || !dm || !normalBuf || !normalBuf.lines || typeof normalBuf.lines.splice !== 'function') return;
+
+      const isFullRule = (s, cols) => {
+        const minLen = Math.min(cols, Math.max(20, Math.floor(cols * 0.75)));
+        if (!s || s.length < minLen) return false;
+        let bars = 0;
+        for (let i = 0; i < s.length; i++) if (s.charCodeAt(i) === 0x2500) bars++;
+        return bars >= minLen;
+      };
+      const findInputBox = (texts, cols) => {
+        for (let p = texts.length - 1; p >= 1; p--) {
+          if (!/^>(\s|$)/.test(texts[p])) continue;
+          let top = -1;
+          for (let r = p - 1; r >= Math.max(0, p - 3); r--) {
+            if (isFullRule(texts[r], cols)) top = r;
+            else if (top !== -1) break;
+          }
+          if (top === -1) continue;
+          let bottom = texts.length - 1;
+          for (let b = p + 1; b < texts.length; b++) {
+            if (isFullRule(texts[b], cols)) { bottom = b; break; }
+          }
+          return { top, bottom, height: bottom - top };
+        }
+        return null;
+      };
+      const isAgyTarget = (texts) => {
+        if (sess.sessionAgent === 'agy') return true;
+        if (sess.sessionAgent === 'claude' || sess.sessionAgent === 'devin') return false;
+        if (sess.host && sess.host.classList.contains('is-agy') && !sess.host.classList.contains('is-devin')) return true;
+        const tail = texts.slice(-3).join('\n');
+        if (/\[devin\]|bypass permissions/i.test(tail)) return false;
+        return /Antigravity CLI|shift\+tab to cycle|Gemini\s+\d|·\s*(?:xhigh|high|medium|low)\b/i.test(tail);
+      };
+      const readVpTexts = (buf) => {
+        const out = new Array(bs.rows);
+        for (let r = 0; r < bs.rows; r++) {
+          const l = buf.lines.get(buf.ybase + r);
+          out[r] = l ? l.translateToString(true).trimEnd() : '';
+        }
+        return out;
+      };
+
+      const st = {
+        frame: null,
+        stash: [],
+        stashBase: 0,
+        stats: { stashed: 0, popped: 0, deduped: 0, committed: 0 },
+      };
+      xterm._fbAgyScrollbackState = st;
+
+      const stashIntact = (buf) => {
+        const k = st.stash.length;
+        if (!k || st.stashBase < 0 || st.stashBase + k > buf.ybase) return false;
+        for (let j = 0; j < k; j++) {
+          const l = buf.lines.get(st.stashBase + j);
+          if (!l || l.translateToString(true).trimEnd() !== st.stash[j]) return false;
+        }
+        return true;
+      };
+      const syncUi = (buf, fullRefresh) => {
+        sess._outSeq = (sess._outSeq || 0) + 1;
+        try { if (bs._onScroll && bs._onScroll.fire) bs._onScroll.fire(buf.ydisp); } catch { /* */ }
+        try { if (ih._onRequestSyncScrollBar && ih._onRequestSyncScrollBar.fire) ih._onRequestSyncScrollBar.fire(); } catch { /* */ }
+        try { if (core._viewport && typeof core._viewport.queueSync === 'function') core._viewport.queueSync(); } catch { /* */ }
+        if (fullRefresh) { try { xterm.refresh(0, bs.rows - 1); } catch { /* */ } }
+      };
+      const clearStash = () => { st.frame = null; st.stash.length = 0; st.stashBase = 0; };
+
+      if (typeof normalBuf.lines.onTrim === 'function') {
+        normalBuf.lines.onTrim((amount) => {
+          if (!st.stash.length) return;
+          st.stashBase -= amount;
+          if (st.stashBase < 0) {
+            const drop = -st.stashBase;
+            if (drop >= st.stash.length) { st.stash.length = 0; st.stashBase = 0; }
+            else { st.stash.splice(0, drop); st.stashBase = 0; }
+          }
+        });
+      }
+      if (typeof xterm.onResize === 'function') {
+        xterm.onResize(() => { clearStash(); });
+      }
+
+      const has2026 = (params) => {
+        if (!params || !params.params) return false;
+        for (let i = 0; i < params.length; i++) if (params.params[i] === 2026) return true;
+        return false;
+      };
+
+      const origED = typeof ih.eraseInDisplay === 'function' ? ih.eraseInDisplay.bind(ih) : null;
+      if (origED) {
+        ih.eraseInDisplay = (params, isSelective) => {
+          if (params && params.params && params.params[0] === 3) clearStash();
+          return origED(params, isSelective);
+        };
+      }
+      for (const resetFn of ['reset', 'fullReset']) {
+        if (typeof ih[resetFn] === 'function') {
+          const origFn = ih[resetFn].bind(ih);
+          ih[resetFn] = (...args) => { clearStash(); return origFn(...args); };
+        }
+      }
+
+      const origSet = typeof ih.setModePrivate === 'function' ? ih.setModePrivate.bind(ih) : null;
+      const origReset = typeof ih.resetModePrivate === 'function' ? ih.resetModePrivate.bind(ih) : null;
+      if (!origSet || !origReset) return;
+
+      ih.setModePrivate = (params) => {
+        try {
+          if (has2026(params) && !dm.synchronizedOutput && bs.buffer === normalBuf) {
+            const texts = readVpTexts(normalBuf);
+            if (st.stash.length > 0 || isAgyTarget(texts)) {
+              const box = findInputBox(texts, bs.cols);
+              const lines = [];
+              const cloneCount = box && box.top > 0 ? box.top : 0;
+              for (let r = 0; r < cloneCount; r++) {
+                const l = normalBuf.lines.get(normalBuf.ybase + r);
+                lines.push(l && typeof l.clone === 'function' ? l.clone() : normalBuf.getBlankLine());
+              }
+              st.frame = {
+                ybase: normalBuf.ybase,
+                ydisp: normalBuf.ydisp,
+                wasAtBottom: !bs.isUserScrolling && normalBuf.ydisp === normalBuf.ybase,
+                rows: bs.rows,
+                cols: bs.cols,
+                box,
+                texts,
+                lines,
+              };
+            }
+          }
+        } catch { st.frame = null; }
+        return origSet(params);
+      };
+
+      ih.resetModePrivate = (params) => {
+        let needsSync = false;
+        let needsRefresh = false;
+        try {
+          if (has2026(params) && dm.synchronizedOutput && st.frame) {
+            const before = st.frame;
+            st.frame = null;
+            const buf = bs.buffer;
+            if (buf === normalBuf && bs.rows === before.rows && bs.cols === before.cols) {
+              const dy = buf.ybase - before.ybase;
+              const afterTexts = readVpTexts(buf);
+              const afterBox = findInputBox(afterTexts, bs.cols);
+              const maxScrollback = Math.max(0, buf.lines.maxLength - bs.rows);
+
+              if (dy === 0 && before.box && afterBox && before.box.top >= 0 && afterBox.top >= 0) {
+                const d = before.box.top - afterBox.top;
+                if (d > 0 && d <= maxScrollback && afterBox.height > before.box.height) {
+                  // ① 输入框增高导致内容区上推 d 行且 ybase 未涨：把被覆写的顶上 d 行补写入历史区
+                  let exact = true;
+                  for (let r = 0; r < afterBox.top; r++) {
+                    if (afterTexts[r] !== before.texts[r + d]) { exact = false; break; }
+                  }
+                  const hasNonEmpty = before.texts.slice(0, d).some((s) => s.length > 0);
+                  const heightOk = afterBox.top >= 2 || (hasNonEmpty && (afterBox.height - before.box.height >= d - 1));
+                  if (exact && heightOk) {
+                    const clipped = before.lines.slice(0, d);
+                    const insertAt = buf.ybase;
+                    const lenBefore = buf.lines.length;
+                    buf.lines.splice(insertAt, 0, ...clipped);
+                    const grown = buf.lines.length - lenBefore;
+                    const trimmed = d - grown;
+                    buf.ybase += grown;
+                    buf.ydisp = before.wasAtBottom ? buf.ybase : Math.max(0, before.ydisp - trimmed);
+                    if (st.stash.length > 0 && st.stashBase + st.stash.length === buf.ybase - d) {
+                      for (let j = 0; j < d; j++) st.stash.push(before.texts[j]);
+                    } else {
+                      st.stash = before.texts.slice(0, d);
+                      st.stashBase = buf.ybase - d;
+                    }
+                    if (st.stashBase < 0) {
+                      const drop = -st.stashBase;
+                      if (drop >= st.stash.length) { st.stash.length = 0; st.stashBase = 0; }
+                      else { st.stash.splice(0, drop); st.stashBase = 0; }
+                    }
+                    st.stats.stashed += d;
+                    needsSync = true;
+                    if (!before.wasAtBottom || trimmed > 0) needsRefresh = true;
+                  }
+                } else if (d < 0 && afterBox.height < before.box.height && st.stash.length > 0) {
+                  // ② 输入框缩回导致内容区下移：若新露出的顶行与暂存尾部完全一致，原子弹出防重复
+                  const down = -d;
+                  const checkLen = Math.min(before.box.top, afterBox.top - down);
+                  let shifted = before.box.top === 0 || checkLen >= 1;
+                  for (let r = 0; r < checkLen; r++) {
+                    if (afterTexts[r + down] !== before.texts[r]) { shifted = false; break; }
+                  }
+                  if (shifted && stashIntact(buf) && st.stashBase + st.stash.length === buf.ybase) {
+                    const popCount = Math.min(down, st.stash.length);
+                    let tailMatch = popCount > 0;
+                    for (let j = 0; j < popCount; j++) {
+                      const expected = st.stash[st.stash.length - popCount + j];
+                      if (afterTexts[down - popCount + j] !== expected) { tailMatch = false; break; }
+                    }
+                    if (tailMatch) {
+                      buf.lines.splice(buf.ybase - popCount, popCount);
+                      buf.ybase -= popCount;
+                      st.stash.length -= popCount;
+                      buf.ydisp = before.wasAtBottom ? buf.ybase : Math.min(before.ydisp, buf.ybase);
+                      st.stats.popped += popCount;
+                      needsSync = true;
+                      if (!before.wasAtBottom) needsRefresh = true;
+                    }
+                  }
+                }
+              } else if (dy > 0 && st.stash.length > 0) {
+                // ③ 历史区自然推进（提交/清屏/重绘）：检测 agy 是否重绘了暂存行，有则去重，翻过一屏则永久保留
+                if (!stashIntact(buf)) {
+                  st.stash.length = 0;
+                } else {
+                  const k = st.stash.length;
+                  const s0 = st.stashBase;
+                  const sEnd = s0 + k;
+                  const allBlank = st.stash.every((s) => s === '');
+                  const maxScan = Math.min(buf.lines.length - k, Math.max(sEnd + 8, before.ybase + 6));
+                  let dupAt = -1;
+                  for (let start = sEnd; start <= maxScan; start++) {
+                    if (allBlank && start !== sEnd) break;
+                    let allEq = true;
+                    for (let j = 0; j < k; j++) {
+                      const l = buf.lines.get(start + j);
+                      if (!l || l.translateToString(true).trimEnd() !== st.stash[j]) { allEq = false; break; }
+                    }
+                    if (allEq && allBlank) {
+                      const anchor = before.texts[0] || '';
+                      const nextL = buf.lines.get(start + k);
+                      if (!anchor || !nextL || nextL.translateToString(true).trimEnd() !== anchor) allEq = false;
+                    }
+                    if (allEq) { dupAt = start; break; }
+                  }
+                  if (dupAt >= 0) {
+                    buf.lines.splice(s0, k);
+                    buf.ybase = Math.max(0, buf.ybase - k);
+                    if (before.wasAtBottom) buf.ydisp = buf.ybase;
+                    else if (buf.ydisp >= sEnd) buf.ydisp = Math.max(0, buf.ydisp - k);
+                    else buf.ydisp = Math.min(buf.ydisp, buf.ybase);
+                    st.stash.length = 0;
+                    st.stats.deduped += k;
+                    needsSync = true;
+                    if (!before.wasAtBottom) needsRefresh = true;
+                  } else if (buf.ybase - sEnd > bs.rows) {
+                    st.stats.committed += k;
+                    st.stash.length = 0;
+                  }
+                }
+              }
+            }
+          }
+        } catch { /* 静默降级，绝不中断 PTY 解析 */ }
+        const ret = origReset(params);
+        if (needsSync) syncUi(normalBuf, needsRefresh);
+        return ret;
+      };
+    } catch { /* xterm 内部结构变化时静默降级 */ }
+  },
+  // ==== 二开 end ====
   // 轮到你了：终端边缘呼吸几秒，余光可感（agent 干完一段、把球踢回给你）
   awaitGlow() {
     const p = $('#terminal-panel');
