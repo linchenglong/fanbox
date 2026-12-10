@@ -63,6 +63,7 @@ grep -an "==== 二开" server.js public/app.js public/style.css electron/main.js
 - **会话认领严禁覆盖活会话或认领死会话，同 tab 换绑须原地接力**：`adoptLiveSessions` 必须校验候选 `x.open === true` 且在 `cur.open` 时禁改绑；`adoptByHost` / `checkSessionTabsAlive` 遇同 tab 新旧会话交接须直接改绑不经 `sessionAgent = null`，否则 `applyAgentStyle` 会反复拆装 `WebglAddon`、跳变 `1.42↔1.2` 行高并连发 `SIGWINCH` 全屏闪烁重绘
 - **禁止放行 xterm 非标准制表位或在 DEC 2026 同步输出期间更新 IME 锚点**：stray `ESC H`/`0x88` 钉入非 8 倍数制表位会导致 `agy`（bubbletea）发 `\x1b[nZ` 逢 8 列悬空 +8 格横跳，xterm 6 在 `synchronizedOutput` 期间也未锁 `_syncTextArea`/`updateCompositionElements`，须保留 `bindCursorImeGuard`；另 `~/bin/fanbox` 走 macOS `/bin/bash` 3.2，变量紧贴中文标点一律用 `${VAR}` 防 `unbound variable`
 - **多标签恢复与 `agy` 定时任务快照红线**：`restore()` 后台标签必须传 `{ deferWebgl: true }` 且 `mountWebgl` 保留 `MAX_WEBGL=12` LRU 回收，否则超过 16 个标签直接撞穿 Chromium 上限；`agy` 进程收 `SIGTERM` 会把 SQLite `steps.status` 从 `2` 翻成 `3`，定时任务必须靠运行期 `syncSessionSchedules()` 提前落盘快照，不可等重启后再反查；OSC 8 断链兜底禁止把无后缀/无斜杠的描述性链接文字喂给 Spotlight 避免误开系统目录
+- **程序化终端选区与 20k 缓冲检索红线**：代码里调用 `xterm.select()`（如搜索跳转高亮）必须先置 `term._suppressAutoCopy = true`，否则会触发 `onSelectionChange` 选中即复制、静默覆盖剪贴板；`scrollback: 20000` 下禁止同步裸扫全部 Tab，检索须走 `termSearch` 五元组快照缓存 + 10ms 分帧扫描，关闭即清缓存防常驻内存膨胀
 
 ## 验证习惯
 

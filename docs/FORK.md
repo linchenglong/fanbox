@@ -281,7 +281,7 @@
   3. **运行期快照 + 重启顶部确认条一键错峰重挂（`public/app.js` `syncSessionSchedules` / `refreshScheduleRestoreBar` / `runPendingScheduleRestore`、`public/style.css` `.sched-restore-bar`）**：每 20s 周期同步运行中 `agy` 会话的定时任务进 `fb_term_tabs[].schedules`（`beforeunload` 同步落盘，抗 `kill -9`）；重启恢复时静默跳过停机期间已过期的一次性任务，对仍有效的任务在 `#terminal-panel` 顶部渲染零 `SIGWINCH` 悬浮确认条（展示总数、可展开明细并单独移除或忽略）；点击「一键恢复」后逐 tab 等待 `agy` `>` 输入框静默就绪、发指令前实时复查 `/api/session-schedules` 幂等防双挂、按当前时刻动态重算 Timer 剩余秒数，错峰 2.5s 以括号粘贴 + 180ms 延时回车下发重挂指令（复用原 `task-xxx` 历史 Prompt）
 - **实测验证（2026-12-09）**：① 空转装置跑真实 21 个运行中 tab 与非法 ID 校验 `13/13` 全过，精准识别全部 9 个活跃定时任务（8 个 2026-12-10 09:00 + 1 个 2026-12-09 23:00），自动排除 `t75`/`t80` 运行中的 shell 命令，热读 1ms；② 经 CDP 9223 跑 7 项前端回归全过（过期静默过滤、幂等匹配、Cron/Timer 动态剩余秒数指令生成、9/9 活 `agy` tab `isAgyPromptReady` 命中、悬浮确认条渲染/明细展开/单条移除/忽略与 `0` 终端列行重排、`loadGroups` 空数组回退、`mountWebgl` `MAX_WEBGL=12` LRU 保护前台回收最老后台）
 
-### 35. v1.9.0 单 Tab / 跨全部 Tab 终端全文检索跳转 & 20,000 行缓冲扩容
+### 35. v1.9.0 单 Tab / 跨全部 Tab 终端全文检索跳转 & 20,000 行缓冲扩容（8ee8f37）
 
 - **需求背景**：多开 15+ 终端标签且长对话动辄数千行时，FanBox 仅有面向本机文件的 `⌘K` 检索，缺乏对终端对话内容的站内检索与点击跳转定位；原 `scrollback: 5000` 对超长会话容易顶出早期历史
 - **改动（`public/app.js` `termSearch` + `scrollback: 20000`、`public/style.css` `.term-search` / `.ts-deco-*`；`public/index.html` 零改动）**：
@@ -298,6 +298,7 @@
 - `projectMemory`（项目记忆页，上游代码）仍按目录名读会话，汉字撞车的目录里会混入别的项目的会话——二开只修了侧栏
 - `agy`（1.5.27）OSC 8 `0x9C` 截断导致屏幕多印出的半截重复文字在写出 PTY 前已由上游拼坏，FanBox 仅兜底点击打开与右键「复制路径」
 - 重启后定时任务一键重挂仅覆盖 `agy`（依赖运行期快照 + 顶部确认条人工点击触发、各会话消耗一次极短模型轮次调 `schedule`），Claude Code `/loop` 暂未纳入
+- 终端全文检索（`⌘F`/`⌘⇧F`）仅覆盖已开 Tab 的 xterm 内存缓冲（最近 20,000 行），不检索已关闭的历史会话落盘日志；`devin` 外包 `tmux` 翻页历史位于 `tmux` 缓冲内，xterm 侧仅能检出当前可见屏内容
 
 ## 验证方式（历次实测手段）
 
