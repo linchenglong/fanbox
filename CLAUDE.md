@@ -66,7 +66,7 @@ grep -an "==== 二开" server.js public/app.js public/style.css electron/main.js
 - **多标签恢复与 `agy` 定时任务快照红线**：`restore()` 后台标签必须传 `{ deferWebgl: true }` 且 `mountWebgl` 保留 `MAX_WEBGL=12` LRU 回收，否则超过 16 个标签直接撞穿 Chromium 上限；`agy` 进程收 `SIGTERM` 会把 SQLite `steps.status` 从 `2` 翻成 `3`，定时任务必须靠运行期 `syncSessionSchedules()` 提前落盘快照，不可等重启后再反查；OSC 8 断链兜底禁止把无后缀/无斜杠的描述性链接文字喂给 Spotlight 避免误开系统目录
 - **程序化终端选区与 20k 缓冲检索红线**：代码里调用 `xterm.select()`（如搜索跳转高亮）必须先置 `term._suppressAutoCopy = true`，否则会触发 `onSelectionChange` 选中即复制、静默覆盖剪贴板；`scrollback: 20000` 下禁止同步裸扫全部 Tab，检索须走 `termSearch` 五元组快照缓存 + 10ms 分帧扫描，关闭即清缓存防常驻内存膨胀
 - **`agy` 内联防吞行守卫红线（`bindAgyInlineScrollbackGuard`）**：仅可作用于 `agy` 会话普通缓冲 DEC 2026 帧且严禁绕过 `box.height` 增高/缩回判定（防 `/clear` 或 `Ctrl+O` 误触发）；任何向 `normalBuf.lines` 补插/弹出操作必须保持 `ybase + rows === lines.length`、`onTrim` 同步 `stashBase`、校验暂存行原文完整后再去重，并同步递增 `sess._outSeq` 使 `termSearch` 缓存即时失效
-- **终端复制净化红线（`getCleanedSelection` / `cleanBufferRange`）**：`⌘C`、右键「复制」、`onSelectionChange` 与 `host` capture `copy` 四路出口必须保持同源调用；识别 `agy` 2/4 格排版外壳严禁写死具体 RGB 皮肤色（须按 `isFgDefault`/`isFgRGB`/`isFgPalette` 模式结构判断）；矩形列选（`_activeSelectionMode === 3`）仅清尾随空白与 NBSP，禁做 Dedent/Unwrap
+- **终端复制净化红线（`getCleanedSelection` / `cleanBufferRange`）**：`⌘C`、右键「复制」、`onSelectionChange` 与 `host` capture `copy` 四路出口必须保持同源调用；识别 `agy` 2/4 格排版外壳严禁写死具体 RGB 皮肤色（须按 `isFgDefault`/`isFgRGB`/`isFgPalette` 模式结构判断）；`agy`（ultraviolet diff 渲染）不会把每行尾都铺满至 `cols - 3`，严禁拿 `padEnd >= cols - 8` 作为 `agy` 折行判定的必要前提；矩形列选（`_activeSelectionMode === 3`）仅清尾随空白与 NBSP，禁做 Dedent/Unwrap
 
 ## 验证习惯
 
