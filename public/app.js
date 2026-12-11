@@ -5940,7 +5940,8 @@ const term = {
 
     const TABLE_RE = /[│┃┆┇┊┋┌┐└┘├┤┬┴┼╭╮╰╯═║╔╗╚╝╠╣╦╩╬]/;
     const RULE_RE = /^[─━═_*·•=-]{3,}$/;
-    const LIST_START_RE = /^(?:[-•●○◦▪▫▸▹►*+] |\d+[.)、] |[①-⑳] |\(?[a-zA-Z0-9]\)[ \t]|\[[ xX]\] )/;
+    const LIST_START_RE = /^(?:[-•●○◦▪▫▸▹►*+] |\d+[.)、] |\d+）|[（(]\d+[）)]|[①-⑳] |\(?[a-zA-Z0-9]\)[ \t]|\[[ xX]\] )/;
+    const BARE_BULLET_RE = /^(?:[-•●○◦▪▫*+]|\d+[.)、）])$/;
     const BLOCK_START_RE = /^(?:[#>$❯❭] ?|… |● |○ |▸ |✓ |✗ |⚠ )/;
     const CODE_START_RE = /^(?:def |class |function |async |const |let |var |import |from |export |return\b|if\s*\(|else\b|elif\b|for\s*\(|while\s*\(|switch\s*\(|case |try\b|catch\s*\(|except\b|finally\b|SELECT |FROM |WHERE |GROUP BY|ORDER BY|HAVING |JOIN |LEFT JOIN|INNER JOIN|CREATE |ALTER |INSERT |UPDATE |DELETE |\/\/|\/\*|\* |# |<!--|\}|\]|\)|"[^"]+"\s*:)/;
     const SENTENCE_END_RE = /[。！？：；][”’」』）)】"']?$/;
@@ -5983,17 +5984,22 @@ const term = {
       if (CODE_START_RE.test(bTrim)) return null;
       const asciiCount = (aTrim.match(/[\x20-\x7e]/g) || []).length;
       if (asciiCount / aTrim.length > 0.85 && /[;{},\\]$/.test(aTrim)) return null;
-      const prevIsList = LIST_START_RE.test(aTrim.trimStart());
+      const prevTrimLead = aTrim.trimStart();
+      const prevIsList = LIST_START_RE.test(prevTrimLead) || BARE_BULLET_RE.test(prevTrimLead);
       const indentDiff = curr.indent - prev.indent;
       if (indentDiff !== 0 && !(prevIsList && indentDiff > 0 && indentDiff <= 4)) return null;
       if (SENTENCE_END_RE.test(aTrim)) return null;
+      // 标题保护：agy 文档区整行加粗标题不与下方普通正文误拼
+      if (prev.isHeadingLike && !curr.isHeadingLike && prev.visEnd < prev.cols * 0.65) return null;
       const hasEdgePad = prev.padEnd >= prev.cols - 8 && prev.padEnd > prev.visEnd;
-      const wrapW = hasEdgePad ? prev.padEnd : (prev.cols - 2);
-      if (!hasEdgePad && prev.visEnd < prev.cols - 30) return null;
-      if (prev.visEnd < Math.floor(wrapW * 0.55)) return null;
+      const isAgyDoc = isAgy && prev.shellMargin >= 2;
+      // agy（ultraviolet diff 渲染）仅在覆写旧长行时才铺满尾部空格，未覆写行 padEnd 可能停在 visEnd 或上次残影列（如 177），
+      // 不能据此否认它是按屏宽折行；对 agy 文档区直接锚定 cols - 3，并靠严格溢出证明（visEnd + 1 + tokW >= wrapW）替代 55% 粗阈值。
+      const wrapW = hasEdgePad ? prev.padEnd : (isAgyDoc ? (prev.cols - 3) : (prev.cols - 2));
+      if (!isAgyDoc && !hasEdgePad && prev.visEnd < Math.floor(wrapW * 0.50)) return null;
       const tokW = curr.firstTokW || 0;
       const hardClipped = prev.visEnd >= wrapW - 2;
-      if (!hardClipped && prev.visEnd + 1 + tokW < wrapW - 1) return null;
+      if (!hardClipped && prev.visEnd + 1 + tokW < wrapW) return null;
       return { hardClipped, wrapW };
     };
 
@@ -6021,7 +6027,7 @@ const term = {
       const colTo = isLast ? endX : line.length;
       if (isLast && !isFirst && endX === 0) continue;
 
-      let rawLead = -1, visEnd = 0, padEnd = 0, firstTokW = 0;
+      let rawLead = -1, visEnd = 0, lastVisCol = -1, padEnd = 0, firstTokW = 0;
       for (let x = 0; x < line.length; x++) {
         const c = line.getCell(x);
         if (c && !isBlankChar(c.getChars())) { rawLead = x; break; }
@@ -6043,11 +6049,18 @@ const term = {
         if (!c) continue;
         const w = c.getWidth() || 1;
         if (!padEnd && c.getCode() !== 0) padEnd = x + w;
-        if (!visEnd && !isBlankChar(c.getChars())) { visEnd = x + w; break; }
+        if (!visEnd && !isBlankChar(c.getChars())) { visEnd = x + w; lastVisCol = x; break; }
       }
 
       const slice = line.translateToString(true, colFrom, colTo).replace(/\u00a0/g, ' ');
       const shellMargin = rawLead >= 0 ? detectShellMargin(line, rawLead, padEnd, slice) : 0;
+      let isHeadingLike = false;
+      if (shellMargin === 2 && rawLead >= 0 && lastVisCol >= rawLead) {
+        const fc = line.getCell(rawLead), lc = line.getCell(lastVisCol);
+        if (fc && lc && fc.isFgPalette() && fc.isBold() && lc.isFgPalette() && lc.isBold() && fc.getFgColor() === lc.getFgColor()) {
+          isHeadingLike = true;
+        }
+      }
       if (!isFirst && line.isWrapped && rows.length > 0) {
         const prev = rows[rows.length - 1];
         prev.slice += slice;
@@ -6059,7 +6072,7 @@ const term = {
       } else {
         rows.push({
           startRow: r, endRow: r, cols, colFrom, colTo,
-          rawLead, visEnd, padEnd, firstTokW, shellMargin, slice,
+          rawLead, visEnd, padEnd, firstTokW, shellMargin, isHeadingLike, slice,
           empty: slice.trim().length === 0,
         });
       }
