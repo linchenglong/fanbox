@@ -32,7 +32,7 @@ grep -an "==== 二开" server.js public/app.js public/style.css electron/main.js
 | open 探活 / 防双开 | `liveClaudeSessionIds`、`liveAgySessions`、`liveDevinSessions`、`liveCodexSessions`、`/api/session-host` | `refreshSessionOpenState`、`openSession` 三级判定 |
 | tab 标题 / 引擎标 / 置顶 | — | `syncSessTabTitles`、`.tab-agent-ic`、`adoptLiveSessions` / `adoptByHost` / `checkSessionTabsAlive`、`togglePinSession` |
 | OSC 8 超链接、右键保护 & `0x9C` 兜底 | electron `did-create-window`、`locateTruncatedPath`/`walkGluedPath` | `oscLinkHandler` / `inspectOscFileLink` / `resolveOscHoverLink` / `registerLinkProvider` |
-| 输入框 ↑/↓ 边界 & 点击落光标 | — | `locateInputBox` / `arrowBoundary` / `bindInputClick`（四引擎 `❯`/`❭`/`>`/`›`） |
+| 输入框 ↑/↓ 边界、点击落光标 & txt 级编辑 | electron `buildMenu` Edit 桥（`__fbMenuEdit`） | `locateInputBox` / `arrowBoundary` / `bindInputClick` / `bindInputBoxEditor`（四引擎 `❯`/`❭`/`>`/`›`：`⌘A`/`⌘X`/`⌘Z`/`⌘⇧Z`、选区删改与 IME/粘贴替换） |
 | Devin 鼠标保护 | — | `isDevinMouseGuard` / `bindDevinMouseGuard` + `.is-devin` |
 | 光标 / IME 与 `agy` 防吞行 | — | `bindCursorImeGuard`、`bindAgyInlineScrollbackGuard`（排除 `claude`/`devin`/`codex`） |
 | 蓝莓皮肤 Adeberry | — | `[data-theme="adeberry"]`（Warp 色板） |
@@ -68,6 +68,7 @@ grep -an "==== 二开" server.js public/app.js public/style.css electron/main.js
 - **`agy` 防吞行守卫红线（`bindAgyInlineScrollbackGuard`）**：仅限 `agy` 普通缓冲 DEC 2026 帧且必校验 `box.height` 增高/缩回（排除 `claude`/`devin`/`codex`）；插/弹 `normalBuf.lines` 须维持 `ybase + rows === lines.length`、`onTrim` 同步 `stashBase`、校验原文后去重，并递增 `sess._outSeq`
 - **终端复制净化红线（`getCleanedSelection` / `cleanBufferRange`）**：`⌘C`、右键「复制」、`onSelectionChange`、`host` capture `copy` 四路同源；识 `agy` 2/4 格壳按 ANSI 模式结构判禁写死 RGB；禁拿 `padEnd >= cols - 8` 作 `agy` 折行前提；矩形列选（`_activeSelectionMode === 3`）禁做 Dedent/Unwrap
 - **Codex CLI 接入红线（`~/bin/codex` + `listCodexSessions` + `liveCodexSessions`）**：交互必带 `--no-daemon`（防后台 `managed-daemon` 脱离 `FANBOX_TERM_ID` 且 CLI 退出后不释放 `thread-writer-locks/<id>.lock`）与 `--no-alt-screen`（保 20k scrollback 与 `⌘F`）；`listCodexSessions` 缓存签名必含 `config.toml` 当前生效 `model_provider` 并滤子代理与 `exec`；`thread_history_1.sqlite`（400MB+）禁全表扫，仅对活会话索引点查；勿改上游 `public/assets/agents/codex.svg`（暗色独立用 `codex-badge.svg`）
+- **输入区编辑器红线（`bindInputBoxEditor` + `electron/main.js` Edit 桥）**：输入区选区（`getInputSelection`）禁触发 `onSelectionChange` 自动复制（防覆盖外部剪贴板致 `⌘V` 替换失效）；`locateInputBox` 续行判空须用 `trim()`（Codex 空续行为单空格 `" "`）；多行删除须用相对行号 `relRow` 闭环免疫贴底行号漂移；`undoInput`/`redoInput` 须进 `runInputEdit` 串行队列防连按竞态；`electron/main.js` 菜单桥在非输入区焦点必须回退原生 `webContents`
 
 ## 验证习惯
 
