@@ -36,6 +36,21 @@ const AGY_ONLY = (() => {
 })();
 process.env.FANBOX_AGY_ONLY = AGY_ONLY ? '1' : '0';
 
+const WIN_BUILD = (() => {
+  if (process.platform !== 'win32') return 0;
+  try { return Number(String(os.release() || '').split('.')[2]) || 0; } catch { return 0; }
+})();
+
+// 供沙箱 preload 零依赖同步获取平台与构建号（Electron 33 preload 沙箱禁 require('os')）
+ipcMain.on('env:init', (e) => {
+  e.returnValue = {
+    isDesktopApp: true,
+    platform: process.platform,
+    windowsBuild: WIN_BUILD,
+    agyOnly: AGY_ONLY,
+  };
+});
+
 global.__fanboxShell = {
   openPath: (target) => shell.openPath(target),
   showItemInFolder: (target) => shell.showItemInFolder(target),

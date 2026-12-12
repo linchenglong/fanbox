@@ -4,12 +4,14 @@
  * 渲染进程通过 window.fanboxPty 控制 node-pty，window.fanboxEnv 判断是否在桌面 app 内。
  */
 const { contextBridge, ipcRenderer, webUtils } = require('electron');
-const os = require('os');
 
-// ==== 二开: win-agy —— 解析 Windows BuildNumber 供 xterm 6 windowsPty.conpty 使用 ====
-const WIN_BUILD = (() => {
-  if (process.platform !== 'win32') return 0;
-  try { return Number(String(os.release() || '').split('.')[2]) || 0; } catch { return 0; }
+// ==== 二开: win-agy —— 通过同步 IPC 从主进程获取平台/BuildNumber/agyOnly（兼容 Electron 33 preload 沙箱）====
+const ENV_INFO = (() => {
+  try {
+    const r = ipcRenderer.sendSync('env:init');
+    if (r && typeof r === 'object') return r;
+  } catch { /* */ }
+  return { isDesktopApp: true, platform: process.platform, windowsBuild: 0, agyOnly: process.platform === 'win32' };
 })();
 // ==== /二开: win-agy ====
 
@@ -110,9 +112,9 @@ contextBridge.exposeInMainWorld('fanboxAgentCtl', {
 
 contextBridge.exposeInMainWorld('fanboxEnv', {
   isDesktopApp: true,
-  platform: process.platform,
-  windowsBuild: WIN_BUILD,
-  agyOnly: process.env.FANBOX_AGY_ONLY === '1',
+  platform: ENV_INFO.platform || process.platform,
+  windowsBuild: Number(ENV_INFO.windowsBuild) || 0,
+  agyOnly: !!ENV_INFO.agyOnly,
 });
 
 // 电源守卫：侧栏「离开电脑」两个开关（合盖继续干活 / 微信遥控不断线），macOS 专属

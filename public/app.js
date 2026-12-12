@@ -3036,7 +3036,22 @@ function maybeShowGuide() {
   if (localStorage.getItem('fb_guided')) return;
   const ov = document.createElement('div');
   ov.className = 'guide-overlay';
-  ov.innerHTML = `<div class="guide-card">
+  // ==== 二开: win-agy —— Windows 纯 agy 驾驶舱专属首次引导文案 ====
+  const winAgy = isAgyOnly() && isWinPlatform();
+  ov.innerHTML = winAgy
+    ? `<div class="guide-card">
+    <div class="guide-logo">${svgWrap(SVG.box, 'currentColor', 46, true)}</div>
+    <h2>欢迎用 FanBox · Windows agy 驾驶舱</h2>
+    <p>专为 Antigravity (agy) 打造的本地驾驶舱——管理多项目会话、实时状态灯与右侧文件预览：</p>
+    <ul>
+      <li><b>Ctrl+K</b> / <b>Ctrl+Shift+P</b> 多盘全局搜文件；<b>Ctrl+B</b> 折叠侧栏；<b>Ctrl+F</b> / <b>Ctrl+Shift+F</b> 终端检索</li>
+      <li>侧栏项目悬停点 <b>＋</b> 一键开新 <code>agy</code> 会话（默认最高权限），点击历史会话自动续接并防双开</li>
+      <li>点击终端里的路径或链接自动在右侧悬浮展开（Markdown / 代码 / Office / 图片 / HTML），划选文字可甩回终端</li>
+      <li>支持 <b>Shift+Enter</b> / <b>Ctrl+Enter</b> 换行、粘贴截图与多文件、划词自动净化复制</li>
+    </ul>
+    <button id="guide-ok">开始使用</button>
+  </div>`
+    : `<div class="guide-card">
     <div class="guide-logo">${svgWrap(SVG.box, 'currentColor', 46, true)}</div>
     <h2>欢迎用 FanBox</h2>
     <p>vibe coding 的驾驶舱——找文件、跑 agent、看它改、随手改，都在一个窗口：</p>
@@ -3048,6 +3063,7 @@ function maybeShowGuide() {
     </ul>
     <button id="guide-ok">开始使用</button>
   </div>`;
+  // ==== /二开: win-agy ====
   document.body.appendChild(ov);
   $('#guide-ok').onclick = () => { localStorage.setItem('fb_guided', '1'); ov.remove(); };
 }
