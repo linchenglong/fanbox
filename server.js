@@ -799,10 +799,10 @@ async function liveClaudeSessionIds() {
   return ids;
 }
 
-// ==== 二开: cockpit —— 某个活会话跑在哪：FanBox 终端 id 或外部宿主（覆盖 Claude + Antigravity + Devin）====
+// ==== 二开: cockpit —— 某个活会话跑在哪：FanBox 终端 id 或外部宿主（覆盖 Claude + Antigravity + Devin + Codex）====
 // 点击已打开的 session 时前端要「切换到对应 tab」而不是再开一个。前端只认自己标记过的 tab，
-// 手动在 FanBox 终端里敲 claudex / agy / devin 起的会话没有标记——靠 ps eww 读进程环境里的
-// FANBOX_TERM_ID（pty:spawn 注入的）来配对；读不到 = 会话在 iTerm/Warp/Terminal 等外部宿主跑。
+// 手动在 FanBox 终端里敲 claudex / agy / devin / codex 起的会话没有标记——靠 ps eww 读进程环境里的
+// FANBOX_TERM_ID（pty:spawn 注入的）来配对；读不到 = 会话在 iTerm/Warp/Terminal/Codex 桌面 App 等外部宿主跑。
 async function sessionHost(sessId, agent = '') {
   if (!sessId) return { ok: true, open: false, termId: null };
   let pid = 0;
@@ -822,6 +822,9 @@ async function sessionHost(sessId, agent = '') {
   }
   if (!pid && (!agent || agent === 'devin')) {
     pid = (await liveDevinSessions(true)).get(sessId) || 0;
+  }
+  if (!pid && (!agent || agent === 'codex')) {
+    pid = (await liveCodexSessions(true)).get(sessId) || 0;
   }
   if (!pid) return { ok: true, open: false, termId: null };
   const readEnv = (p) => new Promise((resolve) => {
@@ -1269,6 +1272,223 @@ function decideDevinSessionStatus(row, activeWindowMs, now = Date.now()) {
   if ((row.lastRole === 'user' || row.lastRole === 'tool' || row.lastToolCnt > 0) && now - row.lastT < activeWindowMs) return 'running';
   return 'done';
 }
+
+// ==== 二开: cockpit —— OpenAI Codex CLI 会话索引、探活与四态判定 ====
+// 数据源：~/.codex/state_5.sqlite（SQLite WAL 权威索引，过滤子代理、无头 exec 与非当前生效 model_provider）
+// 探活：活着的 codex 进程（CLI --no-daemon 或桌面 App app-server）持有 ~/.codex/thread-writer-locks/<uuid>.lock 打开 fd
+// 状态：仅对活会话索引点查 ~/.codex/thread_history_1.sqlite 的末轮 thread_turns.status + rollout 尾部兜底（<10ms）
+const CODEX_HOME = path.join(HOME, '.codex');
+const CODEX_STATE_DB = path.join(CODEX_HOME, 'state_5.sqlite');
+const CODEX_HISTORY_DB = path.join(CODEX_HOME, 'thread_history_1.sqlite');
+const CODEX_CFG_FILE = path.join(CODEX_HOME, 'config.toml');
+const CODEX_MODELS_CACHE = path.join(CODEX_HOME, 'models_cache.json');
+let codexSessCache = { sig: '', rows: [] };
+let liveCodexCache = { at: 0, map: new Map() };
+let codexTurnCache = { sig: '', map: new Map() };
+
+async function readCodexConfig() {
+  let provider = 'openai', model = '', effort = '';
+  try {
+    const raw = await fsp.readFile(CODEX_CFG_FILE, 'utf8');
+    // 只读顶层配置（首个 [section] 之前），跳过注释行
+    const topLines = [];
+    for (const line of raw.split('\n')) {
+      const t = line.trim();
+      if (t.startsWith('[')) break;
+      if (!t || t.startsWith('#')) continue;
+      topLines.push(t);
+    }
+    const top = topLines.join('\n');
+    const mp = top.match(/^model_provider\s*=\s*"([^"]+)"/m);
+    if (mp && /^[a-zA-Z0-9._-]{1,64}$/.test(mp[1])) provider = mp[1];
+    const mm = top.match(/^model\s*=\s*"([^"]+)"/m);
+    if (mm) model = mm[1].trim();
+    const me = top.match(/^model_reasoning_effort\s*=\s*"([^"]+)"/m);
+    if (me) effort = me[1].trim();
+  } catch { /* 未配置则走官方默认 */ }
+  // config.toml 未显式写 model 且走官方 openai 时，从 models_cache.json 取 priority 最小的 list 模型作为默认模型
+  if (!model && provider === 'openai') {
+    try {
+      const j = JSON.parse(await fsp.readFile(CODEX_MODELS_CACHE, 'utf8'));
+      const list = Array.isArray(j && j.models) ? j.models.filter((m) => m && m.visibility === 'list' && m.slug) : [];
+      list.sort((a, b) => (Number(a.priority) || 999) - (Number(b.priority) || 999));
+      if (list.length) model = String(list[0].slug).trim();
+    } catch { /* */ }
+  }
+  return { provider, model, effort };
+}
+
+function cleanCodexTitle(r) {
+  const name = String(r.name || '').replace(/\s+/g, ' ').trim();
+  if (name) return name.slice(0, 160);
+  const raw = String(r.title || r.preview || r.first_user_message || '').trim();
+  if (!raw) return '';
+  // 跳过桌面 App 自动注入的 "# Files mentioned by the user:" 上下文头
+  const cleaned = raw.replace(/^#\s*Files mentioned by the user:[\s\S]*?(?:\n\n|\r\n\r\n)/i, '').trim() || raw;
+  return cleaned.replace(/\s+/g, ' ').trim().slice(0, 160);
+}
+
+function parseCodexThreadRows(raw) {
+  const rows = [];
+  for (const r of raw) {
+    const id = String(r.id || '').trim();
+    const cwd = String(r.cwd || '').replace(/\/+$/, '') || '';
+    if (!id || !cwd) continue;
+    const title = cleanCodexTitle(r);
+    const hasUser = Number(r.has_user_event) > 0;
+    if (!title && !hasUser) continue;
+    const ms = Number(r.updated_at_ms) || 0;
+    const sec = Number(r.updated_at) || Number(r.created_at) || 0;
+    const lastT = ms > 1e12 ? ms : (sec > 1e12 ? sec : sec * 1000);
+    rows.push({
+      id, cwd, title, lastT,
+      userMsgs: hasUser || title ? 1 : 0,
+      model: String(r.model || '').trim(),
+      reasoningEffort: String(r.reasoning_effort || '').trim(),
+      provider: String(r.model_provider || '').trim(),
+      source: String(r.source || '').trim(),
+      rolloutPath: String(r.rollout_path || '').trim(),
+    });
+  }
+  return rows;
+}
+
+function buildCodexSessionsSql(provider, extraWhere = '', tailClause = 'ORDER BY COALESCE(updated_at_ms, updated_at * 1000) DESC LIMIT 500') {
+  const provClause = provider ? ` AND model_provider = '${provider}'` : '';
+  return `SELECT id, cwd, source, model_provider, model, reasoning_effort, name,
+      substr(title, 1, 240) AS title, substr(preview, 1, 240) AS preview,
+      substr(first_user_message, 1, 240) AS first_user_message,
+      has_user_event, created_at, updated_at, updated_at_ms, rollout_path
+    FROM threads
+    WHERE archived = 0
+      AND attached_thread_parent_id IS NULL
+      AND COALESCE(thread_source, 'user') != 'subagent'
+      AND source NOT LIKE '{"subagent":%'
+      ${extraWhere || `AND source != 'exec'${provClause}`}
+    ${tailClause};`;
+}
+
+async function listCodexSessions(extraIds = []) {
+  const [dbSig, cCfg] = await Promise.all([sqliteDbSig(CODEX_STATE_DB), readCodexConfig()]);
+  if (!dbSig) return [];
+  const sig = `${dbSig}|${cCfg.provider}`;
+  let baseRows = codexSessCache.rows;
+  if (sig !== codexSessCache.sig) {
+    try {
+      const raw = await querySqliteJson(CODEX_STATE_DB, buildCodexSessionsSql(cCfg.provider));
+      baseRows = parseCodexThreadRows(raw);
+      codexSessCache = { sig, rows: baseRows };
+    } catch { return codexSessCache.rows; }
+  }
+  if (!extraIds || !extraIds.length) return baseRows;
+  // 保送当前正在运行的活会话（即使掉出 LIMIT 500 或跨 provider 也不丢）
+  const seen = new Set(baseRows.map((r) => r.id));
+  const missing = extraIds.filter((id) => typeof id === 'string' && !seen.has(id) && /^[0-9a-f-]{8,64}$/i.test(id));
+  if (!missing.length) return baseRows;
+  try {
+    const inList = missing.map((id) => `'${id}'`).join(',');
+    const extraRaw = await querySqliteJson(CODEX_STATE_DB, buildCodexSessionsSql('', `AND id IN (${inList})`, ''));
+    const extraRows = parseCodexThreadRows(extraRaw);
+    return extraRows.length ? [...baseRows, ...extraRows] : baseRows;
+  } catch { return baseRows; }
+}
+
+async function liveCodexSessions(force = false) {
+  if (!force && Date.now() - liveCodexCache.at < 5000) return liveCodexCache.map;
+  const pids = await new Promise((resolve) => {
+    execFile('pgrep', ['-a', '-x', 'codex'], { timeout: 2000 }, (err, out) => {
+      if (err && err.killed) { resolve(null); return; }
+      resolve(String(out || '').split('\n').map((s) => Number(s.trim())).filter(Boolean));
+    });
+  });
+  if (pids === null) return liveCodexCache.map;
+  const map = new Map();
+  if (pids.length) {
+    const out = await new Promise((resolve) => {
+      execFile('/usr/sbin/lsof', ['-nP', '-a', '-p', pids.join(','), '-F', 'pn'], { timeout: 3000, maxBuffer: 16 * 1024 * 1024 }, (err, stdout) => {
+        if (err && (err.killed || err.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER')) { resolve(null); return; }
+        resolve(String(stdout || ''));
+      });
+    });
+    if (out === null) return liveCodexCache.map;
+    let curPid = 0;
+    for (const line of out.split('\n')) {
+      if (line.startsWith('p')) curPid = Number(line.slice(1)) || 0;
+      else if (curPid && line.startsWith('n')) {
+        const m = line.match(/\/\.codex\/thread-writer-locks\/([0-9a-f-]{8,})\.lock$/i);
+        if (m) map.set(m[1], curPid);
+      }
+    }
+  }
+  liveCodexCache = { at: Date.now(), map };
+  return map;
+}
+
+async function codexLiveTurns(liveIds) {
+  const ids = (liveIds || []).filter((id) => typeof id === 'string' && /^[0-9a-f-]{8,64}$/i.test(id)).sort();
+  if (!ids.length) return new Map();
+  const dbSig = await sqliteDbSig(CODEX_HISTORY_DB);
+  if (!dbSig) return new Map();
+  const sig = `${dbSig}|${ids.join(',')}`;
+  if (sig === codexTurnCache.sig) return codexTurnCache.map;
+  const map = new Map();
+  try {
+    const inList = ids.map((id) => `'${id}'`).join(',');
+    const sql = `SELECT t.thread_id, t.status, t.started_at, t.completed_at
+      FROM thread_turns t
+      WHERE t.thread_id IN (${inList})
+        AND t.rollout_ordinal = (SELECT MAX(t2.rollout_ordinal) FROM thread_turns t2 WHERE t2.thread_id = t.thread_id);`;
+    const rows = await querySqliteJson(CODEX_HISTORY_DB, sql);
+    for (const r of rows) {
+      const sec = Number(r.started_at) || 0;
+      map.set(String(r.thread_id), {
+        status: String(r.status || ''),
+        startedAtMs: sec > 1e12 ? sec : sec * 1000,
+        completedAt: r.completed_at,
+      });
+    }
+    codexTurnCache = { sig, map };
+  } catch { return codexTurnCache.map; }
+  return map;
+}
+
+async function codexRolloutTailSignal(rolloutPath) {
+  if (!rolloutPath) return { mtimeMs: 0, signal: '' };
+  let st;
+  try { st = await fsp.stat(rolloutPath); } catch { return { mtimeMs: 0, signal: '' }; }
+  let signal = '';
+  try {
+    const fh = await fsp.open(rolloutPath, 'r');
+    try {
+      const readLen = Math.min(st.size, 8192);
+      const buf = Buffer.alloc(readLen);
+      await fh.read(buf, 0, readLen, st.size - readLen);
+      const lines = buf.toString('utf8').split('\n').reverse();
+      for (const l of lines) {
+        if (!l || l[0] !== '{') continue;
+        let o;
+        try { o = JSON.parse(l); } catch { continue; }
+        const pt = o.payload && o.payload.type;
+        const name = o.payload && o.payload.name;
+        if (o.type === 'event_msg' && (pt === 'task_complete' || pt === 'turn_aborted')) { signal = 'done'; break; }
+        if (name === 'request_user_input' || pt === 'request_user_input') { signal = 'waiting'; break; }
+        if (o.type === 'event_msg' && pt === 'task_started') { signal = 'running'; break; }
+        if (o.type === 'response_item' && (pt === 'function_call' || pt === 'custom_tool_call' || pt === 'reasoning')) { signal = 'running'; break; }
+      }
+    } finally { await fh.close(); }
+  } catch { /* */ }
+  return { mtimeMs: Math.round(st.mtimeMs), signal };
+}
+
+function decideCodexSessionStatus(row, turnInfo, tailSignal, activeWindowMs, now = Date.now()) {
+  if (tailSignal === 'waiting') return 'waiting';
+  if (turnInfo && turnInfo.status === 'inProgress' && now - Math.max(row.lastT, turnInfo.startedAtMs || 0) < Math.max(activeWindowMs, 600000)) {
+    return 'running';
+  }
+  if (tailSignal === 'running' && now - row.lastT < activeWindowMs) return 'running';
+  return 'done';
+}
+// ==== /二开: cockpit Codex ====
 
 async function parseCodexSession(fp, st) {
   const hit = projMemCache.get(fp);
@@ -3314,8 +3534,8 @@ async function agentProjects(force = false) {
     cur.agents.add(agent);
     map.set(cwd, cur);
   };
-  // ==== 二开: cockpit ==== 收驾驶舱三引擎项目（Claude Code + Antigravity + Devin），Codex 项目不进侧栏；
-  // Claude 会话逐文件按头部 cwd 归属（防汉字名目录撞车），Antigravity / Devin 从各自索引库归属
+  // ==== 二开: cockpit ==== 收驾驶舱四引擎项目（Claude Code + Antigravity + Devin + Codex）；
+  // Claude 会话逐文件按头部 cwd 归属（防汉字名目录撞车），Antigravity / Devin / Codex 从各自索引库归属
   await Promise.all([
     (async () => {
       try {
@@ -3349,6 +3569,12 @@ async function agentProjects(force = false) {
         if (r.lastT >= cutoff) add(r.cwd, r.lastT, 'devin');
       }
     })(),
+    (async () => {
+      const codexRows = await listCodexSessions();
+      for (const r of codexRows) {
+        if (r.lastT >= cutoff) add(r.cwd, r.lastT, 'codex');
+      }
+    })(),
   ]);
   // 按最近活跃排序，已被删除的项目目录剔掉
   const sorted = [...map.entries()].sort((a, b) => b[1].lastActive - a[1].lastActive);
@@ -3363,17 +3589,19 @@ async function agentProjects(force = false) {
   return data;
 }
 
-// ==== 二开: cockpit —— 项目 → Claude + Antigravity + Devin 混合 session 列表（侧栏驾驶舱数据源）====
-// 同一目录树下合并三家会话，按最后活跃降序混排，靠 agent 字段标识引擎。自定义名与命令模板存 config.json。
+// ==== 二开: cockpit —— 项目 → Claude + Antigravity + Devin + Codex 混合 session 列表（侧栏驾驶舱数据源）====
+// 同一目录树下合并四家会话，按最后活跃降序混排，靠 agent 字段标识引擎。自定义名与命令模板存 config.json。
 const SESS_RESUME_DEFAULT = 'claudex -r {id}';
 const SESS_NEW_DEFAULT = 'claudex';
 const SESS_AGY_RESUME_DEFAULT = 'agy --conversation {id}';
 const SESS_AGY_NEW_DEFAULT = 'agy';
 const SESS_DEVIN_RESUME_DEFAULT = 'devin -r {id}';
 const SESS_DEVIN_NEW_DEFAULT = 'devin';
+const SESS_CODEX_RESUME_DEFAULT = 'codex resume {id}';
+const SESS_CODEX_NEW_DEFAULT = 'codex';
 
 async function readDefaultAgentModels() {
-  let claudeDef = '', agyDef = '', devinDef = '';
+  let claudeDef = '', agyDef = '', devinDef = '', codexDef = '';
   await Promise.all([
     fsp.readFile(path.join(HOME, '.claude', 'settings.json'), 'utf8').then((txt) => {
       const j = JSON.parse(txt);
@@ -3387,17 +3615,20 @@ async function readDefaultAgentModels() {
       const j = JSON.parse(txt);
       devinDef = String((j && j.agent && j.agent.model) || (j && j.model) || '').trim();
     }).catch(() => {}),
+    readCodexConfig().then((c) => { codexDef = c.model || ''; }).catch(() => {}),
   ]);
-  return { claudeDef, agyDef, devinDef };
+  return { claudeDef, agyDef, devinDef, codexDef };
 }
 
 async function agentSessions() {
-  const [projData, cfg, liveIds, agyLiveMap, devinLiveMap, defModels] = await Promise.all([
-    agentProjects(), readConfig(), liveClaudeSessionIds(), liveAgySessions(), liveDevinSessions(), readDefaultAgentModels(),
+  const [projData, cfg, liveIds, agyLiveMap, devinLiveMap, codexLiveMap, defModels] = await Promise.all([
+    agentProjects(), readConfig(), liveClaudeSessionIds(), liveAgySessions(), liveDevinSessions(), liveCodexSessions(), readDefaultAgentModels(),
   ]);
-  const [agyRows, devinRows] = await Promise.all([
+  const [agyRows, devinRows, codexRows, codexTurnMap] = await Promise.all([
     listAgySummaries([...agyLiveMap.keys()]),
     listDevinSessions([...devinLiveMap.keys()]),
+    listCodexSessions([...codexLiveMap.keys()]),
+    codexLiveTurns([...codexLiveMap.keys()]),
   ]);
   // 截断时保送活会话：前 limit 条按最近活跃保留，排名超限但仍在运行的活会话一律追加不丢
   const takeWithLive = (arr, limit, isLive) => {
@@ -3430,6 +3661,12 @@ async function agentSessions() {
     if (!arr) { arr = []; devinByCwd.set(r.cwd, arr); }
     arr.push(r);
   }
+  const codexByCwd = new Map();
+  for (const r of codexRows) {
+    let arr = codexByCwd.get(r.cwd);
+    if (!arr) { arr = []; codexByCwd.set(r.cwd, arr); }
+    arr.push(r);
+  }
   const projList = [...(projData.projects || [])];
   const knownCwds = new Set(projList.map((p) => p.path));
   for (const r of agyRows) {
@@ -3440,6 +3677,12 @@ async function agentSessions() {
   }
   for (const r of devinRows) {
     if (devinLiveMap.has(r.id) && !knownCwds.has(r.cwd)) {
+      knownCwds.add(r.cwd);
+      projList.push({ path: r.cwd, name: path.basename(r.cwd) || r.cwd, lastActive: r.lastT || 0 });
+    }
+  }
+  for (const r of codexRows) {
+    if (codexLiveMap.has(r.id) && !knownCwds.has(r.cwd)) {
       knownCwds.add(r.cwd);
       projList.push({ path: r.cwd, name: path.basename(r.cwd) || r.cwd, lastActive: r.lastT || 0 });
     }
@@ -3503,6 +3746,26 @@ async function agentSessions() {
         open, status,
       });
     }
+    // ④ Codex CLI 会话
+    const codexList = takeWithLive(codexByCwd.get(pj.path) || [], 50, (r) => codexLiveMap.has(r.id));
+    await Promise.all(codexList.map(async (r) => {
+      try {
+        const open = codexLiveMap.has(r.id);
+        let lastT = r.lastT;
+        let status = null;
+        if (open) {
+          const tail = await codexRolloutTailSignal(r.rolloutPath);
+          if (tail.mtimeMs > lastT) lastT = tail.mtimeMs;
+          status = decideCodexSessionStatus({ ...r, lastT }, codexTurnMap.get(r.id), tail.signal, activeWindowMs, now);
+        }
+        const resumeModel = r.model && !isSameModel(r.model, defModels.codexDef) ? r.model : '';
+        sessions.push({
+          id: r.id, agent: 'codex', title: r.title, name: names[r.id] || '', model: r.model || '', resumeModel,
+          lastT, userMsgs: r.userMsgs,
+          open, status,
+        });
+      } catch { /* */ }
+    }));
     if (!sessions.length) return;
     sessions.sort((a, b) => b.lastT - a.lastT);
     const trimmed = takeWithLive(sessions, 50, (s) => s.open);
@@ -3517,6 +3780,8 @@ async function agentSessions() {
     agyNewCmd: cfg.agyNewCmd || SESS_AGY_NEW_DEFAULT,
     devinResumeCmd: cfg.devinResumeCmd || SESS_DEVIN_RESUME_DEFAULT,
     devinNewCmd: cfg.devinNewCmd || SESS_DEVIN_NEW_DEFAULT,
+    codexResumeCmd: cfg.codexResumeCmd || SESS_CODEX_RESUME_DEFAULT,
+    codexNewCmd: cfg.codexNewCmd || SESS_CODEX_NEW_DEFAULT,
     activeWindowMs,
     projects,
   };

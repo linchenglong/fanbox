@@ -311,11 +311,27 @@
   4. **可配开关与逃生口**：⚙ 设置面板新增默认开启的「复制清理空格与折行」（`localStorage` `fb_term_clean_copy`）；右键有选区时并列提供「复制原文」逃生项
 - **实测验证（2026-12-10 ~ 2026-12-11）**：① 初版经 CDP 9223 提取磁盘真实方法热注入在线 15 Tab 实例跑 23 项断言 + 补测全过（4,095 字原样本净化至 1,453 字，500 行压测 `6.6ms`）；② v1.10.1 在线复现 `t39` `r=339` `padEnd=177`/`166` 瞬态 100% 重现旧版断行、新版稳定拼回 `37.4 分钟降至 20.6 分钟）` 与 `（MoM +54.9%）`，全量扫描 15 Tab 额外召回 39 处真折行且 0 误拼（含全角 `3）`、用户手动短回车、严格溢出与表格回归 12/12 全过），并直接热补生效于运行中实例
 
+### 38. v1.11.0 OpenAI Codex CLI (`codex`) 四引擎驾驶舱接入
+
+- **配套 `~/bin/codex` 统一包装器（取代旧 `.zshrc` 桌面皮肤函数）**：移除 `~/.zshrc` 中指向 `codex-dream-skin` 的旧 `codex()`/`codex-cli()` 函数，新建 `~/bin/codex` 直指 `/Applications/ChatGPT.app/.../CodexCLI.app/Contents/MacOS/codex`：
+  - 交互会话（新建 / `resume` / `fork`）默认注入 `--no-daemon`（CLI 进程独立持有 `thread-writer-locks/<uuid>.lock`、退出秒释放，避免后台 `managed-daemon` 脱离 `FANBOX_TERM_ID` 且不撒锁造成假在线与桌面 App 死锁）、`--no-alt-screen`（内联模式保留原生 20k scrollback、划词复制与 `⌘F` 检索；设 `CODEX_FULLSCREEN=1` 可临时关闭）与 `--dangerously-bypass-approvals-and-sandbox`（免审批最高权限，与 `claudex`/`agy`/`devin` 拉齐）
+  - 非交互/管理子命令（`exec`/`review`/`doctor`/`mcp`/`app-server` 等，支持跳过前导 `-c` 选项识别）100% 原样透传；`agents` 子命令仅注入 `--no-daemon --no-alt-screen`
+- **四引擎同树混排、探活与四态对齐（`server.js`）**：
+  - `listCodexSessions` 读取 `~/.codex/state_5.sqlite`（WAL + 当前生效 `model_provider` 联合签名缓存），自动剔除子代理（`thread_source='subagent'`/`source LIKE '{"subagent":%'`/`attached_thread_parent_id IS NOT NULL`）、`gpt-worker` 无头审查任务（`source='exec'`）及非当前 `config.toml` 生效渠道的老会话（如已注释的 `sankuai`，切回时自动切换）；桌面 App 聊过的同渠道会话（`source='vscode'`）天然可直接在 FanBox 续聊
+  - `liveCodexSessions` 用 `pgrep -a -x codex` + `lsof`（16MB `maxBuffer`、超时保旧缓存）定向反查 `~/.codex/thread-writer-locks/<uuid>.lock → pid`，并接入 `sessionHost` 读 `FANBOX_TERM_ID` 实现本地 Tab 认领、点击切换与外部宿主（含 Codex 桌面 App）防双开
+  - `codexLiveTurns` + `codexRolloutTailSignal` 仅对活会话索引点查 400MB+ 的 `~/.codex/thread_history_1.sqlite`（`<10ms`）与 rollout 尾 8KB，判定 `waiting` / `running`（`inProgress` 10 分钟保护防僵尸） / `done`
+  - `readCodexConfig` / `readDefaultAgentModels` 解析 `config.toml` 顶层 `model`（未显式配置且走 `openai` 时从 `models_cache.json` `visibility='list'` 最小 `priority` 项推算默认模型 `gpt-6.2-sol`），默认模型走裸 `codex resume {id}`、非默认模型追加 `--model '<model>'`
+- **前端四引擎交互与隔离适配（`public/app.js` + `public/assets/agents/codex-badge.svg`）**：
+  - 不修改上游纯黑 `codex.svg`（防 merge 冲突），新增翡翠青绿渐变 `codex-badge.svg` 保证暗色蓝莓皮肤清晰可辨
+  - `SESS_AGENTS` / `sessUI` / `buildSessionResumeCmd` / 项目行 `＋` 四选一新建菜单 / `launchAgent` 全部接通 `codex`
+  - 暂沿用 `agy`/`devin` 同款 **1.42 舒展行高 + `.is-agy` 垫图柔暗** 并打标 `.is-codex`；`locateInputBox` 与 `cleanBufferRange` 补充支持 Codex `› ` 提示符（↑/↓ 边界、鼠标点击落光标、空框 placeholder 识别与复制防误拼无缝生效）；`bindAgyInlineScrollbackGuard` 显式排除 `codex` 与 `? for shortcuts` / `OpenAI Codex` 底栏防误触
+- **实测验证（2026-12-12）**：① 空转装置跑真实数据 + 真实 `~/bin/codex resume 01a2360e...` PTY 端到端联调：`readCodexConfig` / `readDefaultAgentModels` 四引擎齐备、`listCodexSessions` 精准收口 5 条当前 `openai` 会话（0 子代理 / 0 `exec` / 0 停用 `sankuai`）、5 项状态机断言全过、当前 FanBox `agy` 会话 `d1f0db36` 保持 `open: true, status: running`、活 PTY 探活精准命中 `pid` + `FANBOX_TERM_ID='t_codex_e2e'` 且退出即释放锁（0 残留 `managed-daemon`）；② 经 Electron CDP 9223 跑前端回归全过：`codex-badge.svg` 加载成功、`buildSessionResumeCmd`、离屏 xterm `locateInputBox`/`arrowBoundary`（空框 placeholder + 单/多行）、`bindAgyInlineScrollbackGuard`（已认领与裸 shell 均 `0` 误触发）、`applyAgentStyle` `1.42↔1.2` 与 `cleanBufferRange` `› ` 断行保护全部通过
+
 ## 已知限制
 
 - xterm canvas 渲染与 CoreText 存在先天字形差异，字重 500 追回约九成观感
 - `npm run dist` 需先改掉 package.json 里原作者的签名配置（`identity`/`notarize`/`appId`）
-- Codex/kimi/opencode 的会话不进侧栏（只做 Claude Code + Antigravity + Devin）
+- kimi/opencode 的会话不进侧栏（只做 Claude Code + Antigravity + Devin + Codex）
 - `projectMemory`（项目记忆页，上游代码）仍按目录名读会话，汉字撞车的目录里会混入别的项目的会话——二开只修了侧栏
 - `agy`（1.5.27）OSC 8 `0x9C` 截断导致屏幕多印出的半截重复文字在写出 PTY 前已由上游拼坏，FanBox 仅兜底点击打开与右键「复制路径」
 - 重启后定时任务一键重挂仅覆盖 `agy`（依赖运行期快照 + 顶部确认条人工点击触发、各会话消耗一次极短模型轮次调 `schedule`），Claude Code `/loop` 暂未纳入

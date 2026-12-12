@@ -2305,13 +2305,14 @@ function agoShort(ms) {
   if (m < 1440) return Math.round(m / 60) + ' 时';
   return Math.round(m / 1440) + ' 天';
 }
-// ==== 二开: cockpit —— Agent 项目 → Claude Code + Antigravity + Devin session 列表 ====
-// 侧栏在同一项目目录树下混排 Claude Code、Antigravity 与 Devin 会话（按最后活跃降序），靠官方小图标区分引擎。
+// ==== 二开: cockpit —— Agent 项目 → Claude Code + Antigravity + Devin + Codex session 列表 ====
+// 侧栏在同一项目目录树下混排 Claude Code、Antigravity、Devin 与 Codex 会话（按最后活跃降序），靠官方小图标区分引擎。
 // 点击 session：已开 tab → 切过去；没开 → 按会话所属引擎在项目目录新开 tab 自动续接（命令模板存 config.json）。
 const SESS_AGENTS = {
   claude: { label: 'Claude Code', short: 'Claude', icon: '/assets/agents/claude.svg' },
   agy: { label: 'Antigravity', short: 'Antigravity', icon: '/assets/agents/agy.svg' },
   devin: { label: 'Devin CLI', short: 'Devin', icon: '/assets/agents/devin.svg' },
+  codex: { label: 'Codex CLI', short: 'Codex', icon: '/assets/agents/codex-badge.svg' },
 };
 const sessAgentMeta = (agent) => SESS_AGENTS[agent] || SESS_AGENTS.claude;
 
@@ -2322,6 +2323,8 @@ const sessUI = {
   agyNewCmd: 'agy',
   devinResumeCmd: 'devin -r {id}',
   devinNewCmd: 'devin',
+  codexResumeCmd: 'codex resume {id}',
+  codexNewCmd: 'codex',
   projects: [],
   showAll: new Set(),    // 点过「还有 N 个」的项目
   expanded: new Set(),   // 手动展开了会话列表的项目（重启默认全部收起）
@@ -2335,7 +2338,7 @@ const sessDisplayName = (s) => s.name || s.title || '（无标题会话）';
 // 统一构建续接命令（侧栏点击续接 + 重启自动恢复共用同一出口）：
 // 若会话记录了上次使用的模型且模板未硬编码 --model，则单引号安全包裹追加 --model（防 zsh 将 [1m] 或括号当通配符/语法报错）
 function buildSessionResumeCmd(agent, sid, model) {
-  const tpl = agent === 'agy' ? sessUI.agyResumeCmd : (agent === 'devin' ? sessUI.devinResumeCmd : sessUI.resumeCmd);
+  const tpl = agent === 'agy' ? sessUI.agyResumeCmd : (agent === 'devin' ? sessUI.devinResumeCmd : (agent === 'codex' ? sessUI.codexResumeCmd : sessUI.resumeCmd));
   let cmd = tpl.replace('{id}', sid);
   if (model && !/(?:^|\s)--model(?:\s|=)/.test(cmd)) {
     cmd += ` --model '${String(model).replace(/'/g, `'\\''`)}'`;
@@ -2389,6 +2392,8 @@ async function loadAgentProjects() {
   sessUI.agyNewCmd = data.agyNewCmd || sessUI.agyNewCmd;
   sessUI.devinResumeCmd = data.devinResumeCmd || sessUI.devinResumeCmd;
   sessUI.devinNewCmd = data.devinNewCmd || sessUI.devinNewCmd;
+  sessUI.codexResumeCmd = data.codexResumeCmd || sessUI.codexResumeCmd;
+  sessUI.codexNewCmd = data.codexNewCmd || sessUI.codexNewCmd;
   sessUI.projects = data.projects || [];
   // 置顶的排到各自项目最前（组内仍按 lastT 降序——服务端已排好，stable sort 保序）
   sessUI.projects.forEach((p) => p.sessions.sort((a, b) => (sessUI.pinned.has(b.id) ? 1 : 0) - (sessUI.pinned.has(a.id) ? 1 : 0)));
@@ -2439,13 +2444,14 @@ function renderSessionNav() {
     const add = document.createElement('span');
     add.className = 'proj-add';
     add.textContent = '＋';
-    add.title = `在 ${pj.name} 新建会话（Claude Code / Antigravity / Devin）`;
+    add.title = `在 ${pj.name} 新建会话（Claude Code / Antigravity / Devin / Codex）`;
     add.onclick = (ev) => {
       ev.stopPropagation();
       popupMenu(ev, [
         { label: '新建 Claude Code 会话', fn: () => launchNewSession(pj.path, 'claude') },
         { label: '新建 Antigravity 会话', fn: () => launchNewSession(pj.path, 'agy') },
         { label: '新建 Devin 会话', fn: () => launchNewSession(pj.path, 'devin') },
+        { label: '新建 Codex 会话', fn: () => launchNewSession(pj.path, 'codex') },
       ]);
     };
     li.append(twirl, ico, label, when, add);
@@ -2604,7 +2610,7 @@ async function launchNewSession(projPath, agent = 'claude') {
   sess.sessionAgent = agent;
   sess.claudeProj = projPath;
   sess.sessSpawnT = Date.now();
-  const cmd = agent === 'agy' ? sessUI.agyNewCmd : (agent === 'devin' ? sessUI.devinNewCmd : sessUI.newCmd);
+  const cmd = agent === 'agy' ? sessUI.agyNewCmd : (agent === 'devin' ? sessUI.devinNewCmd : (agent === 'codex' ? sessUI.codexNewCmd : sessUI.newCmd));
   term.input(sess.id, cmd + '\r');
   sess.xterm.focus();
   term.renderTabs();
@@ -4355,7 +4361,7 @@ const term = {
     }
     // ==== 二开: cockpit ==== 顶栏一键启动按钮先判引擎再开 tab，使 agy / devin 第 0 帧即以 1.42 行高单次创建 WebGL
     const trimCmd = String(cmd || '').trim();
-    const quickAg = /^agy(\s|$)/.test(trimCmd) ? 'agy' : (/^devin(\s|$)/.test(trimCmd) ? 'devin' : (/^claude(x)?(\s|$)/.test(trimCmd) ? 'claude' : ''));
+    const quickAg = /^agy(\s|$)/.test(trimCmd) ? 'agy' : (/^devin(\s|$)/.test(trimCmd) ? 'devin' : (/^codex(\s|$)/.test(trimCmd) ? 'codex' : (/^claude(x)?(\s|$)/.test(trimCmd) ? 'claude' : '')));
     if (!sess) sess = await this.openInDir(state.cwd, quickAg); // 等 spawn 完，拿确切 session 写入
     if (sess && !sess.dead) {
       if (quickAg) { sess.sessionAgent = quickAg; sess.claudeProj = sess.cwd || sess.startDir || state.cwd; sess.sessSpawnT = Date.now(); this.renderTabs(); }
@@ -4743,9 +4749,9 @@ const term = {
   async newTab(cwdOverride, agentHint, groupId, opts) {
     const startDir = cwdOverride || state.cwd;
     const id = 't' + (++this.seq);
-    const isComfort = agentHint === 'agy' || agentHint === 'devin'; // ==== 二开: agy/devin 一步到位 1.42 行高，免二次建 WebGL ====
+    const isComfort = agentHint === 'agy' || agentHint === 'devin' || agentHint === 'codex'; // ==== 二开: agy/devin/codex 一步到位 1.42 行高，免二次建 WebGL ====
     const host = document.createElement('div');
-    host.className = 'xterm-instance' + (isComfort ? ' is-agy' : '') + (agentHint === 'devin' ? ' is-devin' : '');
+    host.className = 'xterm-instance' + (isComfort ? ' is-agy' : '') + (agentHint === 'devin' ? ' is-devin' : '') + (agentHint === 'codex' ? ' is-codex' : '');
     $('#xterm-host').appendChild(host);
     host.classList.add('show'); // 先可见再 open/fit：display:none 下 fit 量不出尺寸，PTY 会以 80 列出生
     const FitCtor = window.FitAddon ? (window.FitAddon.FitAddon || window.FitAddon) : null;
@@ -5390,7 +5396,7 @@ const term = {
     const maxY = buf.baseY + xterm.rows - 1;
     const rowText = (y) => { const l = buf.getLine(y); return l ? l.translateToString(true).replace(/\xa0/g, ' ') : ''; };
     const isBorder = (t) => { const s = t.trimStart(); return /^[─━╭╰┌└]/.test(s) && /[─━]{8,}/.test(s); };
-    const isHead = (t) => t === '❯' || t === '❭' || t === '>' || /^[❯❭>] /.test(t);
+    const isHead = (t) => t === '❯' || t === '❭' || t === '>' || t === '›' || /^[❯❭>›] /.test(t);
     let startY = curY;
     for (let guard = 0; startY >= buf.baseY && !isHead(rowText(startY)); startY--, guard++) {
       if (guard > 30) return null;
@@ -5668,10 +5674,10 @@ const term = {
       };
       const isAgyTarget = (texts) => {
         if (sess.sessionAgent === 'agy') return true;
-        if (sess.sessionAgent === 'claude' || sess.sessionAgent === 'devin') return false;
-        if (sess.host && sess.host.classList.contains('is-agy') && !sess.host.classList.contains('is-devin')) return true;
+        if (sess.sessionAgent === 'claude' || sess.sessionAgent === 'devin' || sess.sessionAgent === 'codex') return false;
+        if (sess.host && sess.host.classList.contains('is-agy') && !sess.host.classList.contains('is-devin') && !sess.host.classList.contains('is-codex')) return true;
         const tail = texts.slice(-3).join('\n');
-        if (/\[devin\]|bypass permissions/i.test(tail)) return false;
+        if (/\[devin\]|bypass permissions|\?\s*for shortcuts|OpenAI Codex/i.test(tail)) return false;
         return /Antigravity CLI|shift\+tab to cycle|Gemini\s+\d|·\s*(?:xhigh|high|medium|low)\b/i.test(tail);
       };
       const readVpTexts = (buf) => {
@@ -5942,7 +5948,7 @@ const term = {
     const RULE_RE = /^[─━═_*·•=-]{3,}$/;
     const LIST_START_RE = /^(?:[-•●○◦▪▫▸▹►*+] |\d+[.)、] |\d+）|[（(]\d+[）)]|[①-⑳] |\(?[a-zA-Z0-9]\)[ \t]|\[[ xX]\] )/;
     const BARE_BULLET_RE = /^(?:[-•●○◦▪▫*+]|\d+[.)、）])$/;
-    const BLOCK_START_RE = /^(?:[#>$❯❭] ?|… |● |○ |▸ |✓ |✗ |⚠ )/;
+    const BLOCK_START_RE = /^(?:[#>$❯❭›] ?|… |● |○ |▸ |✓ |✗ |⚠ )/;
     const CODE_START_RE = /^(?:def |class |function |async |const |let |var |import |from |export |return\b|if\s*\(|else\b|elif\b|for\s*\(|while\s*\(|switch\s*\(|case |try\b|catch\s*\(|except\b|finally\b|SELECT |FROM |WHERE |GROUP BY|ORDER BY|HAVING |JOIN |LEFT JOIN|INNER JOIN|CREATE |ALTER |INSERT |UPDATE |DELETE |\/\/|\/\*|\* |# |<!--|\}|\]|\)|"[^"]+"\s*:)/;
     const SENTENCE_END_RE = /[。！？：；][”’」』）)】"']?$/;
     const CJK_CHAR_RE = /[\u4e00-\u9fff]/;
@@ -7067,8 +7073,9 @@ ${m.cwd}` : '');
   applyAgentStyle(s, agentHint) {
     if (!s || !s.xterm || !s.host) return;
     const ag = agentHint || s.sessionAgent;
-    const isComfort = !s.dead && (ag === 'agy' || ag === 'devin');
+    const isComfort = !s.dead && (ag === 'agy' || ag === 'devin' || ag === 'codex');
     s.host.classList.toggle('is-devin', !s.dead && ag === 'devin');
+    s.host.classList.toggle('is-codex', !s.dead && ag === 'codex');
     if (!!s._agyStyled === isComfort) return; // 幂等：Claude Code / 裸 shell 首行即退，完全不碰 xterm 配置与图集
     s._agyStyled = isComfort;
     s.host.classList.toggle('is-agy', isComfort);
