@@ -32,6 +32,7 @@ $LogFile = Join-Path $FanBoxDir 'fanbox.log'
 $ErrLogFile = Join-Path $FanBoxDir 'fanbox.err.log'
 $Aumid = 'com.fanbox.agy'
 $ShortcutPath = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\FanBox.lnk'
+$DesktopShortcutPath = Join-Path ([Environment]::GetFolderPath('Desktop')) 'FanBox.lnk'
 $LocalBinDir = Join-Path $env:USERPROFILE '.local\bin'
 
 function Clear-PollutedEnv {
@@ -71,12 +72,14 @@ function Test-PortReady([int]$p, [string]$path = '/') {
     } catch { return $false }
 }
 
-function Ensure-StartMenuShortcut {
-    param([switch]$Quiet)
+function Ensure-Shortcuts {
+    param([switch]$Quiet, [switch]$IncludeDesktop)
     if (-not (Test-Path -LiteralPath $ElectronExe)) { return }
     $iconIco = Join-Path $RepoRoot 'build\icon.ico'
     $iconLoc = if (Test-Path -LiteralPath $iconIco) { $iconIco } else { $ElectronExe }
     $argsStr = if ($NoCdp) { '.' } else { '. --remote-debugging-port=9223' }
+    $targets = @($ShortcutPath)
+    if ($IncludeDesktop) { $targets += $DesktopShortcutPath }
     $csharp = @"
 using System;
 using System.Runtime.InteropServices;
@@ -169,18 +172,23 @@ public static class FanBoxShortcutHelper {
         if (-not ('FanBoxShortcutHelper' -as [type])) {
             Add-Type -TypeDefinition $csharp -Language CSharp -ErrorAction Stop
         }
-        [FanBoxShortcutHelper]::Create($ShortcutPath, $ElectronExe, $argsStr, $RepoRoot, $iconLoc, $Aumid)
-        if (-not $Quiet) { Write-Host "[OK] Start Menu shortcut created with AppUserModelId=$Aumid -> $ShortcutPath" }
+        foreach ($lnk in $targets) {
+            [FanBoxShortcutHelper]::Create($lnk, $ElectronExe, $argsStr, $RepoRoot, $iconLoc, $Aumid)
+            if (-not $Quiet) { Write-Host "[OK] Shortcut created (AUMID=$Aumid) -> $lnk" }
+        }
     } catch {
         try {
             $ws = New-Object -ComObject WScript.Shell
-            $sc = $ws.CreateShortcut($ShortcutPath)
-            $sc.TargetPath = $ElectronExe
-            $sc.Arguments = $argsStr
-            $sc.WorkingDirectory = $RepoRoot
-            $sc.Description = 'FanBox - Antigravity (agy) Cockpit'
-            $sc.Save()
-            if (-not $Quiet) { Write-Host "[WARN] Fallback shortcut created (without AUMID): $($_.Exception.Message)" }
+            foreach ($lnk in $targets) {
+                $sc = $ws.CreateShortcut($lnk)
+                $sc.TargetPath = $ElectronExe
+                $sc.Arguments = $argsStr
+                $sc.WorkingDirectory = $RepoRoot
+                if (Test-Path -LiteralPath $iconLoc) { $sc.IconLocation = "$iconLoc,0" }
+                $sc.Description = 'FanBox - Antigravity (agy) Cockpit'
+                $sc.Save()
+                if (-not $Quiet) { Write-Host "[WARN] Fallback shortcut created -> $lnk" }
+            }
         } catch {}
     }
 }
@@ -284,7 +292,7 @@ function Start-FanBox {
     Clear-PollutedEnv
 
     if (-not (Test-Path -LiteralPath $ShortcutPath)) {
-        Ensure-StartMenuShortcut -Quiet
+        Ensure-Shortcuts -Quiet
     }
 
     $rt = Read-RuntimeInfo
@@ -328,7 +336,7 @@ switch ($Action) {
         break
     }
     'shortcut' {
-        Ensure-StartMenuShortcut
+        Ensure-Shortcuts -IncludeDesktop
         break
     }
     'status' {

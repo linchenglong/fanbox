@@ -136,7 +136,9 @@ function probeHttpPort(port, reqPath = '/') {
 function createWindow() {
   const b = loadBounds();
   const isWin = process.platform === 'win32';
-  const iconPath = path.join(__dirname, '..', 'build', 'icon.png');
+  const iconIco = path.join(__dirname, '..', 'build', 'icon.ico');
+  const iconPng = path.join(__dirname, '..', 'build', 'icon.png');
+  const iconPath = (isWin && fs.existsSync(iconIco)) ? iconIco : iconPng;
   const winOpts = {
     width: b.width, height: b.height, x: b.x, y: b.y,
     minWidth: 920, minHeight: 600,
