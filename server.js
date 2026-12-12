@@ -3463,7 +3463,7 @@ async function claudeOfficialLimits() {
 
 // ---------- Agent 项目（最近被 coding agent 处理过的项目文件夹）----------
 // Claude Code：~/.claude/projects/<munge过的路径>/*.jsonl，目录名不可逆，但行里带 "cwd":"真实路径"
-// （二开：Codex 项目不收，侧栏只服务 Claude 会话）
+// （二开：收 Claude Code + Antigravity + Devin + Codex 四引擎项目）
 let agentProjCache = { at: 0, data: null };
 
 async function readCwdFromHead(file, bytes) {

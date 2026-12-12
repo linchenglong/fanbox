@@ -2544,7 +2544,7 @@ function togglePinSession(sessId) {
   refreshSessionOpenState();
 }
 
-// 点击 session：已有活 tab → 切换；否则在项目目录开 tab、按会话所属引擎（claude / agy）自动跑续接命令。
+// 点击 session：已有活 tab → 切换；否则在项目目录开 tab、按会话所属引擎（claude / agy / devin / codex）自动跑续接命令。
 // 不真的敲 `cd`——pty spawn 时 cwd 就是项目目录，效果等价且不脏 shell 历史。
 async function openSession(projPath, sessId, agent = 'claude', model = '') {
   if (!term.available()) { toast('内嵌终端不可用（网页版）——请用桌面 App 打开会话', true); return; }
@@ -2659,7 +2659,7 @@ function adoptLiveSessions() {
   syncSessTabTitles(); // 收养后 tab 标题跟上会话名
 }
 
-// ==== 二开: cockpit ==== 反向认领：手动敲 claudex / agy 或重启还原的 tab 没有 claudeSessionId 标记，
+// ==== 二开: cockpit ==== 反向认领：手动敲 claudex / agy / devin / codex 或重启还原的 tab 没有 claudeSessionId 标记，
 // 以及同 tab 内旧会话已退出/fork 后新起的活会话——统一用注册表/锁反查（/api/session-host 读 FANBOX_TERM_ID → tab id）
 // 原地接力补标记，不经 sessionAgent=null 中间态，避免无故拆装 WebGL 与抖动行高。
 async function adoptByHost() {
@@ -4359,7 +4359,7 @@ const term = {
       const cur = this.sessions.find((x) => x.id === this.active);
       if (cur && !cur.dead && await this.isPlainShell(cur)) sess = cur;
     }
-    // ==== 二开: cockpit ==== 顶栏一键启动按钮先判引擎再开 tab，使 agy / devin 第 0 帧即以 1.42 行高单次创建 WebGL
+    // ==== 二开: cockpit ==== 顶栏一键启动按钮先判引擎再开 tab，使 agy / devin / codex 第 0 帧即以 1.42 行高单次创建 WebGL
     const trimCmd = String(cmd || '').trim();
     const quickAg = /^agy(\s|$)/.test(trimCmd) ? 'agy' : (/^devin(\s|$)/.test(trimCmd) ? 'devin' : (/^codex(\s|$)/.test(trimCmd) ? 'codex' : (/^claude(x)?(\s|$)/.test(trimCmd) ? 'claude' : '')));
     if (!sess) sess = await this.openInDir(state.cwd, quickAg); // 等 spawn 完，拿确切 session 写入
@@ -4907,7 +4907,7 @@ const term = {
         if (e.type === 'keydown') term.input(sess.id, '\x1b\r');
         return false;
       }
-      // ==== 二开: 三引擎输入框 ↑/↓ 边界增强（Claude Code + Antigravity + Devin）==== 首/末行不在行首/行尾时先到行首/行尾，再按才翻历史
+      // ==== 二开: 四引擎输入框 ↑/↓ 边界增强（Claude Code + Antigravity + Devin + Codex）==== 首/末行不在行首/行尾时先到行首/行尾，再按才翻历史
       if (!cmd && !e.altKey && !e.shiftKey && !e.isComposing && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
         const seq = term.arrowBoundary(sess, xterm, e.key);
         if (seq) {
@@ -5385,8 +5385,8 @@ const term = {
       return t;
     } catch { return ''; }
   },
-  // ==== 二开: 三引擎输入框几何定位 + ↑/↓ 边界移动 + 鼠标点击落光标（Claude Code / Antigravity / Devin）====
-  // 三家 TUI 输入框同构：顶边框 `───` + 首行提示符（Claude `❯ ` / Devin `❭ ` / Agy `> `，正文均始于 col 2）
+  // ==== 二开: 四引擎输入框几何定位 + ↑/↓ 边界移动 + 鼠标点击落光标（Claude Code / Antigravity / Devin / Codex）====
+  // 四家 TUI 输入框同构：顶边框 `───` + 首行提示符（Claude `❯ ` / Devin `❭ ` / Agy `> ` / Codex `› `，正文均始于 col 2）
   // + 续行两空格缩进 + 底边框 `───`，且硬件光标 (cursorX, cursorY) 实时跟随真实输入点。
   // 顶底双边框夹持可 100% 排除 vim/less/裸 shell 以及无边框的 `> 1. Yes` 选项菜单。
   locateInputBox(sess, xterm) {
@@ -7065,7 +7065,7 @@ ${m.cwd}` : '');
   },
   // 换主题后 WebGL 图集里缓存的还是旧配色字形，且 CJK 宽字符偶发图集损坏（#37/#45）：清一次图集强制重栅格化。
   // try/catch 兜住 GPU 故障，别让单个 session 的渲染异常连累其它 session 或拖垮渲染进程（#35）。
-  // ==== 二开: agy / devin 专版舒适阅读排版（仅作用于 agy 与 devin 会话：行高 1.42 + 垫图柔暗；Claude Code 零触碰）====
+  // ==== 二开: agy / devin / codex 专版舒适阅读排版（仅作用于 agy / devin / codex 会话：行高 1.42 + 垫图柔暗；Claude Code 零触碰）====
   // 踩坑根因：① xterm WebGL 的 _handleOptionsChanged 在动态改 lineHeight 时漏调了 GlyphRenderer.setDimensions，
   // 只调 clearTextureAtlas 会拿旧 24px 顶点框切新 28px 图集导致整屏花屏乱码；② 若退回 DOM 渲染器，xterm 会给汉字强塞
   // letter-spacing:3.6px/标点 12.3px 导致打字松散怪异，且流式弯引号累加超宽会裁掉行尾汉字。
