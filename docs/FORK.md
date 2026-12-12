@@ -22,9 +22,9 @@
 ### 2. 侧栏 session 列表（200ac96, be451d9, 88251b0, f713e6f）
 
 - 「AGENT 项目」区块改为两级：项目行（右侧 session 数 + hover ＋ 开新会话）→ 会话列表（最后活跃降序，默认露 5 条可展开）；**启动/重启默认全部收起**（`sessUI.expanded` 仅记录本次会话手动点 `▸` 展开的项目）
-- 数据：`GET /api/agent-sessions`——初版复用上游 `agentProjects()` + `parseClaudeSession()` 聚合 Claude 会话（v1.4.0/v1.6.0 起扩为 Claude + Antigravity + Devin 三引擎同树混排，见第 13、19 节）
+- 数据：`GET /api/agent-sessions`——初版复用上游 `agentProjects()` + `parseClaudeSession()` 聚合 Claude 会话（v1.4.0/v1.6.0/v1.11.0 起扩为 Claude + Antigravity + Devin + Codex 四引擎同树混排，见第 13、19、38 节）
 - 点击 session：已开 tab → 切换；未开 → 项目目录新开 tab 自动跑对应引擎续接命令
-- 命令模板可配（`~/.fanbox/config.json`）：`sessionResumeCmd`/`sessionNewCmd`（Claude）、`agyResumeCmd`/`agyNewCmd`（Antigravity）、`devinResumeCmd`/`devinNewCmd`（Devin）
+- 命令模板可配（`~/.fanbox/config.json`）：`sessionResumeCmd`/`sessionNewCmd`（Claude）、`agyResumeCmd`/`agyNewCmd`（Antigravity）、`devinResumeCmd`/`devinNewCmd`（Devin）、`codexResumeCmd`/`codexNewCmd`（Codex）
 - ✎ 改名：`POST /api/session-name`，存 config `sessionNames`（超 300 条按插入序裁剪）
 - resume fork 收养：`claude --resume` 可能把续写落到新 session id 的 jsonl；`adoptLiveSessions()` 把 FanBox tab 的标签迁到新 id（防高亮丢失）
 
@@ -311,7 +311,7 @@
   4. **可配开关与逃生口**：⚙ 设置面板新增默认开启的「复制清理空格与折行」（`localStorage` `fb_term_clean_copy`）；右键有选区时并列提供「复制原文」逃生项
 - **实测验证（2026-12-10 ~ 2026-12-11）**：① 初版经 CDP 9223 提取磁盘真实方法热注入在线 15 Tab 实例跑 23 项断言 + 补测全过（4,095 字原样本净化至 1,453 字，500 行压测 `6.6ms`）；② v1.10.1 在线复现 `t39` `r=339` `padEnd=177`/`166` 瞬态 100% 重现旧版断行、新版稳定拼回 `37.4 分钟降至 20.6 分钟）` 与 `（MoM +54.9%）`，全量扫描 15 Tab 额外召回 39 处真折行且 0 误拼（含全角 `3）`、用户手动短回车、严格溢出与表格回归 12/12 全过），并直接热补生效于运行中实例
 
-### 38. v1.11.0 OpenAI Codex CLI (`codex`) 四引擎驾驶舱接入
+### 38. v1.11.0 OpenAI Codex CLI (`codex`) 四引擎驾驶舱接入（42d61ed）
 
 - **配套 `~/bin/codex` 统一包装器（取代旧 `.zshrc` 桌面皮肤函数）**：移除 `~/.zshrc` 中指向 `codex-dream-skin` 的旧 `codex()`/`codex-cli()` 函数，新建 `~/bin/codex` 直指 `/Applications/ChatGPT.app/.../CodexCLI.app/Contents/MacOS/codex`：
   - 交互会话（新建 / `resume` / `fork`）默认注入 `--no-daemon`（CLI 进程独立持有 `thread-writer-locks/<uuid>.lock`、退出秒释放，避免后台 `managed-daemon` 脱离 `FANBOX_TERM_ID` 且不撒锁造成假在线与桌面 App 死锁）、`--no-alt-screen`（内联模式保留原生 20k scrollback、划词复制与 `⌘F` 检索；设 `CODEX_FULLSCREEN=1` 可临时关闭）与 `--dangerously-bypass-approvals-and-sandbox`（免审批最高权限，与 `claudex`/`agy`/`devin` 拉齐）
