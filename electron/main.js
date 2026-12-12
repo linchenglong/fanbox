@@ -477,11 +477,48 @@ function buildMenu() {
       ...(isMac ? [] : [{ label: M('检查更新…', 'Check for Updates…'), click: () => checkUpdate({ manual: true }) }, { type: 'separator' }]),
       isMac ? { role: 'close' } : { role: 'quit' },
     ] },
+    // ==== 二开: input-box-editor —— 编辑菜单优先路由到终端输入区编辑器，非输入区原样回退原生 webContents ====
     { label: M('编辑', 'Edit'), submenu: [
-      { role: 'undo', label: M('撤销', 'Undo') }, { role: 'redo', label: M('重做', 'Redo') }, { type: 'separator' },
-      { role: 'cut', label: M('剪切', 'Cut') }, { role: 'copy', label: M('复制', 'Copy') }, { role: 'paste', label: M('粘贴', 'Paste') },
-      { role: 'selectAll', label: M('全选', 'Select All') },
+      {
+        label: M('撤销', 'Undo'), accelerator: 'CmdOrCtrl+Z',
+        click: (_item, w) => {
+          if (!w || w.isDestroyed()) return;
+          w.webContents.executeJavaScript('Boolean(window.__fbMenuEdit && window.__fbMenuEdit("undo"))')
+            .then((ok) => { if (!ok && !w.isDestroyed()) w.webContents.undo(); })
+            .catch(() => { if (!w.isDestroyed()) w.webContents.undo(); });
+        },
+      },
+      {
+        label: M('重做', 'Redo'), accelerator: isMac ? 'Shift+Cmd+Z' : 'Ctrl+Y',
+        click: (_item, w) => {
+          if (!w || w.isDestroyed()) return;
+          w.webContents.executeJavaScript('Boolean(window.__fbMenuEdit && window.__fbMenuEdit("redo"))')
+            .then((ok) => { if (!ok && !w.isDestroyed()) w.webContents.redo(); })
+            .catch(() => { if (!w.isDestroyed()) w.webContents.redo(); });
+        },
+      },
+      { type: 'separator' },
+      {
+        label: M('剪切', 'Cut'), accelerator: 'CmdOrCtrl+X',
+        click: (_item, w) => {
+          if (!w || w.isDestroyed()) return;
+          w.webContents.executeJavaScript('Boolean(window.__fbMenuEdit && window.__fbMenuEdit("cut"))')
+            .then((ok) => { if (!ok && !w.isDestroyed()) w.webContents.cut(); })
+            .catch(() => { if (!w.isDestroyed()) w.webContents.cut(); });
+        },
+      },
+      { role: 'copy', label: M('复制', 'Copy') }, { role: 'paste', label: M('粘贴', 'Paste') },
+      {
+        label: M('全选', 'Select All'), accelerator: 'CmdOrCtrl+A',
+        click: (_item, w) => {
+          if (!w || w.isDestroyed()) return;
+          w.webContents.executeJavaScript('Boolean(window.__fbMenuEdit && window.__fbMenuEdit("selectAll"))')
+            .then((ok) => { if (!ok && !w.isDestroyed()) w.webContents.selectAll(); })
+            .catch(() => { if (!w.isDestroyed()) w.webContents.selectAll(); });
+        },
+      },
     ] },
+    // ==== /二开: input-box-editor ====
     { label: M('视图', 'View'), submenu: [
       { role: 'reload', label: M('重新加载', 'Reload') }, { role: 'toggleDevTools', label: M('开发者工具', 'Developer Tools') },
       { type: 'separator' }, { role: 'resetZoom' }, { role: 'zoomIn' }, { role: 'zoomOut' },

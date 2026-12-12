@@ -327,6 +327,16 @@
   - 暂沿用 `agy`/`devin` 同款 **1.42 舒展行高 + `.is-agy` 垫图柔暗** 并打标 `.is-codex`；`locateInputBox` 与 `cleanBufferRange` 补充支持 Codex `› ` 提示符（↑/↓ 边界、鼠标点击落光标、空框 placeholder 识别与复制防误拼无缝生效）；`bindAgyInlineScrollbackGuard` 显式排除 `codex` 与 `? for shortcuts` / `OpenAI Codex` 底栏防误触
 - **实测验证（2026-12-12）**：① 空转装置跑真实数据 + 真实 `~/bin/codex resume 01a2360e...` PTY 端到端联调：`readCodexConfig` / `readDefaultAgentModels` 四引擎齐备、`listCodexSessions` 精准收口 5 条当前 `openai` 会话（0 子代理 / 0 `exec` / 0 停用 `sankuai`）、5 项状态机断言全过、当前 FanBox `agy` 会话 `d1f0db36` 保持 `open: true, status: running`、活 PTY 探活精准命中 `pid` + `FANBOX_TERM_ID='t_codex_e2e'` 且退出即释放锁（0 残留 `managed-daemon`）；② 经 Electron CDP 9223 跑前端回归全过：`codex-badge.svg` 加载成功、`buildSessionResumeCmd`、离屏 xterm `locateInputBox`/`arrowBoundary`（空框 placeholder + 单/多行）、`bindAgyInlineScrollbackGuard`（已认领与裸 shell 均 `0` 误触发）、`applyAgentStyle` `1.42↔1.2` 与 `cleanBufferRange` `› ` 断行保护全部通过
 
+### 39. v1.12.0 终端输入区 txt 级编辑体验（全选 / 选区删改 / 剪切 / 粘贴替换 / 撤销重做）（de94215）
+
+- **需求背景**：在终端四引擎输入区（Claude Code `❯` / Antigravity `>` / Devin `❭` / Codex `›`）撰写提示词时，原生终端不支持文本编辑器习惯的「选中按删除、选中直接打字/粘贴替换、`⌘A` 全选输入区、`⌘X` 剪切、`⌘Z`/`⌘⇧Z` 撤销重做」，且 `onSelectionChange` 划词即复制会覆盖系统剪贴板导致无法「外部复制 → 选中输入框 → `⌘V` 替换」
+- **前后端改动（`public/app.js` + `electron/main.js`）**：
+  1. **输入区精准选区与剪贴板保护（`getInputSelection` / `selectInputAll` / `onSelectionChange`）**：严格限定 `locateInputBox` 框内 `[startY..endY, col 2..eol]`（顺手修复 `locateInputBox` 对 Codex 空续行单空格 `" "` 识别断链），绝不干扰上方 AI 历史输出；`⌘A` 仅全选输入区文字（空框时亦拦截防浏览器整页变蓝）；输入区划选与 `⌘A` 全选跳过自动复制保护剪贴板，`⌘C` / `⌘X` / 右键菜单继续同口径写入纯文本（无提示符与缩进壳）
+  2. **相对行号 + `onWriteParsed` 逐行闭环删改与串行排队（`_moveInputCursorTo` / `_deleteInputBackTo` / `runInputEdit` / `_writeInputTextRaw`）**：用相对偏移 `relRow = y - box.startY` 免疫满屏贴底输入框收缩时行号下移漂移，逐行清至行首后单发 `\x7f` 跨行再读真实落点列，彻底消除软折行与硬换行差 1 格风险；异步删改期间后续键入暂存 `bufferedKeys` 完成后顺序补发防丢字；支持英文、数字、豆包中文标点、中文 IME（`compositionstart` 捕获期冻结选区、`compositionend` 取消保留/上屏替换）及 `⌘V`/右键/菜单粘贴（含图片路径）直接替换选区；多行还原按行分片 + `\x1b\r` 防触发 `[Pasted text]` 折叠；选区态下 `←`/`→` 落至选区首尾、`Esc` 清选区
+  3. **每 Tab 独立 Undo/Redo 快照栈（`captureInputUndo` / `undoInput` / `redoInput`）**：结构化编辑前与日常输入停顿 700ms/切换删改/换行自动记录快照（上限 50 步，裸回车提交清空本轮栈）；`⌘Z` / `⌘⇧Z` 进入串行编辑队列避免连按竞态，清空后还原目标快照
+  4. **Electron 原生 Edit 菜单桥接（`electron/main.js` `buildMenu` + `window.__fbMenuEdit`）**：`撤销`/`重做`/`剪切`/`全选` 优先询问渲染进程 `dispatchMenuEdit`（40ms 防双触发），仅在焦点位于终端输入区时接管，焦点在右侧预览/Monaco/搜索框/`⌘K`/弹窗时原样回退原生 `webContents`
+- **实测验证（2026-12-12）**：① Electron CDP 9223 离屏全真 TUI 模拟器 `11/11` 全过（单行中英文删改、AI 输出隔离与自动复制保留、`⌘A` 不污染剪贴板 + 3 行清空、快打排队零丢字、IME 取消保留与上屏替换、多行粘贴替换、跨行剪切、贴底 4 行行号漂移+软硬折行混排局部删、零间隔连按两次 `⌘Z` 与 `⌘⇧Z`、选区 `←`/`→`/`Esc`、空框与裸 shell 隔离）；② 经 `node-pty` 驱动真实 `~/bin/codex` 与 `~/bin/agy` 进程完成两行输入 → 选中 `红色` 替换 `蓝色` → `⌘A` 清空 → `⌘Z`×2 → `⌘⇧Z` 全闭环实测 100% 通过（并在真 Codex 实测中提前发现并根治空续行单空格 `" "` 断链）
+
 ## 已知限制
 
 - xterm canvas 渲染与 CoreText 存在先天字形差异，字重 500 追回约九成观感

@@ -4323,22 +4323,36 @@ const term = {
   // 走主进程把位图落盘成临时 png，再把路径插进去，终端里的 agent 就能读到那张图了。
   async pasteInto(xterm) {
     this.pastedAt = Date.now(); // 同步打点：⌘V 还会顺着系统「编辑>粘贴」再触发一次 paste 事件，让那边认出是同一次
+    // ==== 二开: input-box-editor —— 粘贴前捕获输入区选区，支持选区替换与 ⌘Z 撤销 ====
+    const targetSess = this.sessions.find((x) => x.xterm === xterm) || this.sessions.find((x) => x.id === this.active);
+    const replaceSel = (targetSess && !targetSess.dead) ? this.getInputSelection(targetSess, xterm) : null;
+    const pasteTextInto = (txt) => {
+      if (!txt) return;
+      if (targetSess && !targetSess.dead) {
+        if (replaceSel) { this.replaceInputSelection(targetSess, replaceSel, txt, true); return; }
+        this.captureInputUndo(targetSess, 'paste');
+      }
+      xterm.paste(txt);
+    };
+    // ==== /二开: input-box-editor ====
     const bridge = window.fanboxClipboard && window.fanboxClipboard.readForPaste;
     if (!bridge) { // 浏览器版没有主进程桥，退回纯文字
-      try { const t = await navigator.clipboard.readText(); if (t) xterm.paste(t); } catch { /* 无权限时走 Electron 菜单兜底 */ }
+      try { const t = await navigator.clipboard.readText(); if (t) pasteTextInto(t); } catch { /* 无权限时走 Electron 菜单兜底 */ }
       return;
     }
     const r = await bridge().catch(() => null);
     if (!r) return;
-    if (r.kind === 'text') { xterm.paste(r.text); return; }
+    if (r.kind === 'text') { pasteTextInto(r.text); return; }
     if (r.kind === 'image' || r.kind === 'file') {
       // ==== 二开: 图片粘贴贴近 Warp 的 [image] 观感 ====
       // 落盘路径已由主进程桥准备好；喂给 claude 的是「路径整行」——交互式 TUI 看到路径会调 Read 读图。
       // 回显带 [image] 前缀让用户一眼知道这是张图、不是误粘的文字路径（claude TUI 里 [image N] 是 Warp 私有协议，
       // 真·claude CLI 复刻不了，这里取观感、用 claude 认的路径引用）
-      const s = this.sessions.find((x) => x.id === this.active);
+      const s = targetSess || this.sessions.find((x) => x.id === this.active);
       if (s && !s.dead) {
-        this.input(s.id, (r.kind === 'image' ? '[image] ' : '') + r.path + ' ');
+        const refText = (r.kind === 'image' ? '[image] ' : '') + r.path + ' ';
+        if (replaceSel) this.replaceInputSelection(s, replaceSel, refText, true);
+        else { this.captureInputUndo(s, 'paste'); this.input(s.id, refText); }
         s.xterm.focus();
         toast(r.kind === 'image' ? '图片已存盘，路径已喂给 agent' : '文件路径已插入终端');
       } else {
@@ -4835,7 +4849,9 @@ const term = {
     else sess.cwd = r.cwd || startDir; // 末尾 renderTabs 统一带上 cwd 重画
     xterm.onData((d) => {
       if (sess.dead) { if (d === '\r' || d === '\n') this.respawn(sess); return; } // 进程退出后回车真重开
-      this.input(id, d);
+      // ==== 二开: input-box-editor —— 统一经输入区编辑器入口处理选区替换、异步排队与撤销节拍 ====
+      this.handleTerminalInputData(sess, d);
+      // ==== /二开: input-box-editor ====
     });
     xterm.onResize(({ cols, rows }) => { sess.lastInput = Date.now(); sess._outSeq = (sess._outSeq || 0) + 1; window.fanboxPty.resize(id, cols, rows); }); // resize 引发的 TUI 重绘不算 agent 干活
     window.fanboxPty.resize(id, xterm.cols, xterm.rows); // spawn 等待期间 fit 过的 resize 事件无人监听会丢：补发一次对齐 PTY
@@ -4849,22 +4865,32 @@ const term = {
       punct = null;
       ev.stopPropagation(); // xterm 自己的 input 处理在 keydown 未抬起时本就不收，这里接手，免得两边都发
       try { ev.target.value = ''; } catch { /* */ }
-      this.input(id, ev.data);
+      this.handleTerminalInputData(sess, ev.data);
     }, true);
     // 自定义键盘处理：⌘C 有选中文本则复制，否则发 SIGINT；⌘V 粘贴；⌘+/⌘-/⌘0 字体缩放
     xterm.attachCustomKeyEventHandler((e) => {
+      // ==== 二开: input-box-editor —— 输入区 ⌘A/⌘X/⌘Z/⌘⇧Z、选区删改与方向键/Esc 归位 ====
+      const inEditRes = this.handleInputEditorKey(sess, xterm, e);
+      if (inEditRes === false) return false;
+      // ==== /二开: input-box-editor ====
       if (e.type === 'keydown') {
         punct = null;
-        if (!e.metaKey && !e.ctrlKey && !e.altKey && !e.isComposing && e.keyCode !== 229 && e.key.length === 1 && /[^\p{L}\p{N}\s]/u.test(e.key)) { punct = e.key; return false; }
+        if (!e.metaKey && !e.ctrlKey && !e.altKey && !e.isComposing && e.keyCode !== 229 && e.key.length === 1 && /[^\p{L}\p{N}\s]/u.test(e.key)) {
+          const sel = this.getInputSelection(sess, xterm);
+          if (sel) this.ensureInputEditState(sess).pendingReplaceSel = sel;
+          punct = e.key;
+          return false;
+        }
       } else if (e.type === 'keypress') punct = null;
-      else if (e.type === 'keyup' && punct) { const k = punct; punct = null; this.input(id, k); }
+      else if (e.type === 'keyup' && punct) { const k = punct; punct = null; this.handleTerminalInputData(sess, k); }
       const cmd = e.metaKey || e.ctrlKey;
       if (cmd && (e.key === 'c' || e.key === 'C')) {
         if (xterm.hasSelection()) {
           // 有选中 → 复制到剪贴板，不发给 PTY
           try {
-            // ==== 二开: 终端复制净化 ====
-            const sel = term.getCleanedSelection(sess, xterm);
+            // ==== 二开: 终端复制净化（输入区走同口径无提示符纯文本）====
+            const inSel = term.getInputSelection(sess, xterm);
+            const sel = inSel ? inSel.text : term.getCleanedSelection(sess, xterm);
             // ==== 二开 end ====
             navigator.clipboard.writeText(sel);
             xterm.clearSelection();
@@ -4933,6 +4959,7 @@ const term = {
 
     // ==== 二开: 点击终端输入框任意位置移动光标（覆盖 Claude Code / Antigravity / Devin）====
     this.bindInputClick(sess);
+    this.bindInputBoxEditor(sess);
     this.bindDevinMouseGuard(sess);
     this.bindCursorImeGuard(sess);
     this.bindAgyInlineScrollbackGuard(sess);
@@ -4942,10 +4969,14 @@ const term = {
       e.preventDefault();
       const hasSel = xterm.hasSelection();
       const items = [];
-      // ==== 二开: 终端复制净化（右键默认走清理，同时提供「复制原文」逃生口）====
+      // ==== 二开: 终端复制净化 + 输入区剪切（右键默认走清理，同时提供「复制原文」逃生口）====
+      const inSel = hasSel ? term.getInputSelection(sess, xterm) : null;
+      if (inSel) {
+        items.push({ label: '剪切', fn: () => { term.cutInputSelection(sess, inSel); } });
+      }
       if (hasSel) {
         items.push({ label: '复制', fn: () => {
-          try { navigator.clipboard.writeText(term.getCleanedSelection(sess, xterm)); xterm.clearSelection(); } catch {}
+          try { navigator.clipboard.writeText(inSel ? inSel.text : term.getCleanedSelection(sess, xterm)); xterm.clearSelection(); } catch {}
         }});
         if (term.cleanCopyEnabled()) items.push({ label: '复制原文', fn: () => {
           try { navigator.clipboard.writeText(xterm.getSelection()); xterm.clearSelection(); } catch {}
@@ -4971,16 +5002,34 @@ const term = {
     // 走系统「编辑 > 粘贴」菜单的那条路：图片会以 File 形式落在 clipboardData 上，
     // xterm 只认文字会当没粘。这里截下来落盘换路径，和 ⌘V 一个口径。
     host.addEventListener('paste', (ev) => {
+      if (Date.now() - (term.pastedAt || 0) < 800) return; // ⌘V 那条路已经插过了，别插第二遍
       const files = ev.clipboardData ? [...(ev.clipboardData.files || [])] : [];
       const img = files.find((f) => f.type.startsWith('image/'));
-      if (!img || !window.fanboxDrop) return; // 纯文字粘贴交给 xterm 自己处理
+      const inSel = term.getInputSelection(sess, xterm);
+      if (!img || !window.fanboxDrop) {
+        // ==== 二开: input-box-editor —— 系统菜单「编辑 > 粘贴」同样支持输入区选区替换与 ⌘Z 撤销 ====
+        const txt = ev.clipboardData ? ev.clipboardData.getData('text/plain') : '';
+        if (txt && inSel) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          term.replaceInputSelection(sess, inSel, txt, true);
+        } else if (txt && term.locateInputBox(sess, xterm)) {
+          term.captureInputUndo(sess, 'paste');
+        }
+        return;
+      }
       ev.preventDefault();
       ev.stopPropagation(); // 别让 xterm 拿这个事件去粘一段空文本
-      if (Date.now() - (term.pastedAt || 0) < 800) return; // ⌘V 那条路已经插过了，别插第二遍
       const ext = (img.type.split('/')[1] || 'png').replace('jpeg', 'jpg');
       img.arrayBuffer()
         .then((buf) => window.fanboxDrop.saveTemp(`粘贴图片-${fmtStamp()}.${ext}`, buf))
-        .then((r) => { if (r && r.ok) { term.insertPath(r.path); toast('剪贴板图片已存成文件，路径已插入终端'); } })
+        .then((r) => {
+          if (r && r.ok) {
+            if (inSel) term.replaceInputSelection(sess, inSel, '[image] ' + r.path + ' ', true);
+            else { term.captureInputUndo(sess, 'paste'); term.insertPath(r.path); }
+            toast('剪贴板图片已存成文件，路径已插入终端');
+          }
+        })
         .catch(() => toast('剪贴板图片存盘失败', true));
     }, true);
 
@@ -4988,17 +5037,19 @@ const term = {
     host.addEventListener('copy', (ev) => {
       if (!xterm.hasSelection() || !ev.clipboardData || !term.cleanCopyEnabled()) return;
       try {
-        ev.clipboardData.setData('text/plain', term.getCleanedSelection(sess, xterm));
+        const inSel = term.getInputSelection(sess, xterm);
+        ev.clipboardData.setData('text/plain', inSel ? inSel.text : term.getCleanedSelection(sess, xterm));
         ev.preventDefault();
         ev.stopPropagation();
       } catch { /* 静默降级走 xterm 原生复制 */ }
     }, true);
     // ==== 二开 end ====
 
-    // 选中即复制（iTerm2 默认行为）
+    // 选中即复制（iTerm2 默认行为）；==== 二开: 输入区划选/⌘A 全选不覆盖剪贴板，保证外部复制→选中输入框→⌘V 替换不被顶掉 ====
     xterm.onSelectionChange(() => {
       if (this._suppressAutoCopy) return; // ==== 二开: 搜索跳转高亮选区不覆盖系统剪贴板 ====
       if (xterm.hasSelection()) {
+        if (this.getInputSelection(sess, xterm)) return;
         // ==== 二开: 终端复制净化 ====
         try { navigator.clipboard.writeText(term.getCleanedSelection(sess, xterm)); } catch { /* 静默失败，用户仍可右键/菜单复制 */ }
         // ==== 二开 end ====
@@ -5401,14 +5452,14 @@ const term = {
     for (let guard = 0; startY >= buf.baseY && !isHead(rowText(startY)); startY--, guard++) {
       if (guard > 30) return null;
       const t = rowText(startY);
-      if (isBorder(t) || (t !== '' && !t.startsWith('  '))) return null;
+      if (isBorder(t) || (t.trim() !== '' && !t.startsWith('  '))) return null;
     }
     if (startY < buf.baseY || startY === 0 || !isBorder(rowText(startY - 1))) return null;
     let endY = curY;
     for (let guard = 0; endY <= maxY && !isBorder(rowText(endY + 1)); endY++, guard++) {
       if (guard > 30) return null;
       const nt = rowText(endY + 1);
-      if (nt !== '' && !nt.startsWith('  ')) return null;
+      if (nt.trim() !== '' && !nt.startsWith('  ')) return null;
     }
     if (endY > maxY || !isBorder(rowText(endY + 1))) return null;
     // 空输入框时 Devin/Claude 常在 col>=2 渲染暗灰 Placeholder（如 "Ask Devin..."，isFgDefault()=false 或 isDim()=true）
@@ -5526,6 +5577,578 @@ const term = {
       this.input(sess.id, vSeq);
     }, true);
   },
+  // ==== 二开: input-box-editor —— 终端输入区 txt 级编辑体验（⌘A 全选 / 选中删改 / ⌘X 剪切 / ⌘V 替换 / ⌘Z 撤销 / ⌘⇧Z 重做）====
+  // 核心机制：
+  // 1. 以 locateInputBox(sess, xterm) 精准框定四引擎输入区 [startY..endY, col 2..eol]，输入区外选区（AI 历史输出）零干扰；
+  // 2. 用相对行号 relRow = y - box.startY + onWriteParsed 逐行闭环删除，免疫贴底输入框行号漂移与软折行/硬换行差异；
+  // 3. 维护每 Tab 独立 Undo/Redo 快照栈与输入缓冲队列，支持英文/标点/IME 中文上屏/粘贴无缝替换，并由 electron/main.js 菜单桥统一路由。
+  ensureInputEditState(sess) {
+    if (!sess._inEdit) {
+      sess._inEdit = {
+        busy: false,
+        queue: [],
+        bufferedKeys: '',
+        internalSending: false,
+        undo: [],
+        redo: [],
+        lastOpType: '',
+        lastTypeAt: 0,
+        pendingReplaceSel: null,
+        imeReplaceSel: null,
+        imeExpireTimer: null,
+        lastMenuAct: '',
+        lastMenuAt: 0,
+      };
+    }
+    return sess._inEdit;
+  },
+  bindInputBoxEditor(sess) {
+    if (!sess || !sess.host || sess._inputBoxEditorBound) return;
+    sess._inputBoxEditorBound = true;
+    const ed = this.ensureInputEditState(sess);
+    // 中文输入法（IME）直接打字替换当前选区：compositionstart 冻结选区快照，compositionend 有字则经 onData 替换，取消则保留原内容
+    sess.host.addEventListener('compositionstart', () => {
+      if (sess.dead || !sess.xterm) return;
+      const sel = this.getInputSelection(sess, sess.xterm);
+      if (sel) {
+        ed.imeReplaceSel = sel;
+        if (ed.imeExpireTimer) { clearTimeout(ed.imeExpireTimer); ed.imeExpireTimer = null; }
+      }
+    }, true);
+    sess.host.addEventListener('compositionend', (ev) => {
+      if (!ed.imeReplaceSel) return;
+      if (!ev || !ev.data) {
+        ed.imeReplaceSel = null;
+        return;
+      }
+      // 正常情况下 xterm 在同 tick 触发 onData(ev.data) 消费 imeReplaceSel；加 250ms 过期清理防残留
+      if (ed.imeExpireTimer) clearTimeout(ed.imeExpireTimer);
+      ed.imeExpireTimer = setTimeout(() => { ed.imeReplaceSel = null; ed.imeExpireTimer = null; }, 250);
+    }, true);
+    sess.host.addEventListener('mousedown', () => {
+      ed.pendingReplaceSel = null;
+    }, true);
+  },
+  _inputCellCount(xterm, y, fromCol, toCol) {
+    const ln = xterm && xterm.buffer && xterm.buffer.active && xterm.buffer.active.getLine(y);
+    if (!ln || toCol <= fromCol) return 0;
+    let steps = 0;
+    for (let x = fromCol; x < toCol;) {
+      const c = ln.getCell(x);
+      if (c && c.getWidth() === 0) { x++; continue; }
+      steps++;
+      x += Math.max(1, (c && c.getWidth()) || 1);
+    }
+    return steps;
+  },
+  _inputLineSlice(xterm, y, fromCol, toCol) {
+    const ln = xterm && xterm.buffer && xterm.buffer.active && xterm.buffer.active.getLine(y);
+    if (!ln || toCol <= fromCol) return '';
+    let out = '';
+    for (let x = fromCol; x < toCol;) {
+      const c = ln.getCell(x);
+      if (!c || c.getWidth() === 0) { x++; continue; }
+      const ch = (c.getChars() || ' ').replace(/\xa0/g, ' ');
+      out += ch;
+      x += Math.max(1, c.getWidth() || 1);
+    }
+    return out;
+  },
+  _inputFirstTokWidth(xterm, y, fromCol, eolCol) {
+    const ln = xterm && xterm.buffer && xterm.buffer.active && xterm.buffer.active.getLine(y);
+    if (!ln || fromCol >= eolCol) return 0;
+    let w = 0, seen = false;
+    for (let x = fromCol; x < eolCol;) {
+      const c = ln.getCell(x);
+      if (!c || c.getWidth() === 0) { x++; continue; }
+      const ch = (c.getChars() || ' ').replace(/\xa0/g, ' ');
+      const cw = Math.max(1, c.getWidth() || 1);
+      if (ch === ' ' || ch === '\t') { if (seen) break; x += cw; continue; }
+      seen = true;
+      w += cw;
+      if (cw >= 2 || /[\u4e00-\u9fff]/.test(ch)) break;
+      x += cw;
+    }
+    return w;
+  },
+  readInputRangeText(xterm, box, startY, startCol, endY, endCol) {
+    if (!xterm || !box || startY > endY) return '';
+    const cols = xterm.cols || 80;
+    const wrapEdge = Math.max(10, cols - 2);
+    let out = '';
+    for (let y = startY; y <= endY; y++) {
+      const eolY = box.eol(y);
+      const c0 = y === startY ? Math.max(2, startCol) : 2;
+      const c1 = y === endY ? Math.min(eolY, endCol) : eolY;
+      const seg = this._inputLineSlice(xterm, y, c0, c1);
+      if (y === startY) {
+        out = seg;
+      } else {
+        const prevEol = box.eol(y - 1);
+        const nextTokW = this._inputFirstTokWidth(xterm, y, 2, eolY);
+        const softWrap = prevEol > 2 && eolY > 2 && nextTokW > 0 && (prevEol + nextTokW >= wrapEdge);
+        out += (softWrap ? '' : '\n') + seg;
+      }
+    }
+    return out;
+  },
+  readInputBoxText(xterm, box) {
+    if (!xterm || !box) return '';
+    if (box.isPlaceholder(box.startY)) return '';
+    const endEol = box.eol(box.endY);
+    if (box.startY === box.endY && endEol <= 2) return '';
+    return this.readInputRangeText(xterm, box, box.startY, 2, box.endY, endEol);
+  },
+  getInputSelection(sess, xterm) {
+    if (!sess || sess.dead || !xterm || !xterm.hasSelection || !xterm.hasSelection()) return null;
+    const pos = xterm.getSelectionPosition && xterm.getSelectionPosition();
+    if (!pos || !pos.start || !pos.end) return null;
+    const box = this.locateInputBox(sess, xterm);
+    if (!box || box.isPlaceholder(box.startY)) return null;
+    let s = pos.start, e = pos.end;
+    if (s.y > e.y || (s.y === e.y && s.x > e.x)) { const t = s; s = e; e = t; }
+    // 严格限定在输入区行范围内，绝不碰上方 AI 输出或边框外内容
+    if (s.y < box.startY || e.y > box.endY) return null;
+    const alignCol = (y, col, biasRight) => {
+      const ln = xterm.buffer.active.getLine(y);
+      if (!ln || col <= 2) return 2;
+      const c = ln.getCell(col);
+      if (c && c.getWidth() === 0) return biasRight ? col + 1 : Math.max(2, col - 1);
+      return col;
+    };
+    const startEol = box.eol(s.y);
+    const endEol = box.eol(e.y);
+    const startCol = alignCol(s.y, Math.max(2, Math.min(startEol, s.x)), false);
+    const endCol = alignCol(e.y, Math.max(2, Math.min(endEol, e.x)), true);
+    if (s.y === e.y && startCol >= endCol) return null;
+    const isFullBox = s.y === box.startY && startCol <= 2 && e.y === box.endY && endCol >= box.eol(box.endY);
+    const text = this.readInputRangeText(xterm, box, s.y, startCol, e.y, endCol);
+    if (!text && !isFullBox && s.y === e.y) return null;
+    return {
+      box,
+      startY: s.y,
+      startCol,
+      endY: e.y,
+      endCol,
+      relStartRow: s.y - box.startY,
+      relEndRow: e.y - box.startY,
+      isFullBox,
+      text,
+    };
+  },
+  selectInputAll(sess) {
+    if (!sess || sess.dead || !sess.xterm) return false;
+    const xterm = sess.xterm;
+    const buf = xterm.buffer.active;
+    if (buf.viewportY !== buf.baseY) return false; // 正在上滚看历史：不劫持
+    const box = this.locateInputBox(sess, xterm);
+    if (!box) return false;
+    const endEol = box.eol(box.endY);
+    const isEmpty = box.isPlaceholder(box.startY) || (box.startY === box.endY && endEol <= 2);
+    if (isEmpty) {
+      xterm.clearSelection();
+      return true; // 空输入框也拦住浏览器整页全选，避免整个页面变蓝
+    }
+    const cols = xterm.cols || 80;
+    const len = box.startY === box.endY
+      ? Math.max(1, endEol - 2)
+      : Math.max(1, (cols - 2) + (box.endY - box.startY - 1) * cols + Math.max(2, endEol));
+    this._suppressAutoCopy = true;
+    try { xterm.select(2, box.startY, len); }
+    finally { this._suppressAutoCopy = false; }
+    return true;
+  },
+  exactColMoveSeq(xterm, y, fromX, targetX) {
+    if (!xterm || fromX === targetX) return '';
+    const lo = Math.min(fromX, targetX), hi = Math.max(fromX, targetX);
+    const steps = this._inputCellCount(xterm, y, lo, hi);
+    if (!steps) return '';
+    const pre = xterm.modes.applicationCursorKeysMode ? '\x1bO' : '\x1b[';
+    return (pre + (targetX < fromX ? 'D' : 'C')).repeat(steps);
+  },
+  _waitNextFrame(xterm, checkFn, timeoutMs = 110) {
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = (ok) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        if (disp && disp.dispose) disp.dispose();
+        resolve(ok);
+      };
+      const onParse = () => {
+        try { if (!checkFn || checkFn()) finish(true); } catch { finish(false); }
+      };
+      const disp = xterm && xterm.onWriteParsed ? xterm.onWriteParsed(onParse) : null;
+      const timer = setTimeout(() => finish(false), timeoutMs);
+    });
+  },
+  _sendInternal(sess, seq) {
+    if (!seq || !sess || sess.dead) return;
+    const ed = this.ensureInputEditState(sess);
+    ed.internalSending = true;
+    try { this.input(sess.id, seq); }
+    finally { ed.internalSending = false; }
+  },
+  async _moveInputCursorTo(sess, targetRelRow, targetCol) {
+    const xterm = sess.xterm;
+    const box0 = this.locateInputBox(sess, xterm);
+    if (!box0) return false;
+    const curRel0 = box0.curY - box0.startY;
+    const pre = xterm.modes.applicationCursorKeysMode ? '\x1bO' : '\x1b[';
+    if (curRel0 !== targetRelRow) {
+      const dv = targetRelRow - curRel0;
+      const vSeq = (pre + (dv < 0 ? 'A' : 'B')).repeat(Math.abs(dv));
+      const p = this._waitNextFrame(xterm, () => {
+        const b = this.locateInputBox(sess, xterm);
+        return b && (b.curY - b.startY === targetRelRow);
+      }, 180);
+      this._sendInternal(sess, vSeq);
+      await p;
+    }
+    const box1 = this.locateInputBox(sess, xterm);
+    if (!box1) return false;
+    const curX = xterm.buffer.active.cursorX;
+    const wantX = Math.max(2, Math.min(box1.eol(box1.curY), targetCol));
+    if (curX !== wantX) {
+      const hSeq = this.exactColMoveSeq(xterm, box1.curY, curX, wantX);
+      if (hSeq) {
+        const p = this._waitNextFrame(xterm, () => xterm.buffer.active.cursorX === wantX, 120);
+        this._sendInternal(sess, hSeq);
+        await p;
+      }
+    }
+    return true;
+  },
+  async _deleteInputBackTo(sess, targetRelRow, targetCol, isFullBox) {
+    const xterm = sess.xterm;
+    let staleCount = 0;
+    let prevSig = '';
+    for (let iter = 0; iter < 48; iter++) {
+      if (sess.dead) return false;
+      let box = this.locateInputBox(sess, xterm);
+      if (!box) {
+        await this._waitNextFrame(xterm, () => !!this.locateInputBox(sess, xterm), 180);
+        box = this.locateInputBox(sess, xterm);
+        if (!box) return false;
+      }
+      const curRel = box.curY - box.startY;
+      const curX = xterm.buffer.active.cursorX;
+      const totalRows = box.endY - box.startY + 1;
+      const isEmpty = box.isPlaceholder(box.startY) || (totalRows === 1 && box.eol(box.startY) <= 2);
+      if (isFullBox) {
+        if (isEmpty) return true;
+        // 若全选清空时当前光标不在输入框末尾（例如还有后续行/行尾字符），先瞬移到真实框尾再往回清
+        const lastRel = box.endY - box.startY;
+        const lastEol = box.eol(box.endY);
+        if (curRel < lastRel || (curRel === lastRel && curX < lastEol)) {
+          await this._moveInputCursorTo(sess, lastRel, lastEol);
+          continue;
+        }
+      } else {
+        if (curRel < targetRelRow || (curRel === targetRelRow && curX <= targetCol)) return true;
+      }
+      const curSig = `${totalRows}:${curRel}:${curX}:${box.eol(box.curY)}`;
+      if (curSig === prevSig) {
+        if (++staleCount >= 2) return false; // 连续两轮无进展，立即退出防卡死
+      } else {
+        staleCount = 0;
+        prevSig = curSig;
+      }
+      let delCount = 0;
+      if (curRel > targetRelRow) {
+        delCount = curX > 2 ? this._inputCellCount(xterm, box.curY, 2, curX) : 1; // 行首只发 1 个 \x7f 跨回上行，下一帧读真实列
+      } else {
+        delCount = Math.max(1, this._inputCellCount(xterm, box.curY, targetCol, curX));
+      }
+      const p = this._waitNextFrame(xterm, () => {
+        const b = this.locateInputBox(sess, xterm);
+        if (!b) return false; // 半帧重绘期间不提前放行，等完整边框与光标帧落定
+        const r = b.curY - b.startY;
+        const x = xterm.buffer.active.cursorX;
+        return r !== curRel || x !== curX || (b.endY - b.startY + 1) !== totalRows || b.isPlaceholder(b.startY);
+      }, 220);
+      this._sendInternal(sess, '\x7f'.repeat(delCount));
+      await p;
+    }
+    return true;
+  },
+  async _writeInputTextRaw(sess, text, preferPaste = false, waitEcho = false) {
+    if (!text || !sess || sess.dead || !sess.xterm) return;
+    const xterm = sess.xterm;
+    const norm = String(text).replace(/\r\n?/g, '\n');
+    const bp = !!(xterm.modes && xterm.modes.bracketedPasteMode);
+    const wrapLine = (s) => (bp && (preferPaste || s.length > 1) ? '\x1b[200~' + s + '\x1b[201~' : s);
+    let seq = '';
+    if (!norm.includes('\n')) {
+      seq = wrapLine(norm);
+    } else {
+      // 多行按行分片 + ESC+CR 换行：兼容 Claude/Agy/Devin/Codex 且避免触发多行粘贴折叠成 [Pasted text]
+      const lines = norm.split('\n');
+      for (let i = 0; i < lines.length; i++) {
+        if (i > 0) seq += '\x1b\r';
+        if (lines[i]) seq += wrapLine(lines[i]);
+      }
+    }
+    const p = waitEcho ? this._waitNextFrame(xterm, () => true, 120) : null;
+    this._sendInternal(sess, seq);
+    if (p) await p;
+  },
+  captureInputUndo(sess, opTag = 'edit', forceClearRedo = true) {
+    if (!sess || sess.dead || !sess.xterm) return;
+    const box = this.locateInputBox(sess, sess.xterm);
+    if (!box) return;
+    const ed = this.ensureInputEditState(sess);
+    const snap = this.readInputBoxText(sess.xterm, box);
+    if (!ed.undo.length || ed.undo[ed.undo.length - 1] !== snap) {
+      ed.undo.push(snap);
+      if (ed.undo.length > 50) ed.undo.shift();
+    }
+    if (forceClearRedo) ed.redo.length = 0;
+    ed.lastOpType = opTag;
+    ed.lastTypeAt = Date.now();
+  },
+  runInputEdit(sess, fn) {
+    const ed = this.ensureInputEditState(sess);
+    return new Promise((resolve) => {
+      ed.queue.push({ fn, resolve });
+      if (ed.busy) return;
+      const drain = async () => {
+        ed.busy = true;
+        try {
+          while (ed.queue.length) {
+            const job = ed.queue.shift();
+            let res = false;
+            try { res = await job.fn(); } catch { res = false; }
+            try { job.resolve(res); } catch {}
+          }
+        } finally {
+          ed.busy = false;
+          // 吐出异步编辑期间缓存的后续按键，保证快打零丢字零乱序
+          if (ed.bufferedKeys) {
+            const extra = ed.bufferedKeys;
+            ed.bufferedKeys = '';
+            if (!sess.dead) this.input(sess.id, extra);
+          }
+        }
+      };
+      drain();
+    });
+  },
+  deleteInputSelection(sess, sel) {
+    if (!sess || !sel) return Promise.resolve(false);
+    this.captureInputUndo(sess, 'sel-del');
+    sess.xterm.clearSelection();
+    return this.runInputEdit(sess, async () => {
+      await this._moveInputCursorTo(sess, sel.relEndRow, sel.endCol);
+      return this._deleteInputBackTo(sess, sel.relStartRow, sel.startCol, sel.isFullBox);
+    });
+  },
+  replaceInputSelection(sess, sel, replacement, preferPaste = false) {
+    if (!sess || !sel) return Promise.resolve(false);
+    this.captureInputUndo(sess, 'sel-rep');
+    sess.xterm.clearSelection();
+    return this.runInputEdit(sess, async () => {
+      await this._moveInputCursorTo(sess, sel.relEndRow, sel.endCol);
+      await this._deleteInputBackTo(sess, sel.relStartRow, sel.startCol, sel.isFullBox);
+      if (replacement) await this._writeInputTextRaw(sess, replacement, preferPaste, true);
+      return true;
+    });
+  },
+  cutInputSelection(sess, selOverride) {
+    if (!sess || sess.dead || !sess.xterm) return false;
+    const sel = selOverride || this.getInputSelection(sess, sess.xterm);
+    if (!sel) return false;
+    try { navigator.clipboard.writeText(sel.text); } catch { /* */ }
+    this.deleteInputSelection(sess, sel);
+    return true;
+  },
+  undoInput(sess) {
+    if (!sess || sess.dead || !sess.xterm) return false;
+    if (!this.locateInputBox(sess, sess.xterm)) return false;
+    const ed = this.ensureInputEditState(sess);
+    sess.xterm.clearSelection();
+    // 放入串行编辑队列，避免连续快按 ⌘Z 读到半截重绘态
+    this.runInputEdit(sess, async () => {
+      const b = this.locateInputBox(sess, sess.xterm);
+      if (!b) return false;
+      const curText = this.readInputBoxText(sess.xterm, b);
+      while (ed.undo.length && ed.undo[ed.undo.length - 1] === curText) ed.undo.pop();
+      if (!ed.undo.length) return true;
+      const targetText = ed.undo.pop();
+      if (!ed.redo.length || ed.redo[ed.redo.length - 1] !== curText) {
+        ed.redo.push(curText);
+        if (ed.redo.length > 50) ed.redo.shift();
+      }
+      ed.lastOpType = 'undo';
+      const isEmpty = b.isPlaceholder(b.startY) || (b.startY === b.endY && b.eol(b.startY) <= 2);
+      if (!isEmpty) {
+        await this._moveInputCursorTo(sess, b.endY - b.startY, b.eol(b.endY));
+        await this._deleteInputBackTo(sess, 0, 2, true);
+      }
+      if (targetText) await this._writeInputTextRaw(sess, targetText, true, true);
+      return true;
+    });
+    return true;
+  },
+  redoInput(sess) {
+    if (!sess || sess.dead || !sess.xterm) return false;
+    if (!this.locateInputBox(sess, sess.xterm)) return false;
+    const ed = this.ensureInputEditState(sess);
+    sess.xterm.clearSelection();
+    this.runInputEdit(sess, async () => {
+      const b = this.locateInputBox(sess, sess.xterm);
+      if (!b) return false;
+      const curText = this.readInputBoxText(sess.xterm, b);
+      while (ed.redo.length && ed.redo[ed.redo.length - 1] === curText) ed.redo.pop();
+      if (!ed.redo.length) return true;
+      const targetText = ed.redo.pop();
+      if (!ed.undo.length || ed.undo[ed.undo.length - 1] !== curText) {
+        ed.undo.push(curText);
+        if (ed.undo.length > 50) ed.undo.shift();
+      }
+      ed.lastOpType = 'redo';
+      const isEmpty = b.isPlaceholder(b.startY) || (b.startY === b.endY && b.eol(b.startY) <= 2);
+      if (!isEmpty) {
+        await this._moveInputCursorTo(sess, b.endY - b.startY, b.eol(b.endY));
+        await this._deleteInputBackTo(sess, 0, 2, true);
+      }
+      if (targetText) await this._writeInputTextRaw(sess, targetText, true, true);
+      return true;
+    });
+    return true;
+  },
+  handleTerminalInputData(sess, d) {
+    if (!sess || sess.dead) return;
+    const ed = this.ensureInputEditState(sess);
+    // 异步选区删改进行中：暂存后续键入，完成后按原顺序补发
+    if (ed.busy && !ed.internalSending) {
+      ed.bufferedKeys += d;
+      return;
+    }
+    // 消费 IME 中文上屏或标点延迟键的选区替换请求
+    const repSel = ed.imeReplaceSel || ed.pendingReplaceSel;
+    if (repSel) {
+      ed.imeReplaceSel = null;
+      ed.pendingReplaceSel = null;
+      if (ed.imeExpireTimer) { clearTimeout(ed.imeExpireTimer); ed.imeExpireTimer = null; }
+      const isControl = /^[\x00-\x1f\x7f]/.test(d);
+      if (!isControl && d) {
+        this.replaceInputSelection(sess, repSel, d, d.length > 1);
+        return;
+      }
+    }
+    // 维护日常打字 / 删除 / 换行的撤销快照节拍（裸 Enter 提交时清空本轮撤销栈）
+    if (!ed.internalSending && sess.xterm && this.locateInputBox(sess, sess.xterm)) {
+      if (d === '\r') {
+        ed.undo.length = 0;
+        ed.redo.length = 0;
+        ed.lastOpType = '';
+      } else {
+        const isDel = d === '\x7f' || d === '\b' || d === '\x1b[3~' || d === '\x15' || d === '\x17';
+        const isNl = d === '\x1b\r' || d === '\n';
+        const isText = !/^[\x00-\x1f\x7f]/.test(d);
+        if (isDel || isNl || isText) {
+          const op = isDel ? 'del' : (isNl ? 'nl' : 'ins');
+          const now = Date.now();
+          if (!ed.undo.length || op !== ed.lastOpType || op === 'nl' || now - ed.lastTypeAt > 700) {
+            this.captureInputUndo(sess, op);
+          } else {
+            ed.lastTypeAt = now;
+          }
+        }
+      }
+    }
+    this.input(sess.id, d);
+  },
+  handleInputEditorKey(sess, xterm, e) {
+    if (!sess || sess.dead || !xterm || !e) return true;
+    const isMac = /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || '');
+    const primary = isMac ? (e.metaKey && !e.ctrlKey) : (e.ctrlKey && !e.metaKey);
+    const key = e.key || '';
+    const low = key.toLowerCase();
+
+    // 1. ⌘A 全选输入区 / ⌘X 剪切 / ⌘Z 撤销 / ⌘⇧Z 重做（macOS 用 ⌘，不抢终端 Ctrl+A/X/Z）
+    if (primary && !e.altKey && (low === 'a' || low === 'x' || low === 'z')) {
+      const act = low === 'a' ? 'selectAll' : (low === 'x' ? 'cut' : (e.shiftKey ? 'redo' : 'undo'));
+      if (act === 'selectAll' && e.shiftKey) return true;
+      if (act === 'cut' && e.shiftKey) return true;
+      // 仅在命中输入区时拦截并返回 false（避免 keydown/keyup 双触发）
+      const canHandle = act === 'cut'
+        ? !!this.getInputSelection(sess, xterm)
+        : !!this.locateInputBox(sess, xterm);
+      if (canHandle) {
+        e.preventDefault();
+        if (e.type === 'keydown') this.dispatchMenuEdit(act, sess);
+        return false;
+      }
+      return true;
+    }
+
+    // 2. 输入区有选区时的直接编辑键：Backspace/Delete 删选区、Esc 清选区、←/→ 落到选区边缘、可打印字符直接替换
+    if (!e.metaKey && !e.ctrlKey && !e.altKey && !e.isComposing && e.keyCode !== 229) {
+      const sel = this.getInputSelection(sess, xterm);
+      if (sel) {
+        if (key === 'Backspace' || key === 'Delete') {
+          e.preventDefault();
+          if (e.type === 'keydown') this.deleteInputSelection(sess, sel);
+          return false;
+        }
+        if (key === 'Escape') {
+          e.preventDefault();
+          if (e.type === 'keydown') xterm.clearSelection();
+          return false;
+        }
+        if (key === 'ArrowLeft' || key === 'ArrowRight') {
+          e.preventDefault();
+          if (e.type === 'keydown') {
+            xterm.clearSelection();
+            this.runInputEdit(sess, () => this._moveInputCursorTo(
+              sess,
+              key === 'ArrowLeft' ? sel.relStartRow : sel.relEndRow,
+              key === 'ArrowLeft' ? sel.startCol : sel.endCol
+            ));
+          }
+          return false;
+        }
+        // 非标点延迟键的普通单字符（字母/数字/空格）在 keydown 直接删选区并写入
+        if (key.length === 1 && /[\p{L}\p{N}\s]/u.test(key)) {
+          e.preventDefault();
+          if (e.type === 'keydown') this.replaceInputSelection(sess, sel, key, false);
+          return false;
+        }
+      }
+    }
+    return true;
+  },
+  dispatchMenuEdit(action, sessOverride) {
+    // 非终端编辑焦点（右侧预览/Monaco/搜索框/⌘K/弹窗等）交回原生 webContents
+    if (!sessOverride) {
+      if (typeof termSearch !== 'undefined' && termSearch.isOpen && termSearch.isOpen() && document.activeElement?.closest('#term-search')) return false;
+      if (!$('#cmdk').classList.contains('hidden')) return false;
+      if (document.querySelector('.lightbox, .input-overlay, .modal, .dialog')) return false;
+      const ae = document.activeElement;
+      if (ae && ae.closest && (
+        ae.closest('#preview, .monaco-editor, #term-search, #cmdk') ||
+        ((ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.isContentEditable) && !ae.classList.contains('xterm-helper-textarea'))
+      )) return false;
+      if ($('#terminal-panel').classList.contains('hidden')) return false;
+    }
+    const sess = sessOverride || this.sessions.find((x) => x.id === this.active);
+    if (!sess || sess.dead || !sess.xterm) return false;
+    const ed = this.ensureInputEditState(sess);
+    // 40ms 去重，防止 Electron 菜单 accelerator 与渲染进程 keydown 同次按键双触发
+    const now = Date.now();
+    if (ed.lastMenuAct === action && now - ed.lastMenuAt < 40) return true;
+    ed.lastMenuAct = action;
+    ed.lastMenuAt = now;
+    if (action === 'selectAll') return this.selectInputAll(sess);
+    if (action === 'cut') return this.cutInputSelection(sess);
+    if (action === 'undo') return this.undoInput(sess);
+    if (action === 'redo') return this.redoInput(sess);
+    return false;
+  },
+  // ==== /二开: input-box-editor ====
   // ==== 二开: Devin 鼠标点击/划词保护 —— ~/bin/devin 为渲染底部状态栏包了一层 tmux（set -g mouse on），
   // 会触发 xterm 的 mouseTrackingMode="drag"：原生划词被禁用，左键点击/拖拽/双击全被 tmux copy-mode 吃掉，
   // 松手触发 copy-pipe-and-cancel 瞬间弹回底部输入框，且右键还会弹出 tmux 文本菜单。
@@ -7093,6 +7716,9 @@ ${m.cwd}` : '');
   },
   retheme() { const th = this.effTheme(); this.sessions.forEach((s) => { try { s.xterm.options.theme = th; s.webgl?.clearTextureAtlas?.(); } catch { /* */ } }); },
 };
+// ==== 二开: input-box-editor —— 暴露给 electron/main.js 原生编辑菜单的路由入口 ====
+window.__fbMenuEdit = (action) => term.dispatchMenuEdit(action);
+// ==== /二开: input-box-editor ====
 
 // ==== 二开: term-search —— 单 Tab / 跨全部已开 Tab 终端全文检索与点击精准跳转 ====
 // 设计要点：
