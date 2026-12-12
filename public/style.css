@@ -1447,6 +1447,11 @@ body { transition: background-color 0.28s ease, color 0.28s ease; }
 #app.cockpit #terminal-panel { flex: 1 1 auto !important; width: auto !important; height: auto !important; }
 #app.cockpit #term-body { flex: 1 1 auto; display: flex; flex-direction: row; min-height: 0; min-width: 0; position: relative; overflow: hidden; }
 #app.cockpit #xterm-host { flex: 1 1 0; min-width: 220px; }
+#app.cockpit #xterm-host:empty::after {
+  content: '从左侧选择或新建会话，或点击右上角 ＋ 打开终端';
+  position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+  color: var(--text-dim); font-size: 13px; letter-spacing: 0.02em; pointer-events: none;
+}
 /* ==== 二开: agy / devin 专版视觉优化（仅作用于 .is-agy，Claude Code 保持原样一像素不动）==== */
 #xterm-host[style*="background-image"]:has(> .xterm-instance.is-agy.show) { box-shadow: inset 0 0 0 9999px rgba(10, 12, 16, 0.28); }
 .xterm-instance.is-devin .xterm.enable-mouse-events { cursor: text; }
@@ -1526,6 +1531,29 @@ body:has(#preview-resizer.dragging) #preview { transition: none !important; }
 .proj-li:hover .proj-add { opacity: 0.7; }
 .proj-li .proj-add:hover { opacity: 1; color: var(--accent); background: var(--bg-3); }
 
+/* ==== 二开: 快速入口目录行专属操作按钮（新建文件夹 / 在此启动反重力·GPT）+ 带图标菜单 + 建目录直达弹窗 ==== */
+.nav-dir-acts { margin-left: auto; flex-shrink: 0; display: inline-flex; align-items: center; gap: 2px; opacity: 0; transition: opacity 0.12s; }
+.nav-list li:hover > .nav-dir-acts, .nav-list li:focus-within > .nav-dir-acts { opacity: 1; }
+.nav-dir-acts + .unfav { margin-left: 2px; }
+.nav-dir-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 20px; height: 20px; border-radius: 4px; color: var(--text-dim);
+  transition: background-color 0.12s, color 0.12s;
+}
+.nav-dir-btn:hover { color: var(--accent); background: var(--bg-2); }
+.ctx-item { display: flex; align-items: center; gap: 8px; }
+.ctx-item .ctx-ic { width: 14px; height: 14px; flex-shrink: 0; object-fit: contain; }
+.ctx-item .ctx-sub { margin-left: auto; padding-left: 12px; font-size: 11px; color: var(--text-faint); }
+.input-dialog.newdir-dialog { width: 490px; max-width: 94vw; }
+.newdir-path-hint { margin-top: 8px; font-size: 11.5px; color: var(--text-faint); font-family: var(--font-mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.newdir-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 16px; flex-wrap: wrap; }
+.newdir-actions-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.newdir-actions button { display: inline-flex; align-items: center; gap: 6px; padding: 7px 12px; }
+.newdir-actions button img { width: 14px; height: 14px; object-fit: contain; }
+.newdir-actions button.btn-gpt { background: #10a37f; border-color: #10a37f; color: #fff; font-weight: 600; }
+.newdir-actions button.btn-gpt:hover { filter: brightness(1.08); color: #fff; border-color: #10a37f; }
+/* ==== /二开 ==== */
+
 /* session 行：圆点按四态着色，引擎小图标区分 Claude Code / Antigravity，文字亮/灰表示打开态 */
 .sess-list { padding-left: 20px; }
 .sess-li { position: relative; gap: 6px; }
@@ -1555,8 +1583,8 @@ body:has(#preview-resizer.dragging) #preview { transition: none !important; }
 
 /* 设置面板 · 终端字体行 */
 .agents-pop .ap-font { cursor: default; }
-.agents-pop .ap-font input { background: var(--bg); border: 1px solid var(--border); border-radius: 6px; color: var(--text); font-size: 12px; padding: 4px 7px; font-family: var(--font-mono); }
-.agents-pop .ap-font .ap-font-family { flex: 1; min-width: 0; }
+.agents-pop .ap-font input, .agents-pop .ap-font select { background: var(--bg); border: 1px solid var(--border); border-radius: 6px; color: var(--text); font-size: 12px; padding: 4px 7px; font-family: var(--font-mono); }
+.agents-pop .ap-font .ap-font-family { flex: 1; min-width: 0; font-family: var(--font-ui); }
 .agents-pop .ap-font .ap-font-size { width: 52px; }
 .agents-pop .ap-font .ap-font-weight { width: 64px; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; color: var(--text); font-size: 12px; padding: 4px 5px; font-family: var(--font-mono); }
 .agents-pop .ap-font input:focus, .agents-pop .ap-font select:focus { outline: none; border-color: var(--accent); }

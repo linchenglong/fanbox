@@ -869,12 +869,14 @@ function findTabByPidAncestor(pid, parentsMap) {
   return null;
 }
 
-function confirmTabSession(tabId, sid, agyPid, agyCreatedAt, source = 'lock') {
+function confirmTabSession(tabId, sid, agyPid, agyCreatedAt, source = 'lock', agent = 'agy') {
   const entry = tabSessionRegistry.get(tabId);
   if (!entry || !sid) return;
+  const ag = agent || entry.agent || 'agy';
   const prevSid = entry.sid || '';
-  const changed = prevSid !== sid || entry.agyPid !== (Number(agyPid) || 0) || entry.agyCreatedAt !== String(agyCreatedAt || '');
+  const changed = prevSid !== sid || entry.agent !== ag || entry.agyPid !== (Number(agyPid) || 0) || entry.agyCreatedAt !== String(agyCreatedAt || '');
   entry.sid = sid;
+  entry.agent = ag;
   entry.agyPid = Number(agyPid) || entry.agyPid || 0;
   entry.agyCreatedAt = String(agyCreatedAt || entry.agyCreatedAt || '');
   entry.claimSource = source;
@@ -882,21 +884,23 @@ function confirmTabSession(tabId, sid, agyPid, agyCreatedAt, source = 'lock') {
   openingBySid.delete(sid);
   if (changed && win && !win.isDestroyed()) {
     win.webContents.send('session:tab-changed', {
-      tabId, sid, prevSid, agyPid: entry.agyPid, agyCreatedAt: entry.agyCreatedAt,
+      tabId, sid, prevSid, agent: ag, agyPid: entry.agyPid, agyCreatedAt: entry.agyCreatedAt,
       action: prevSid && prevSid !== sid ? 'rebind' : 'bind',
     });
   }
 }
 
-function syncWinLiveAgy(detailsMap, procSnap) {
+function syncWinLiveAgent(agent, detailsMap, procSnap) {
   if (process.platform !== 'win32' || !detailsMap || !procSnap) return;
+  const ag = agent || 'agy';
   const parents = procSnap.parents || {};
-  const aliveAgyKey = new Set();
-  for (const a of procSnap.agys || []) {
-    aliveAgyKey.add(`${a.pid}:${a.startTime || ''}`);
-    aliveAgyKey.add(`${a.pid}:`);
+  const procList = ag === 'codex' ? (procSnap.codexs || []) : (procSnap.agys || []);
+  const aliveKey = new Set();
+  for (const a of procList) {
+    aliveKey.add(`${a.pid}:${a.startTime || ''}`);
+    aliveKey.add(`${a.pid}:`);
   }
-  // 1. 建立 tabId -> 当前子树里活锁会话
+  // 1. 建立 tabId -> 当前子树里该引擎的活锁会话
   const liveByTab = new Map();
   for (const [convId, info] of detailsMap) {
     if (!info || !info.pid || info.pid <= 0) continue;
@@ -905,22 +909,23 @@ function syncWinLiveAgy(detailsMap, procSnap) {
       liveByTab.set(tabId, { sid: convId, pid: info.pid, startTime: String(info.startTime || '') });
     }
   }
-  // 2. 逐 Tab 执行精确绑定、换代接力或核销旧 SID
+  // 2. 逐 Tab 执行精确绑定、换代接力或核销同引擎旧 SID（跨引擎互不误伤）
   const now = Date.now();
   for (const [tabId, entry] of tabSessionRegistry) {
     if (!terminals.has(tabId)) continue;
     const hit = liveByTab.get(tabId);
     if (hit) {
-      if (entry.sid !== hit.sid || entry.agyPid !== hit.pid || entry.agyCreatedAt !== hit.startTime) {
-        confirmTabSession(tabId, hit.sid, hit.pid, hit.startTime, 'lock');
+      if (entry.sid !== hit.sid || entry.agent !== ag || entry.agyPid !== hit.pid || entry.agyCreatedAt !== hit.startTime) {
+        confirmTabSession(tabId, hit.sid, hit.pid, hit.startTime, 'lock', ag);
       }
       continue;
     }
-    if (entry.sid) {
+    const entryAg = entry.agent || 'agy';
+    if (entry.sid && entryAg === ag) {
       // 刚显式拉起 12s 宽限期内还没写好 .lock 文件不提前核销
       if (entry.claimSource === 'explicit' && !entry.agyPid && now - (entry.boundAt || 0) < 12000) continue;
       const key = `${entry.agyPid}:${entry.agyCreatedAt || ''}`;
-      const procAlive = entry.agyPid > 0 && (aliveAgyKey.has(key) || (!entry.agyCreatedAt && aliveAgyKey.has(`${entry.agyPid}:`)));
+      const procAlive = entry.agyPid > 0 && (aliveKey.has(key) || (!entry.agyCreatedAt && aliveKey.has(`${entry.agyPid}:`)));
       const lockAlive = detailsMap.has(entry.sid);
       if (!procAlive && !lockAlive) {
         const prevSid = entry.sid;
@@ -929,11 +934,15 @@ function syncWinLiveAgy(detailsMap, procSnap) {
         entry.agyCreatedAt = '';
         entry.claimSource = null;
         if (win && !win.isDestroyed()) {
-          win.webContents.send('session:tab-changed', { tabId, sid: null, prevSid, agyPid: 0, agyCreatedAt: '', action: 'unbind' });
+          win.webContents.send('session:tab-changed', { tabId, sid: null, prevSid, agent: ag, agyPid: 0, agyCreatedAt: '', action: 'unbind' });
         }
       }
     }
   }
+}
+
+function syncWinLiveAgy(detailsMap, procSnap) {
+  return syncWinLiveAgent('agy', detailsMap, procSnap);
 }
 
 global.__fanboxPty = {
@@ -942,6 +951,7 @@ global.__fanboxPty = {
   findTabByPidAncestor,
   confirmTabSession,
   syncWinLiveAgy,
+  syncWinLiveAgent,
   getTabMeta: (tabId) => tabSessionRegistry.get(tabId) || null,
 };
 
@@ -964,15 +974,16 @@ ipcMain.handle('session:release-open', (e, { sid, tabId } = {}) => {
   return { ok: true };
 });
 
-ipcMain.handle('session:bind-tab', (e, { tabId, sid, source, agyPid, agyCreatedAt } = {}) => {
+ipcMain.handle('session:bind-tab', (e, { tabId, sid, agent, source, agyPid, agyCreatedAt } = {}) => {
   if (!tabId) return { ok: false };
   let entry = tabSessionRegistry.get(tabId);
   if (!entry) {
     const p = terminals.get(tabId);
-    entry = { tabId, ptyPid: (p && p.pid) || 0, startCwd: '', liveCwd: '', sid: null, claimSource: null, agyPid: 0, agyCreatedAt: '', boundAt: 0 };
+    entry = { tabId, ptyPid: (p && p.pid) || 0, startCwd: '', liveCwd: '', sid: null, agent: 'agy', claimSource: null, agyPid: 0, agyCreatedAt: '', boundAt: 0 };
     tabSessionRegistry.set(tabId, entry);
   }
   entry.sid = sid || null;
+  if (agent) entry.agent = String(agent);
   entry.claimSource = source || 'explicit';
   if (agyPid) entry.agyPid = Number(agyPid);
   if (agyCreatedAt) entry.agyCreatedAt = String(agyCreatedAt);
@@ -1099,7 +1110,7 @@ ipcMain.handle('pty:spawn', (e, { id, cwd, cols, rows, theme }) => {
   terminals.set(id, p);
   tabSessionRegistry.set(id, {
     tabId: id, ptyPid: p.pid || 0, startCwd, liveCwd: startCwd,
-    sid: null, claimSource: null, agyPid: 0, agyCreatedAt: '', boundAt: 0,
+    sid: null, agent: null, claimSource: null, agyPid: 0, agyCreatedAt: '', boundAt: 0,
   });
   refreshLidGuard(); // 开关开着时，第一个终端起来即生效
   recStart(id, { cols, rows, cwd: startCwd, theme });

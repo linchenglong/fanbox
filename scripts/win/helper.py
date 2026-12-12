@@ -205,7 +205,7 @@ def is_file_exclusively_locked(fp):
     return False
 
 
-def query_lock_owner_rm(fp):
+def query_lock_owner_rm(fp, prefer_substr="agy"):
     """通过 Restart Manager API 查询持锁进程（免管理员权限），返回 (pid, startTime, appName)。"""
     if rstrtmgr is None:
         return 0, 0, ""
@@ -230,10 +230,11 @@ def query_lock_owner_rm(fp):
                 session, ctypes.byref(needed), ctypes.byref(count), buf, ctypes.byref(reason)
             )
             if rc2 == 0 and count.value > 0:
-                # 优先挑名字含 agy 的进程
+                # 优先挑名字含目标引擎名的进程（agy / codex）
+                want = (prefer_substr or "agy").lower()
                 best = buf[0]
                 for i in range(count.value):
-                    if "agy" in (buf[i].strAppName or "").lower():
+                    if want in (buf[i].strAppName or "").lower():
                         best = buf[i]
                         break
                 pid = int(best.Process.dwProcessId)
@@ -275,11 +276,16 @@ def op_sqlite(req):
 def op_agy_locks(req):
     presence_dir = str(req.get("dir") or "")
     force_rm = bool(req.get("forceRm"))
+    expect_exe = str(req.get("exe") or "agy.exe").lower()
+    prefer_sub = expect_exe[:-4] if expect_exe.endswith(".exe") else expect_exe
+    cache_prefix = presence_dir.lower() + "::"
     if not presence_dir or not os.path.isdir(presence_dir):
-        _lock_owner_cache.clear()
+        for k in list(_lock_owner_cache.keys()):
+            if k.startswith(cache_prefix):
+                _lock_owner_cache.pop(k, None)
         return {}
     result = {}
-    alive_ids = set()
+    alive_keys = set()
     try:
         entries = os.listdir(presence_dir)
     except Exception:
@@ -293,11 +299,12 @@ def op_agy_locks(req):
         fp = os.path.join(presence_dir, name)
         if not is_file_exclusively_locked(fp):
             continue
-        alive_ids.add(conv_id)
-        cached = _lock_owner_cache.get(conv_id)
+        ckey = cache_prefix + conv_id
+        alive_keys.add(ckey)
+        cached = _lock_owner_cache.get(ckey)
         if cached and not force_rm and cached.get("pid"):
             st, exe = get_proc_start_time_and_exe(cached["pid"])
-            if st and st == cached.get("startTime") and exe.lower() == "agy.exe":
+            if st and st == cached.get("startTime") and exe.lower() == expect_exe:
                 result[conv_id] = {
                     "pid": cached["pid"],
                     "startTime": str(st),
@@ -305,7 +312,7 @@ def op_agy_locks(req):
                     "locked": True,
                 }
                 continue
-        pid, st, app = query_lock_owner_rm(fp)
+        pid, st, app = query_lock_owner_rm(fp, prefer_sub)
         if pid and not st:
             st, _ = get_proc_start_time_and_exe(pid)
         info = {
@@ -315,11 +322,11 @@ def op_agy_locks(req):
             "locked": True,
         }
         if pid:
-            _lock_owner_cache[conv_id] = {"pid": pid, "startTime": st, "appName": app}
+            _lock_owner_cache[ckey] = {"pid": pid, "startTime": st, "appName": app}
         result[conv_id] = info
-    # 清理已失效锁的缓存
+    # 清理当前目录已失效锁的缓存
     for k in list(_lock_owner_cache.keys()):
-        if k not in alive_ids:
+        if k.startswith(cache_prefix) and k not in alive_keys:
             _lock_owner_cache.pop(k, None)
     return result
 
@@ -330,6 +337,7 @@ def op_win_procs(_req):
         raise RuntimeError("CreateToolhelp32Snapshot failed")
     parents = {}
     agys = []
+    codexs = []
     try:
         pe = PROCESSENTRY32W()
         pe.dwSize = ctypes.sizeof(pe)
@@ -338,20 +346,25 @@ def op_win_procs(_req):
                 pid = int(pe.th32ProcessID)
                 ppid = int(pe.th32ParentProcessID)
                 exe = str(pe.szExeFile or "")
+                low = exe.lower()
                 parents[str(pid)] = ppid
-                if exe.lower() == "agy.exe":
+                if low == "agy.exe" or low == "codex.exe":
                     st, _ = get_proc_start_time_and_exe(pid)
-                    agys.append({
+                    rec = {
                         "pid": pid,
                         "ppid": ppid,
                         "startTime": str(st) if st else "",
                         "cmdline": get_proc_cmdline(pid),
-                    })
+                    }
+                    if low == "agy.exe":
+                        agys.append(rec)
+                    else:
+                        codexs.append(rec)
                 if not k32.Process32NextW(snap, ctypes.byref(pe)):
                     break
     finally:
         k32.CloseHandle(snap)
-    return {"parents": parents, "agys": agys, "ts": int(time.time() * 1000)}
+    return {"parents": parents, "agys": agys, "codexs": codexs, "ts": int(time.time() * 1000)}
 
 
 def op_clip_files(_req):
