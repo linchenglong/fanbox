@@ -1,20 +1,21 @@
 ﻿<#
 .SYNOPSIS
-  FanBox Windows（纯 Antigravity agy 驾驶舱）启停与快捷方式管理脚本。
+  FanBox Windows（纯 Antigravity agy 驾驶舱）启停与全局命令管理脚本。
 .EXAMPLE
-  .\scripts\win\fanbox.ps1            # 启动 FanBox（默认带 CDP 9223、双端口核验、首次自动建通知快捷方式）
-  .\scripts\win\fanbox.ps1 start      # 同上
-  .\scripts\win\fanbox.ps1 stop       # 走带 Token 校验的优雅退出接口（刷盘未保存编辑并清理全部 PTY）
-  .\scripts\win\fanbox.ps1 stop -Force # 跳过确认弹窗直接刷盘退出
-  .\scripts\win\fanbox.ps1 status     # 查看运行状态与双端口健康度
-  .\scripts\win\fanbox.ps1 log        # 查看日志（可加 -Follow 实时追踪）
-  .\scripts\win\fanbox.ps1 shortcut   # 创建/刷新带 AppUserModelId 的开始菜单快捷方式（保障 Windows 通知可用）
+  fanbox              # 在任意终端直接启动 FanBox（默认带 CDP 9223、双端口核验、自动建通知快捷方式）
+  fanbox stop         # 优雅关闭（自动刷盘未保存编辑与 Tab 快照，并回收全部 PTY）
+  fanbox restart      # 一键优雅重启（stop → 等退出 → start）
+  fanbox status       # 查看运行状态与双端口健康度
+  fanbox log          # 查看日志（可加 -Follow 实时追踪）
+  fanbox shortcut     # 创建/刷新带 AppUserModelId 的开始菜单快捷方式
+  fanbox install-cmd  # 安装全局 `fanbox` 快捷命令到 %USERPROFILE%\.local\bin
 #>
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('start', 'stop', 'status', 'log', 'shortcut')]
+    [ValidateSet('start', 'stop', 'restart', 'status', 'log', 'shortcut', 'install-cmd')]
     [string]$Action = 'start',
+    [switch]$Confirm,
     [switch]$Force,
     [switch]$NoCdp,
     [switch]$Follow,
@@ -26,10 +27,12 @@ $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $ElectronExe = Join-Path $RepoRoot 'node_modules\electron\dist\electron.exe'
 $FanBoxDir = Join-Path $env:USERPROFILE '.fanbox'
 $RuntimeFile = Join-Path $FanBoxDir 'runtime.json'
+$LauncherFile = Join-Path $FanBoxDir 'launcher.json'
 $LogFile = Join-Path $FanBoxDir 'fanbox.log'
 $ErrLogFile = Join-Path $FanBoxDir 'fanbox.err.log'
 $Aumid = 'com.fanbox.agy'
 $ShortcutPath = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\FanBox.lnk'
+$LocalBinDir = Join-Path $env:USERPROFILE '.local\bin'
 
 function Clear-PollutedEnv {
     $bad = @(
@@ -169,7 +172,6 @@ public static class FanBoxShortcutHelper {
         [FanBoxShortcutHelper]::Create($ShortcutPath, $ElectronExe, $argsStr, $RepoRoot, $iconLoc, $Aumid)
         if (-not $Quiet) { Write-Host "[OK] Start Menu shortcut created with AppUserModelId=$Aumid -> $ShortcutPath" }
     } catch {
-        # 降级：仅创建普通快捷方式不阻断启动
         try {
             $ws = New-Object -ComObject WScript.Shell
             $sc = $ws.CreateShortcut($ShortcutPath)
@@ -183,7 +185,148 @@ public static class FanBoxShortcutHelper {
     }
 }
 
+function Install-GlobalCommand {
+    New-Item -ItemType Directory -Path $FanBoxDir -Force | Out-Null
+    New-Item -ItemType Directory -Path $LocalBinDir -Force | Out-Null
+
+    # 以 UTF-8 JSON 记录仓库真实路径，让纯 ASCII 的 .cmd / sh 入口彻底免疫 cmd.exe 中文代码页乱码
+    $metaJson = (@{ repoRoot = $RepoRoot } | ConvertTo-Json -Compress)
+    [System.IO.File]::WriteAllText($LauncherFile, $metaJson, [System.Text.UTF8Encoding]::new($false))
+
+    $cmdContent = @"
+@echo off
+setlocal
+where pwsh.exe >nul 2>&1
+if %ERRORLEVEL% EQU 0 (
+  pwsh.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -Command "`$r=(Get-Content -LiteralPath (Join-Path `$env:USERPROFILE '.fanbox\launcher.json') -Raw -Encoding UTF8 | ConvertFrom-Json).repoRoot; & (Join-Path `$r 'scripts\win\fanbox.ps1') %*"
+) else (
+  powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -Command "`$r=(Get-Content -LiteralPath (Join-Path `$env:USERPROFILE '.fanbox\launcher.json') -Raw -Encoding UTF8 | ConvertFrom-Json).repoRoot; & (Join-Path `$r 'scripts\win\fanbox.ps1') %*"
+)
+exit /b %ERRORLEVEL%
+"@
+    $cmdPath = Join-Path $LocalBinDir 'fanbox.cmd'
+    [System.IO.File]::WriteAllText($cmdPath, $cmdContent.Replace("`r`n", "`n").Replace("`n", "`r`n"), [System.Text.Encoding]::ASCII)
+
+    $shContent = @'
+#!/usr/bin/env sh
+exec cmd.exe /c fanbox.cmd "$@"
+'@
+    $shPath = Join-Path $LocalBinDir 'fanbox'
+    [System.IO.File]::WriteAllText($shPath, $shContent.Replace("`r`n", "`n"), [System.Text.UTF8Encoding]::new($false))
+
+    $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+    $parts = @($userPath -split ';' | Where-Object { $_ })
+    $hasDir = $parts | Where-Object { $_.TrimEnd('\').ToLowerInvariant() -eq $LocalBinDir.TrimEnd('\').ToLowerInvariant() }
+    if (-not $hasDir) {
+        $newPath = ($parts + $LocalBinDir) -join ';'
+        [Environment]::SetEnvironmentVariable('Path', $newPath, 'User')
+        Write-Host "[OK] Added $LocalBinDir to User PATH (restart open shells if needed)."
+    }
+    Write-Host "[OK] Installed global command: $cmdPath"
+    Write-Host "     Usage: fanbox | fanbox stop | fanbox restart | fanbox status | fanbox log"
+}
+
+function Stop-FanBox {
+    param([switch]$AskConfirm, [switch]$HardFallback)
+    $rt = Read-RuntimeInfo
+    if (-not $rt -or -not $rt.pid -or -not $rt.shutdownToken) {
+        Write-Host "FanBox is not running."
+        return $true
+    }
+    $pidInt = [int]$rt.pid
+    $proc = Get-Process -Id $pidInt -ErrorAction SilentlyContinue
+    if (-not $proc) {
+        Write-Host "FanBox process (PID=$pidInt) already stopped. Cleaning stale runtime.json."
+        Remove-Item -LiteralPath $RuntimeFile -Force -ErrorAction SilentlyContinue
+        return $true
+    }
+    $targetPort = if ($rt.port) { [int]$rt.port } else { $Port }
+    $uri = "http://127.0.0.1:$targetPort/api/app/shutdown"
+    $headers = @{ 'X-FanBox-Shutdown-Token' = [string]$rt.shutdownToken }
+    # 命令行主动执行 fanbox stop / restart 默认跳过确认弹窗（仍完整执行 2s 刷盘落盘与清理 PTY）
+    $skipDialog = -not [bool]$AskConfirm
+    $body = (@{ force = $skipDialog } | ConvertTo-Json -Compress)
+    try {
+        Invoke-RestMethod -Method Post -Uri $uri -Headers $headers -ContentType 'application/json' -Body $body -TimeoutSec 5 | Out-Null
+        Write-Host "Graceful shutdown requested for FanBox (PID=$pidInt)..."
+    } catch {
+        Write-Host "[WARN] Shutdown API call failed: $($_.Exception.Message)"
+    }
+    $deadline = (Get-Date).AddSeconds(8)
+    while ((Get-Date) -lt $deadline) {
+        $stillAlive = [bool](Get-Process -Id $pidInt -ErrorAction SilentlyContinue)
+        $portBusy = Test-PortReady $targetPort '/api/health'
+        if (-not $stillAlive -and -not $portBusy) {
+            Write-Host "[OK] FanBox exited cleanly."
+            return $true
+        }
+        Start-Sleep -Milliseconds 250
+    }
+    if ($HardFallback -or $skipDialog) {
+        if (Get-Process -Id $pidInt -ErrorAction SilentlyContinue) {
+            Write-Host "[WARN] Timed out waiting for graceful exit; stopping PID=$pidInt..."
+            Stop-Process -Id $pidInt -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Milliseconds 400
+        }
+        Remove-Item -LiteralPath $RuntimeFile -Force -ErrorAction SilentlyContinue
+        return $true
+    }
+    Write-Host "[INFO] FanBox is still running (may be awaiting your confirmation dialog in window)."
+    return $false
+}
+
+function Start-FanBox {
+    if (-not (Test-Path -LiteralPath $ElectronExe)) {
+        Write-Error "Electron binary missing at $ElectronExe. Please run npm ci and extract Electron."
+        exit 1
+    }
+    New-Item -ItemType Directory -Path $FanBoxDir -Force | Out-Null
+    Clear-PollutedEnv
+
+    if (-not (Test-Path -LiteralPath $ShortcutPath)) {
+        Ensure-StartMenuShortcut -Quiet
+    }
+
+    $rt = Read-RuntimeInfo
+    if ($rt -and $rt.pid -and (Get-Process -Id ([int]$rt.pid) -ErrorAction SilentlyContinue) -and (Test-PortReady $Port '/api/health')) {
+        Write-Host "FanBox is already running (PID=$($rt.pid)). Focusing existing window..."
+        Start-Process -FilePath $ElectronExe -ArgumentList @('.') -WorkingDirectory $RepoRoot -WindowStyle Hidden
+        return
+    }
+
+    $env:FANBOX_PORT = [string]$Port
+    $env:FANBOX_AGY_ONLY = '1'
+    $argList = @('.')
+    if (-not $NoCdp) { $argList += '--remote-debugging-port=9223' }
+
+    Start-Process -FilePath $ElectronExe `
+        -ArgumentList $argList `
+        -WorkingDirectory $RepoRoot `
+        -WindowStyle Hidden `
+        -RedirectStandardOutput $LogFile `
+        -RedirectStandardError $ErrLogFile | Out-Null
+
+    $ok1 = $false; $ok2 = $false
+    $deadline = (Get-Date).AddSeconds(15)
+    while ((Get-Date) -lt $deadline) {
+        if (-not $ok1) { $ok1 = Test-PortReady $Port '/api/health' }
+        if (-not $ok2) { $ok2 = Test-PortReady ($Port + 1) '/fs/' }
+        if ($ok1 -and $ok2) { break }
+        Start-Sleep -Milliseconds 250
+    }
+    if ($ok1 -and $ok2) {
+        $rt2 = Read-RuntimeInfo
+        Write-Host "[OK] FanBox started (PID=$(if ($rt2) { $rt2.pid } else { '?' })) - main:$Port preview:$($Port+1)$(if (-not $NoCdp) { ' cdp:9223' })"
+    } else {
+        Write-Warning "FanBox launched but ports not all ready yet (main:$Port=$ok1, preview:$($Port+1)=$ok2). Check $ErrLogFile"
+    }
+}
+
 switch ($Action) {
+    'install-cmd' {
+        Install-GlobalCommand
+        break
+    }
     'shortcut' {
         Ensure-StartMenuShortcut
         break
@@ -201,6 +344,7 @@ switch ($Action) {
         Write-Host "  Main ($Port) : $p1"
         Write-Host "  Prev ($($Port+1)) : $p2"
         Write-Host "  Shortcut     : $(Test-Path -LiteralPath $ShortcutPath) ($ShortcutPath)"
+        Write-Host "  Global Cmd   : $(Test-Path -LiteralPath (Join-Path $LocalBinDir 'fanbox.cmd'))"
         break
     }
     'log' {
@@ -216,91 +360,17 @@ switch ($Action) {
         break
     }
     'stop' {
-        $rt = Read-RuntimeInfo
-        if (-not $rt -or -not $rt.pid -or -not $rt.shutdownToken) {
-            Write-Host "FanBox runtime info not found ($RuntimeFile). App may not be running."
-            break
-        }
-        $proc = Get-Process -Id ([int]$rt.pid) -ErrorAction SilentlyContinue
-        if (-not $proc) {
-            Write-Host "FanBox process (PID=$($rt.pid)) is not running. Cleaning stale runtime.json."
-            Remove-Item -LiteralPath $RuntimeFile -Force -ErrorAction SilentlyContinue
-            break
-        }
-        $targetPort = if ($rt.port) { [int]$rt.port } else { $Port }
-        $uri = "http://127.0.0.1:$targetPort/api/app/shutdown"
-        $headers = @{ 'X-FanBox-Shutdown-Token' = [string]$rt.shutdownToken }
-        $body = (@{ force = [bool]$Force } | ConvertTo-Json -Compress)
-        try {
-            Invoke-RestMethod -Method Post -Uri $uri -Headers $headers -ContentType 'application/json' -Body $body -TimeoutSec 5 | Out-Null
-            Write-Host "Graceful shutdown requested for FanBox (PID=$($rt.pid))..."
-        } catch {
-            Write-Host "[WARN] Shutdown API call failed: $($_.Exception.Message)"
-        }
-        $deadline = (Get-Date).AddSeconds(8)
-        while ((Get-Date) -lt $deadline) {
-            if (-not (Get-Process -Id ([int]$rt.pid) -ErrorAction SilentlyContinue)) {
-                Write-Host "[OK] FanBox exited cleanly."
-                exit 0
-            }
-            Start-Sleep -Milliseconds 250
-        }
-        if ($Force) {
-            Write-Host "[WARN] Timed out waiting for graceful exit; forcing stop of PID=$($rt.pid)..."
-            Stop-Process -Id ([int]$rt.pid) -Force -ErrorAction SilentlyContinue
-        } else {
-            Write-Host "[INFO] FanBox is still running (may be awaiting your confirmation dialog in window). Pass -Force to force quit."
-        }
+        Stop-FanBox -AskConfirm:$Confirm -HardFallback:$Force | Out-Null
+        break
+    }
+    'restart' {
+        Write-Host "Restarting FanBox..."
+        Stop-FanBox -AskConfirm:$false -HardFallback:$true | Out-Null
+        Start-FanBox
         break
     }
     'start' {
-        if (-not (Test-Path -LiteralPath $ElectronExe)) {
-            Write-Error "Electron binary missing at $ElectronExe. Please run npm ci and extract Electron."
-            exit 1
-        }
-        New-Item -ItemType Directory -Path $FanBoxDir -Force | Out-Null
-        Clear-PollutedEnv
-
-        # 首次启动自动补齐带 AppUserModelId 的开始菜单快捷方式
-        if (-not (Test-Path -LiteralPath $ShortcutPath)) {
-            Ensure-StartMenuShortcut -Quiet
-        }
-
-        # 检查是否已有实例在运行：直接触发单实例锁聚焦已有窗口，不报错不抢端口
-        $rt = Read-RuntimeInfo
-        if ($rt -and $rt.pid -and (Get-Process -Id ([int]$rt.pid) -ErrorAction SilentlyContinue) -and (Test-PortReady $Port '/api/health')) {
-            Write-Host "FanBox is already running (PID=$($rt.pid)). Focusing existing window..."
-            Start-Process -FilePath $ElectronExe -ArgumentList @('.') -WorkingDirectory $RepoRoot -WindowStyle Hidden
-            exit 0
-        }
-
-        $env:FANBOX_PORT = [string]$Port
-        $env:FANBOX_AGY_ONLY = '1'
-        $argList = @('.')
-        if (-not $NoCdp) { $argList += '--remote-debugging-port=9223' }
-
-        Start-Process -FilePath $ElectronExe `
-            -ArgumentList $argList `
-            -WorkingDirectory $RepoRoot `
-            -WindowStyle Hidden `
-            -RedirectStandardOutput $LogFile `
-            -RedirectStandardError $ErrLogFile | Out-Null
-
-        # 核验 4567 与 4568 双端口就绪
-        $ok1 = $false; $ok2 = $false
-        $deadline = (Get-Date).AddSeconds(15)
-        while ((Get-Date) -lt $deadline) {
-            if (-not $ok1) { $ok1 = Test-PortReady $Port '/api/health' }
-            if (-not $ok2) { $ok2 = Test-PortReady ($Port + 1) '/fs/' }
-            if ($ok1 -and $ok2) { break }
-            Start-Sleep -Milliseconds 250
-        }
-        if ($ok1 -and $ok2) {
-            $rt2 = Read-RuntimeInfo
-            Write-Host "[OK] FanBox started (PID=$(if ($rt2) { $rt2.pid } else { '?' })) - main:$Port preview:$($Port+1)$(if (-not $NoCdp) { ' cdp:9223' })"
-        } else {
-            Write-Warning "FanBox launched but ports not all ready yet (main:$Port=$ok1, preview:$($Port+1)=$ok2). Check $ErrLogFile"
-        }
+        Start-FanBox
         break
     }
 }
