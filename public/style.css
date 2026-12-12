@@ -5,9 +5,9 @@
   /* 系统字体打头：mac 上即 SF Pro / SF Mono，原生质感；不依赖任何 webfont，离线一致 */
   --font-ui: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Segoe UI", "Inter", sans-serif;
   --font-display: var(--font-ui);
-  --font-mono: ui-monospace, "SF Mono", Menlo, "JetBrains Mono", monospace;
+  --font-mono: ui-monospace, "Cascadia Mono", "Consolas", "SF Mono", Menlo, "JetBrains Mono", monospace;
   /* 内嵌终端字体：优先用户装的 Nerd Font（starship/powerline 字形才不变 tofu），没装回退系统等宽 */
-  --font-term: "JetBrainsMono Nerd Font", "MesloLGS NF", "FiraCode Nerd Font", "Hack Nerd Font", "Symbols Nerd Font Mono", ui-monospace, "SF Mono", Menlo, monospace;
+  --font-term: "JetBrainsMono Nerd Font", "MesloLGS NF", "FiraCode Nerd Font", "Hack Nerd Font", "Symbols Nerd Font Mono", "Cascadia Mono", "Consolas", ui-monospace, "SF Mono", Menlo, monospace;
   --font-fname: var(--font-ui);
 }
 
@@ -1447,7 +1447,12 @@ body { transition: background-color 0.28s ease, color 0.28s ease; }
 #app.cockpit #terminal-panel { flex: 1 1 auto !important; width: auto !important; height: auto !important; }
 #app.cockpit #term-body { flex: 1 1 auto; display: flex; flex-direction: row; min-height: 0; min-width: 0; position: relative; overflow: hidden; }
 #app.cockpit #xterm-host { flex: 1 1 0; min-width: 220px; }
-/* ==== 二开: agy / devin / codex 专版视觉优化（仅作用于 .is-agy，Claude Code 保持原样一像素不动）==== */
+#app.cockpit #xterm-host:empty::after {
+  content: '从左侧选择或新建会话，或点击右上角 ＋ 打开终端';
+  position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+  color: var(--text-dim); font-size: 13px; letter-spacing: 0.02em; pointer-events: none;
+}
+/* ==== 二开: agy / devin / codex 专版视觉优化（.is-agy 1.42 行高，Codex 1.2 行高 + WebGL 底条优化，Claude Code 保持原样）==== */
 #xterm-host[style*="background-image"]:has(> .xterm-instance.is-agy.show) { box-shadow: inset 0 0 0 9999px rgba(10, 12, 16, 0.28); }
 .xterm-instance.is-devin .xterm.enable-mouse-events { cursor: text; }
 #app.cockpit #preview-resizer { cursor: col-resize !important; flex: 0 0 9px; width: 9px; margin: 0 -4px; height: auto; z-index: 15; }
@@ -1526,6 +1531,29 @@ body:has(#preview-resizer.dragging) #preview { transition: none !important; }
 .proj-li:hover .proj-add { opacity: 0.7; }
 .proj-li .proj-add:hover { opacity: 1; color: var(--accent); background: var(--bg-3); }
 
+/* ==== 二开: 快速入口目录行专属操作按钮（新建文件夹 / 在此启动反重力·GPT）+ 带图标菜单 + 建目录直达弹窗 ==== */
+.nav-dir-acts { margin-left: auto; flex-shrink: 0; display: inline-flex; align-items: center; gap: 2px; opacity: 0; transition: opacity 0.12s; }
+.nav-list li:hover > .nav-dir-acts, .nav-list li:focus-within > .nav-dir-acts { opacity: 1; }
+.nav-dir-acts + .unfav { margin-left: 2px; }
+.nav-dir-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 20px; height: 20px; border-radius: 4px; color: var(--text-dim);
+  transition: background-color 0.12s, color 0.12s;
+}
+.nav-dir-btn:hover { color: var(--accent); background: var(--bg-2); }
+.ctx-item { display: flex; align-items: center; gap: 8px; }
+.ctx-item .ctx-ic { width: 14px; height: 14px; flex-shrink: 0; object-fit: contain; }
+.ctx-item .ctx-sub { margin-left: auto; padding-left: 12px; font-size: 11px; color: var(--text-faint); }
+.input-dialog.newdir-dialog { width: 490px; max-width: 94vw; }
+.newdir-path-hint { margin-top: 8px; font-size: 11.5px; color: var(--text-faint); font-family: var(--font-mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.newdir-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 16px; flex-wrap: wrap; }
+.newdir-actions-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.newdir-actions button { display: inline-flex; align-items: center; gap: 6px; padding: 7px 12px; }
+.newdir-actions button img { width: 14px; height: 14px; object-fit: contain; }
+.newdir-actions button.btn-gpt { background: #10a37f; border-color: #10a37f; color: #fff; font-weight: 600; }
+.newdir-actions button.btn-gpt:hover { filter: brightness(1.08); color: #fff; border-color: #10a37f; }
+/* ==== /二开 ==== */
+
 /* session 行：圆点按四态着色，引擎小图标区分 Claude Code / Antigravity，文字亮/灰表示打开态 */
 .sess-list { padding-left: 20px; }
 .sess-li { position: relative; gap: 6px; }
@@ -1555,10 +1583,11 @@ body:has(#preview-resizer.dragging) #preview { transition: none !important; }
 
 /* 设置面板 · 终端字体行 */
 .agents-pop .ap-font { cursor: default; }
-.agents-pop .ap-font input { background: var(--bg); border: 1px solid var(--border); border-radius: 6px; color: var(--text); font-size: 12px; padding: 4px 7px; font-family: var(--font-mono); }
-.agents-pop .ap-font .ap-font-family { flex: 1; min-width: 0; }
+.agents-pop .ap-font input, .agents-pop .ap-font select { background: var(--bg); border: 1px solid var(--border); border-radius: 6px; color: var(--text); font-size: 12px; padding: 4px 7px; font-family: var(--font-mono); }
+.agents-pop .ap-font .ap-font-family { flex: 1; min-width: 0; font-family: var(--font-ui); }
 .agents-pop .ap-font .ap-font-size { width: 52px; }
-.agents-pop .ap-font input:focus { outline: none; border-color: var(--accent); }
+.agents-pop .ap-font .ap-font-weight { width: 64px; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; color: var(--text); font-size: 12px; padding: 4px 5px; font-family: var(--font-mono); }
+.agents-pop .ap-font input:focus, .agents-pop .ap-font select:focus { outline: none; border-color: var(--accent); }
 /* 设置面板 · 终端皮肤垫图行 */
 .agents-pop .ap-bg .ap-bg-mask { flex: 1; min-width: 0; padding: 0; accent-color: var(--accent); border: none; background: transparent; }
 .agents-pop .ap-bg .ghost-btn { font-size: 12px; padding: 3px 9px; }
@@ -1900,3 +1929,54 @@ body:has(#preview-resizer.dragging) #preview { transition: none !important; }
   border-radius: 2px; pointer-events: none !important;
 }
 /* ==== /二开: term-search ==== */
+
+/* ==== 二开: win-agy —— Windows 原生 TitleBarOverlay 适配与纯 agy 极简驾驶舱 ==== */
+/* 1. Windows 窗口顶栏适配：去 macOS 红绿灯留白，仅在最上缘 #topbar 右侧留出 Overlay 按钮位，不占 .term-head Tab 空间 */
+html.win32 #app.sidebar-collapsed #topbar { padding-left: 14px; }
+html.win32.desktop #sidebar { padding-top: 14px; background-color: var(--panel); }
+html.win32.desktop #topbar {
+  min-height: 38px;
+  padding-right: 144px;
+  -webkit-app-region: drag;
+}
+html.win32.desktop #topbar button,
+html.win32.desktop #topbar .breadcrumb,
+html.win32.desktop #topbar .crumb,
+html.win32.desktop #topbar .seg,
+html.win32.desktop #topbar .toggle,
+html.win32.desktop #topbar input,
+html.win32.desktop #topbar a { -webkit-app-region: no-drag; }
+/* Windows 全屏或悬浮预览顶栏不压住原生窗口按钮 */
+html.win32.desktop .cockpit-preview.pv-overlay { top: 38px; }
+
+/* 2. 纯 agy 极简驾驶舱（.agy-only）：侧栏与终端栏严格减法 */
+html.agy-only #skills-entry,
+html.agy-only #cron-entry,
+html.agy-only #usage-sec,
+html.agy-only #power-sec { display: none !important; }
+/* 终端栏右上角仅保留：#agent-config（设置）、#term-search-btn（搜索）、#term-mute（喇叭）、#term-newtab（＋） */
+html.agy-only .term-actions > button[data-agent],
+html.agy-only #term-wechat,
+html.agy-only #file-follow,
+html.agy-only #term-max,
+html.agy-only #term-dock,
+html.agy-only #term-replay,
+html.agy-only #term-close { display: none !important; }
+
+/* 路径歧义候选弹窗 */
+.path-pick-pop {
+  position: fixed; z-index: 320; min-width: 320px; max-width: 560px; max-height: 340px;
+  overflow-y: auto; background: var(--bg-2); border: 1px solid var(--border);
+  border-radius: var(--radius); box-shadow: var(--shadow); padding: 6px;
+}
+.path-pick-pop .pp-head {
+  padding: 5px 8px; font-size: 11px; color: var(--text-dim);
+  border-bottom: 1px solid var(--border); margin-bottom: 4px;
+}
+.path-pick-pop .pp-item {
+  display: block; width: 100%; text-align: left; background: transparent; border: none;
+  color: var(--text); font-family: var(--font-mono); font-size: 12px; padding: 6px 8px;
+  border-radius: 5px; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.path-pick-pop .pp-item:hover { background: var(--accent-soft); color: var(--accent); }
+/* ==== /二开: win-agy ==== */

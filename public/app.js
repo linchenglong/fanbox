@@ -301,7 +301,7 @@ const CODE_BADGES = {
 const ARCHIVE_EXT = new Set(['zip', 'rar', '7z', 'gz', 'tar', 'tgz', 'bz2', 'xz']);
 // 终端裸文件名识别的扩展名白名单：没有它 e.g/node.js/v1.2 这类词全是误报下划线
 // 首尾边界都含全角胶水标点：「生成了 a.png、b.png」顿号列举的两个名字才都识别得到
-const TERM_LINK_RE_BARE = /(?<=^|[\s'"`(\[（【>：:=；，。、？！])[\p{L}\p{N}_@][\p{L}\p{N}_.\-@/]*\.(?:md|markdown|txt|pdf|png|jpe?g|gif|webp|svg|avif|heic|icns|ico|mp4|mov|webm|mkv|mp3|wav|m4a|flac|json|jsonl|js|mjs|cjs|ts|tsx|jsx|css|scss|sass|less|html?|xml|ya?ml|toml|ini|conf|lock|log|sh|zsh|bash|py|rb|go|rs|java|kt|swift|c|h|cpp|hpp|cs|php|sql|csv|tsv|xlsx?|docx?|pptx?|key|numbers|pages|zip|tar|gz|tgz|dmg|app|plist|epub|srt|vtt|command)(?=$|[.\s'"`)\],:;。，）】、？！；：])/gu;
+const TERM_LINK_RE_BARE = /(?<=^|[\s'"`(\[（【>：:=；，。、？！])[\p{L}\p{N}_@][\p{L}\p{N}_.\-@/\\]*\.(?:md|markdown|txt|pdf|png|jpe?g|gif|webp|svg|avif|heic|icns|ico|mp4|mov|webm|mkv|mp3|wav|m4a|flac|json|jsonl|js|mjs|cjs|ts|tsx|jsx|css|scss|sass|less|html?|xml|ya?ml|toml|ini|conf|lock|log|sh|zsh|bash|ps1|bat|cmd|py|rb|go|rs|java|kt|swift|c|h|cpp|hpp|cs|php|sql|csv|tsv|xlsx?|docx?|pptx?|key|numbers|pages|zip|tar|gz|tgz|dmg|app|plist|epub|srt|vtt|command)(?=$|[.\s'"`)\],:;。，）】、？！；：])/gu;
 // 文件夹：干净扁平的单色实心文件夹（强色 + 简洁几何，不做作）
 function gFolder(size, color) {
   return `<svg class="rich-glyph" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none">`
@@ -379,10 +379,68 @@ function fmtTime(ms) {
   if (diff < 604800000) return `${Math.floor(diff / 86400000)} 天前`;
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
-// 跨平台路径处理：用服务端返回的分隔符
-function dirOf(p) { const i = p.lastIndexOf(state.sep); return i > 0 ? p.slice(0, i) : p; }
-function baseOf(p) { const parts = p.split(state.sep).filter(Boolean); return parts[parts.length - 1] || p; }
-function tilde(p) { return state.home && p.startsWith(state.home) ? '~' + p.slice(state.home.length) : p; }
+// ==== 二开: win-agy —— 平台判断与统一三套路径编解码（盘符根/UNC/POSIX 全兼容）====
+function isWinPlatform() {
+  return state.platform === 'win32' || (window.fanboxEnv && window.fanboxEnv.platform === 'win32');
+}
+function isAgyOnly() {
+  if (typeof state.agyOnly === 'boolean') return state.agyOnly;
+  if (window.fanboxEnv && typeof window.fanboxEnv.agyOnly === 'boolean') return window.fanboxEnv.agyOnly;
+  return isWinPlatform();
+}
+function isAbsPath(p) {
+  if (!p || typeof p !== 'string') return false;
+  return p.startsWith('/') || p.startsWith('~') || /^[A-Za-z]:[\\/]/.test(p) || /^\\\\[^\\]+\\[^\\]+/.test(p);
+}
+function toFsUrlPath(abs) {
+  let s = String(abs || '').trim();
+  if (!s) return '/fs/';
+  if (s.startsWith('\\\\')) {
+    const parts = s.slice(2).split(/[\\/]+/).filter(Boolean).map(encodeURIComponent);
+    return '/fs/__unc__/' + parts.join('/');
+  }
+  if (/^\/[A-Za-z]:[\\/]/.test(s)) s = s.slice(1);
+  if (/^[A-Za-z]:/.test(s)) {
+    const drive = s.slice(0, 2).toUpperCase();
+    const rest = s.slice(2).replace(/\\/g, '/').split('/').filter(Boolean).map(encodeURIComponent);
+    return '/fs/' + drive + (rest.length ? '/' + rest.join('/') : '/');
+  }
+  const segs = s.replace(/\\/g, '/').split('/').filter(Boolean).map(encodeURIComponent);
+  return '/fs/' + segs.join('/');
+}
+function dirOf(p) {
+  const s = String(p || '');
+  if (!s) return s;
+  if (/^[A-Za-z]:[\\/]/.test(s) || s.startsWith('\\\\')) {
+    const norm = s.replace(/\//g, '\\');
+    const uncRoot = norm.match(/^(\\\\[^\\]+\\[^\\]+)\\*$/);
+    if (uncRoot) return uncRoot[1] + '\\';
+    if (/^[A-Za-z]:\\*$/.test(norm)) return norm.slice(0, 2) + '\\';
+    const trimmed = norm.replace(/\\+$/, '');
+    const i = trimmed.lastIndexOf('\\');
+    if (i <= 2 && /^[A-Za-z]:/.test(trimmed)) return trimmed.slice(0, 2) + '\\';
+    const uncParent = trimmed.slice(0, i);
+    if (/^\\\\[^\\]+\\[^\\]+$/.test(uncParent)) return uncParent + '\\';
+    return i > 0 ? uncParent : trimmed;
+  }
+  const trimmed = s === '/' ? '/' : s.replace(/\/+$/, '');
+  const i = trimmed.lastIndexOf('/');
+  return i > 0 ? trimmed.slice(0, i) : (i === 0 ? '/' : trimmed);
+}
+function baseOf(p) {
+  const s = String(p || '');
+  if (!s) return '';
+  const parts = s.split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] || s;
+}
+function tilde(p) {
+  if (!state.home || !p) return p;
+  if (isWinPlatform()) {
+    return p.toLowerCase().startsWith(state.home.toLowerCase()) ? '~' + p.slice(state.home.length) : p;
+  }
+  return p.startsWith(state.home) ? '~' + p.slice(state.home.length) : p;
+}
+// ==== /二开: win-agy ====
 function isFav(path) { return state.favorites.some((f) => f.path === path); }
 function toast(msg, isErr) {
   const t = $('#toast');
@@ -423,11 +481,12 @@ const isMdName = (n) => /\.(md|markdown)$/i.test(String(n || ''));
 async function navigate(p, pushHistory = true) {
   if (!await guardDirty()) return;
   if (pushHistory && !follow.navving) restoreFileAreaIfHidden(); // 用户主动导航时，终端铺满/全铺就退出，让文件区回来
+  p = stripWinExtPrefix(p);
   try {
     const data = await api('/api/list?path=' + encodeURIComponent(p));
     if (data.error) { toast('无法打开：' + data.error, true); return; }
     if (pushHistory && state.cwd) state.history.push(state.cwd);
-    state.cwd = data.path;
+    state.cwd = stripWinExtPrefix(data.path);
     try { window.fanboxWechat && window.fanboxWechat.setCwd(state.cwd); } catch { /* 微信 ClawBot 的 agent 工作目录跟随当前项目 */ }
     state.entries = data.entries;
     state.project = data.project;
@@ -454,8 +513,12 @@ function updateWatches() {
   if (window.fanboxFs.watchSet) window.fanboxFs.watchSet([...dirs]);
   else window.fanboxFs.watch(state.cwd); // 旧版主进程兜底
 }
-// shell 单引号转义（用于把路径塞进终端 cd 命令）
-function shQuote(s) { return `'${String(s).replace(/'/g, `'\\''`)}'`; }
+// shell 单引号转义（PowerShell 用 ''，POSIX 用 '\''）
+function shQuote(s) {
+  const str = String(s);
+  if (isWinPlatform()) return `'${str.replace(/'/g, "''")}'`;
+  return `'${str.replace(/'/g, `'\\''`)}'`;
+}
 function goBack() { if (state.history.length) navigate(state.history.pop(), false); }
 function goUp() { if (state.parent && state.parent !== state.cwd) navigate(state.parent); }
 
@@ -474,8 +537,8 @@ function renderBreadcrumb() {
     const el = document.createElement('span');
     el.className = 'crumb' + (i === arr.length - 1 ? ' last' : '');
     if (c.name === '/') el.innerHTML = ic('monitor', 'currentColor', 15);
-    else el.textContent = c.name;
-    el.onclick = () => navigate(c.path);
+    else el.textContent = stripWinExtPrefix(c.name);
+    el.onclick = () => navigate(stripWinExtPrefix(c.path));
     bc.appendChild(el);
   });
   // 项目配对色点：当前浏览目录落在某个终端的项目里 → 末级面包屑挂同款色，和终端标签图标呼应
@@ -784,12 +847,18 @@ async function openPreview(e) {
   renderPreviewFoot(e);
   const k = e.kind;
   if (k === 'image') {
-    // 预览用中等缩略图（秒开）。heic/heif/tiff 浏览器无法直接渲染原图，统一走 sips 缩略图端点
+    // 预览用中等缩略图（秒开）。heic/heif/tiff 浏览器无法直接渲染原图；Windows 明确提示并用本机应用打开
     const exi = (e.name.split('.').pop() || '').toLowerCase();
-    const nativeImg = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp', 'ico', 'avif'].includes(exi);
-    const fallback = nativeImg ? `/api/raw?path=${encodeURIComponent(e.path)}&v=${e.mtime || 0}` : `/api/thumb?path=${encodeURIComponent(e.path)}&w=1600&v=${e.mtime || 0}`;
-    body.innerHTML = `<img class="pv-img" src="/api/thumb?path=${encodeURIComponent(e.path)}&w=1000&v=${e.mtime || 0}" title="点击放大" onerror="this.onerror=null;this.src='${fallback}'">`;
-    body.querySelector('.pv-img').onclick = () => lightbox(e.path, nativeImg, e.mtime);
+    if (isWinPlatform() && (exi === 'heic' || exi === 'heif')) {
+      body.innerHTML = `<div class="empty-state"><div class="big">${iconSvg(e, 48)}</div>Windows 暂不支持原地预览 HEIC 图片<br><br><button class="ghost-btn" id="heic-open-btn">用本机应用打开</button></div>`;
+      const btn = body.querySelector('#heic-open-btn');
+      if (btn) btn.onclick = () => openFromPreview(e.path);
+    } else {
+      const nativeImg = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp', 'ico', 'avif'].includes(exi);
+      const fallback = nativeImg ? `/api/raw?path=${encodeURIComponent(e.path)}&v=${e.mtime || 0}` : `/api/thumb?path=${encodeURIComponent(e.path)}&w=1600&v=${e.mtime || 0}`;
+      body.innerHTML = `<img class="pv-img" src="/api/thumb?path=${encodeURIComponent(e.path)}&w=1000&v=${e.mtime || 0}" title="点击放大" onerror="this.onerror=null;this.src='${fallback}'">`;
+      body.querySelector('.pv-img').onclick = () => lightbox(e.path, nativeImg, e.mtime);
+    }
   } else if (k === 'video') {
     body.innerHTML = `<video controls src="/api/raw?path=${encodeURIComponent(e.path)}"></video>`;
   } else if (k === 'audio') {
@@ -863,14 +932,46 @@ function fixLocalImages(root, srcPath, dispW) {
     if (!raw || /^(https?:|data:|blob:|\/api\/|\/fs\/)/i.test(raw)) return;
     let rel = raw.split('#')[0].split('?')[0];
     try { rel = decodeURIComponent(rel); } catch { /* 本来就没编码 */ }
-    const abs = rel.startsWith('/') ? rel : normPath(base + '/' + rel);
+    const abs = isAbsPath(rel) ? normPath(rel) : normPath(base + '/' + rel);
     im.setAttribute('src', dispW && canThumb(abs) ? thumbUrl(abs, dispW) : '/api/raw?path=' + encodeURIComponent(abs));
   });
 }
-// 折掉路径里的 ./ 和 ../，让相对图片路径能拼成真实绝对路径
+// ==== 二开: win-agy —— 剥离 Windows 扩展长路径前缀（\\?\C:\... / \\?\UNC\... / \\.\C:\...）====
+function stripWinExtPrefix(p) {
+  const s = String(p || '');
+  if (/^\\\\\?\\UNC[\\/]/i.test(s)) return '\\\\' + s.slice(8);
+  if (/^\\\\[?.]\\[A-Za-z]:/.test(s)) return s.slice(4);
+  return s;
+}
+// ==== /二开: win-agy ====
+// 折掉路径里的 ./ 和 ../，让相对图片路径能拼成真实绝对路径（兼容 Windows 盘符与 UNC）
 function normPath(p) {
+  let s = stripWinExtPrefix(p);
+  if (!s) return '';
+  if (s.startsWith('\\\\') || s.startsWith('//')) {
+    const parts = s.replace(/^(\\\\|\/\/)/, '').split(/[\\/]+/);
+    const host = parts.shift() || '', share = parts.shift() || '';
+    const out = [];
+    for (const seg of parts) {
+      if (!seg || seg === '.') continue;
+      if (seg === '..') out.pop();
+      else out.push(seg);
+    }
+    return '\\\\' + host + '\\' + share + (out.length ? '\\' + out.join('\\') : '\\');
+  }
+  if (/^\/[A-Za-z]:[\\/]/.test(s)) s = s.slice(1);
+  if (/^[A-Za-z]:/.test(s)) {
+    const drive = s.slice(0, 2).toUpperCase();
+    const out = [];
+    for (const seg of s.slice(2).split(/[\\/]+/)) {
+      if (!seg || seg === '.') continue;
+      if (seg === '..') out.pop();
+      else out.push(seg);
+    }
+    return drive + '\\' + out.join('\\');
+  }
   const out = [];
-  for (const seg of p.split('/')) {
+  for (const seg of s.split('/')) {
     if (!seg || seg === '.') continue;
     if (seg === '..') out.pop();
     else out.push(seg);
@@ -895,7 +996,7 @@ function csvTable(text, delim) {
 // 指向「预览专用端口」(主端口+1)：那个源只出文件、不含 /api，且与 App 跨源——
 // 配合 iframe 的 allow-same-origin，页面能完整交互又碰不到 App 本体（防接管/删文件）。
 function fsUrl(p, mtime) {
-  const segs = '/fs/' + p.split('/').filter(Boolean).map(encodeURIComponent).join('/') + '?v=' + (mtime || 0);
+  const segs = toFsUrlPath(p) + '?v=' + (mtime || 0);
   const base = (location.protocol === 'http:' && location.port)
     ? `${location.protocol}//${location.hostname}:${Number(location.port) + 1}` : '';
   return base + segs;
@@ -1012,6 +1113,9 @@ async function closePreview() {
   $('#preview').classList.add('hidden');
   $('#preview-resizer').classList.add('hidden');
   $('#preview-body').innerHTML = ''; // ==== 二开: 关预览即清 DOM，防止旧预览节点/样式残留 ====
+  $('#preview-title').textContent = '';
+  $('#preview-actions').innerHTML = '';
+  $('#preview-foot').innerHTML = '';
   applySelection(null);
   // ==== 二开: cockpit ==== 关闭右侧预览只解绑当前活跃 tab，并销毁当次 pin 状态恢复默认浮层
   if (cockpitOn()) {
@@ -1606,7 +1710,14 @@ async function mdEditor(e, data, mode = 'rich') {
     .replace(/(?:https?:\/\/localhost:\d+)?\/api\/(?:thumb|raw)\?path=([^)\s"'&]+)(?:&[^)\s"']*)?/g,
       (m, p) => { try { return decodeURIComponent(p); } catch { return m; } })
     .replace(/(?:https?:\/\/localhost:\d+)?\/fs\/([^)\s"']+)/g,
-      (m, s) => { try { return '/' + s.split('?')[0].split('/').filter(Boolean).map(decodeURIComponent).join('/'); } catch { return m; } });
+      (m, s) => {
+        try {
+          const segs = s.split('?')[0].split('/').filter(Boolean).map(decodeURIComponent);
+          if (segs[0] === '__unc__' && segs.length >= 3) return '\\\\' + segs.slice(1).join('\\');
+          if (segs[0] && /^[A-Za-z]:$/.test(segs[0])) return segs[0] + '\\' + segs.slice(1).join('\\');
+          return '/' + segs.join('/');
+        } catch { return m; }
+      });
   let baseMtime = data.mtime;
   let content0 = cleanImgUrls(data.content || ''); // canonical：磁盘原始 markdown（顺手还原历史遗留的内部预览 URL）；唯一事实源，编辑器只从它初始化
   let getValue = null, baseline = '';
@@ -2205,7 +2316,23 @@ function popupMenu(ev, items) {
     if (it.sep) { const s = document.createElement('div'); s.className = 'ctx-sep'; menu.appendChild(s); return; }
     const b = document.createElement('div');
     b.className = 'ctx-item' + (it.danger ? ' danger' : '');
-    b.textContent = it.label;
+    if (it.icon) {
+      const im = document.createElement('img');
+      im.className = 'ctx-ic';
+      im.src = it.icon;
+      im.alt = '';
+      im.draggable = false;
+      b.appendChild(im);
+    }
+    const sp = document.createElement('span');
+    sp.textContent = it.label;
+    b.appendChild(sp);
+    if (it.sub) {
+      const sub = document.createElement('span');
+      sub.className = 'ctx-sub';
+      sub.textContent = it.sub;
+      b.appendChild(sub);
+    }
     b.onclick = () => { closeContextMenu(); it.fn(); };
     menu.appendChild(b);
   });
@@ -2217,6 +2344,115 @@ function popupMenu(ev, items) {
 
 // ---------- 侧边栏 ----------
 // 侧栏目录树：目录项带展开箭头，点箭头逐级懒加载子目录（只列文件夹），点行本身仍是跳转
+// ==== 二开: 快速入口双引擎动作 —— 悬停提供「新建文件夹（一步直达开反重力/GPT）」与「在此启动」，与下方 Agent 项目的 ＋ 彻底区分 ====
+function openAgentLaunchMenu(ev, dirPath) {
+  if (isAgyOnly()) {
+    popupMenu(ev, [
+      { label: '反重力', sub: 'Antigravity', icon: SESS_AGENTS.agy.icon, fn: () => launchNewSession(dirPath, 'agy') },
+      { label: 'GPT', sub: 'Codex CLI', icon: SESS_AGENTS.codex.icon, fn: () => launchNewSession(dirPath, 'codex') },
+    ]);
+    return;
+  }
+  popupMenu(ev, [
+    { label: '新建 Claude Code 会话', icon: SESS_AGENTS.claude.icon, fn: () => launchNewSession(dirPath, 'claude') },
+    { label: '新建反重力 (Antigravity) 会话', icon: SESS_AGENTS.agy.icon, fn: () => launchNewSession(dirPath, 'agy') },
+    { label: '新建 Devin 会话', icon: SESS_AGENTS.devin.icon, fn: () => launchNewSession(dirPath, 'devin') },
+    { label: '新建 GPT (Codex) 会话', icon: SESS_AGENTS.codex.icon, fn: () => launchNewSession(dirPath, 'codex') },
+  ]);
+}
+
+function newFolderLaunchDialog(parentDir, parentName, onCreated) {
+  const ov = document.createElement('div');
+  ov.className = 'input-overlay';
+  const sep = state.sep || (isWinPlatform() ? '\\' : '/');
+  const cleanParent = String(parentDir || '').replace(/[\\/]+$/, '');
+  ov.innerHTML = `<div class="input-dialog newdir-dialog">
+    <div class="input-title">在「${escapeHtml(parentName || baseOf(parentDir) || parentDir)}」新建文件夹</div>
+    <input class="input-field" value="" placeholder="输入新文件夹名称，例如：春季招生方案" spellcheck="false">
+    <div class="newdir-path-hint"></div>
+    <div class="input-actions newdir-actions">
+      <button class="ghost-btn" data-act="cancel">取消</button>
+      <div class="newdir-actions-right">
+        <button class="ghost-btn" data-act="create">仅创建</button>
+        <button class="primary" data-act="agy"><img src="${SESS_AGENTS.agy.icon}" alt="">创建并开反重力</button>
+        <button class="btn-gpt" data-act="codex"><img src="${SESS_AGENTS.codex.icon}" alt="">创建并开 GPT</button>
+      </div>
+    </div>
+  </div>`;
+  document.body.appendChild(ov);
+  const inp = ov.querySelector('.input-field');
+  const hint = ov.querySelector('.newdir-path-hint');
+  const updateHint = () => {
+    const v = inp.value.trim();
+    hint.textContent = v ? `将创建：${cleanParent}${sep}${v}` : `目标父目录：${parentDir}`;
+  };
+  updateHint();
+  inp.addEventListener('input', updateHint);
+  inp.focus();
+
+  let busy = false;
+  const close = () => ov.remove();
+  const submit = async (launchAgent) => {
+    if (busy) return;
+    const folderName = inp.value.trim();
+    if (!folderName) { toast('请先输入文件夹名称', true); inp.focus(); return; }
+    if (/[\\/:*?"<>|]/.test(folderName) || folderName === '.' || folderName === '..') {
+      toast('文件夹名不能包含 / \\ : * ? " < > |', true);
+      inp.focus();
+      return;
+    }
+    busy = true;
+    try {
+      const res = await apiPost('/api/create', { path: parentDir, name: folderName, type: 'dir' });
+      if (!res || !res.ok || !res.path) {
+        toast('创建失败：' + ((res && res.error) || '未知错误'), true);
+        busy = false;
+        inp.focus();
+        return;
+      }
+      close();
+      if (typeof onCreated === 'function') await onCreated(res.path);
+      if (launchAgent) {
+        await launchNewSession(res.path, launchAgent);
+      } else {
+        toast(`已新建文件夹「${folderName}」`);
+      }
+    } catch (e) {
+      toast('创建失败：' + ((e && e.message) || '请求异常'), true);
+      busy = false;
+      inp.focus();
+    }
+  };
+  ov.querySelector('[data-act=cancel]').onclick = close;
+  ov.querySelector('[data-act=create]').onclick = () => submit('');
+  ov.querySelector('[data-act=agy]').onclick = () => submit('agy');
+  ov.querySelector('[data-act=codex]').onclick = () => submit('codex');
+  ov.onclick = (ev) => { if (ev.target === ov) close(); };
+  inp.addEventListener('keydown', (ev) => {
+    ev.stopPropagation();
+    if (ev.key === 'Escape') { ev.preventDefault(); close(); }
+    else if (ev.key === 'Enter') { ev.preventDefault(); submit(''); }
+  });
+}
+
+async function expandNavSub(li, dirPath, twirl) {
+  const old = li.nextElementSibling;
+  if (old && old.classList.contains('nav-sub')) old.remove();
+  twirl.textContent = '▾';
+  const ul = document.createElement('ul');
+  ul.className = 'nav-list nav-sub';
+  li.after(ul);
+  try {
+    const data = await api('/api/list?path=' + encodeURIComponent(dirPath));
+    const dirs = (data.entries || []).filter((e) => e.isDir && !e.hidden);
+    if (!dirs.length) { ul.innerHTML = '<div class="nav-empty">没有子文件夹</div>'; return; }
+    dirs.forEach((e) => ul.appendChild(navDirLi(e.name, e.path)));
+  } catch { ul.remove(); twirl.textContent = '▸'; }
+}
+
+const NAV_NEWDIR_SVG = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 10v6"/><path d="M9 13h6"/><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>';
+const NAV_LAUNCH_SVG = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>';
+
 function navDirLi(name, p) {
   const li = document.createElement('li');
   li.dataset.path = p;
@@ -2232,30 +2468,56 @@ function navDirLi(name, p) {
   label.className = 'label';
   label.textContent = name;
   label.title = p;
-  li.append(twirl, ico, label);
+  const acts = document.createElement('span');
+  acts.className = 'nav-dir-acts';
+  const btnNew = document.createElement('span');
+  btnNew.className = 'nav-dir-btn nav-dir-new';
+  btnNew.innerHTML = NAV_NEWDIR_SVG;
+  btnNew.title = `在「${name}」下新建文件夹（可一步直达开反重力 / GPT）`;
+  btnNew.onclick = (ev) => {
+    ev.stopPropagation();
+    newFolderLaunchDialog(p, name, () => expandNavSub(li, p, twirl));
+  };
+  const btnLaunch = document.createElement('span');
+  btnLaunch.className = 'nav-dir-btn nav-dir-launch';
+  btnLaunch.innerHTML = NAV_LAUNCH_SVG;
+  btnLaunch.title = `在「${name}」启动反重力 / GPT`;
+  btnLaunch.onclick = (ev) => {
+    ev.stopPropagation();
+    openAgentLaunchMenu(ev, p);
+  };
+  acts.append(btnNew, btnLaunch);
+  li.append(twirl, ico, label, acts);
   li.onclick = () => navigate(p);
+  li.oncontextmenu = (ev) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    popupMenu(ev, [
+      { label: '新建子文件夹…', fn: () => newFolderLaunchDialog(p, name, () => expandNavSub(li, p, twirl)) },
+      { sep: true },
+      { label: '在此打开反重力', sub: 'Antigravity', icon: SESS_AGENTS.agy.icon, fn: () => launchNewSession(p, 'agy') },
+      { label: '在此打开 GPT', sub: 'Codex CLI', icon: SESS_AGENTS.codex.icon, fn: () => launchNewSession(p, 'codex') },
+      { sep: true },
+      { label: isWinPlatform() ? '在资源管理器中显示' : '在 Finder 显示', fn: () => openWith(p, 'reveal') },
+      { label: '复制路径', fn: () => copyPath(p) },
+    ]);
+  };
   makeDraggablePath(li, p);
   return li;
 }
 async function toggleNavSub(li, dirPath, twirl) {
   const old = li.nextElementSibling;
   if (old && old.classList.contains('nav-sub')) { old.remove(); twirl.textContent = '▸'; return; }
-  twirl.textContent = '▾';
-  const ul = document.createElement('ul');
-  ul.className = 'nav-list nav-sub';
-  li.after(ul);
-  try {
-    const data = await api('/api/list?path=' + encodeURIComponent(dirPath));
-    const dirs = (data.entries || []).filter((e) => e.isDir && !e.hidden);
-    if (!dirs.length) { ul.innerHTML = '<div class="nav-empty">没有子文件夹</div>'; return; }
-    dirs.forEach((e) => ul.appendChild(navDirLi(e.name, e.path)));
-  } catch { ul.remove(); twirl.textContent = '▸'; }
+  await expandNavSub(li, dirPath, twirl);
 }
+// ==== /二开 ====
 async function loadRoots() {
   const data = await api('/api/roots');
   state.home = data.home;
   state.platform = data.platform;
   state.sep = data.sep || '/';
+  if (typeof data.agyOnly === 'boolean') state.agyOnly = data.agyOnly;
+  applyPlatformClasses();
   const ul = $('#roots-list');
   ul.innerHTML = '';
   data.roots.forEach((r) => ul.appendChild(navDirLi(r.name, r.path)));
@@ -2310,9 +2572,9 @@ function agoShort(ms) {
 // 点击 session：已开 tab → 切过去；没开 → 按会话所属引擎在项目目录新开 tab 自动续接（命令模板存 config.json）。
 const SESS_AGENTS = {
   claude: { label: 'Claude Code', short: 'Claude', icon: '/assets/agents/claude.svg' },
-  agy: { label: 'Antigravity', short: 'Antigravity', icon: '/assets/agents/agy.svg' },
+  agy: { label: 'Antigravity', short: '反重力', icon: '/assets/agents/agy.svg' },
   devin: { label: 'Devin CLI', short: 'Devin', icon: '/assets/agents/devin.svg' },
-  codex: { label: 'Codex CLI', short: 'Codex', icon: '/assets/agents/codex-badge.svg' },
+  codex: { label: 'GPT (Codex)', short: 'GPT', icon: '/assets/agents/codex-badge.svg' },
 };
 const sessAgentMeta = (agent) => SESS_AGENTS[agent] || SESS_AGENTS.claude;
 
@@ -2341,7 +2603,8 @@ function buildSessionResumeCmd(agent, sid, model) {
   const tpl = agent === 'agy' ? sessUI.agyResumeCmd : (agent === 'devin' ? sessUI.devinResumeCmd : (agent === 'codex' ? sessUI.codexResumeCmd : sessUI.resumeCmd));
   let cmd = tpl.replace('{id}', sid);
   if (model && !/(?:^|\s)--model(?:\s|=)/.test(cmd)) {
-    cmd += ` --model '${String(model).replace(/'/g, `'\\''`)}'`;
+    const qm = isWinPlatform() ? `'${String(model).replace(/'/g, "''")}'` : `'${String(model).replace(/'/g, `'\\''`)}'`;
+    cmd += ` --model ${qm}`;
   }
   return cmd;
 }
@@ -2397,6 +2660,16 @@ async function loadAgentProjects() {
   sessUI.projects = data.projects || [];
   // 置顶的排到各自项目最前（组内仍按 lastT 降序——服务端已排好，stable sort 保序）
   sessUI.projects.forEach((p) => p.sessions.sort((a, b) => (sessUI.pinned.has(b.id) ? 1 : 0) - (sessUI.pinned.has(a.id) ? 1 : 0)));
+  if (loadAgentProjects._seeded) {
+    sessUI.projects.forEach((p) => p.sessions.forEach((s) => {
+      if (s.agent === 'agy' || s.agent === 'codex') handleAgyAuthoritativeStatus(s.id, s.open ? s.status : null, s);
+    }));
+  } else {
+    loadAgentProjects._seeded = true;
+    sessUI.projects.forEach((p) => p.sessions.forEach((s) => {
+      if ((s.agent === 'agy' || s.agent === 'codex') && s.open && s.status) agyAuthStatusMap.set(s.id, s.status);
+    }));
+  }
   adoptLiveSessions();
   adoptByHost(); // 异步不 await：手动/还原 tab 靠注册表反查补标记，认上后自己刷标题
   checkSessionTabsAlive(); // 异步不 await：结果出来自己补高亮
@@ -2414,7 +2687,7 @@ async function loadAgentProjects() {
 function renderSessionNav() {
   const ul = $('#agent-projects-list');
   ul.innerHTML = '';
-  if (!sessUI.projects.length) { ul.innerHTML = '<div class="nav-empty">用 Claude Code、Antigravity 或 Devin 跑过的项目会出现在这里</div>'; return; }
+  if (!sessUI.projects.length) { ul.innerHTML = isAgyOnly() ? '<div class="nav-empty">用反重力 (Antigravity) 或 GPT (Codex) 跑过的项目会出现在这里</div>' : '<div class="nav-empty">用 Claude Code、Antigravity、Devin 或 Codex 跑过的项目会出现在这里</div>'; return; }
   sessUI.projects.forEach((pj) => {
     const li = document.createElement('li');
     li.className = 'proj-li';
@@ -2444,15 +2717,10 @@ function renderSessionNav() {
     const add = document.createElement('span');
     add.className = 'proj-add';
     add.textContent = '＋';
-    add.title = `在 ${pj.name} 新建会话（Claude Code / Antigravity / Devin / Codex）`;
+    add.title = isAgyOnly() ? `在 ${pj.name} 新建会话（反重力 / GPT）` : `在 ${pj.name} 新建会话（Claude Code / 反重力 / Devin / GPT）`;
     add.onclick = (ev) => {
       ev.stopPropagation();
-      popupMenu(ev, [
-        { label: '新建 Claude Code 会话', fn: () => launchNewSession(pj.path, 'claude') },
-        { label: '新建 Antigravity 会话', fn: () => launchNewSession(pj.path, 'agy') },
-        { label: '新建 Devin 会话', fn: () => launchNewSession(pj.path, 'devin') },
-        { label: '新建 Codex 会话', fn: () => launchNewSession(pj.path, 'codex') },
-      ]);
+      openAgentLaunchMenu(ev, pj.path);
     };
     li.append(twirl, ico, label, when, add);
     li.onclick = () => navigate(pj.path); // 选中项目：⌘K / ＋ 终端 都落在这个目录
@@ -2546,9 +2814,9 @@ function togglePinSession(sessId) {
 
 // 点击 session：已有活 tab → 切换；否则在项目目录开 tab、按会话所属引擎（claude / agy / devin / codex）自动跑续接命令。
 // 不真的敲 `cd`——pty spawn 时 cwd 就是项目目录，效果等价且不脏 shell 历史。
+// ==== 二开: win-agy —— 主进程原子占位防连点双开 + 探活四态拦截 ====
 async function openSession(projPath, sessId, agent = 'claude', model = '') {
   if (!term.available()) { toast('内嵌终端不可用（网页版）——请用桌面 App 打开会话', true); return; }
-  // 若调用处未传 model，兜底从 sessUI 最新缓存里按 id 查找非默认 resumeModel（默认模型时为空，走原旧方式不拼 --model）
   if (!model) {
     const hit = sessUI.projects.flatMap((p) => p.sessions).find((x) => x.id === sessId);
     if (hit && hit.resumeModel) model = hit.resumeModel;
@@ -2561,46 +2829,103 @@ async function openSession(projPath, sessId, agent = 'claude', model = '') {
     live.xterm.focus();
     return;
   }
-  // ② 前端没标记但会话确实开着（手动在 FanBox 终端敲 claudex/agy 起的 / 外部宿主跑的）：
-  //    问服务端它跑在哪——FANBOX_TERM_ID 配对到本地 tab 就切过去并补标记；外部宿主则提示，
-  //    绝不再开一个 tab 双开（claude -r 双开写坏 jsonl，agy 双开抢 presence 锁）
-  try {
-    const h = await api('/api/session-host?id=' + encodeURIComponent(sessId) + '&agent=' + encodeURIComponent(agent));
-    if (h && h.open) {
-      if (h.termId) {
-        const s = term.sessions.find((x) => !x.dead && x.id === h.termId);
+  // ② 主进程原子占位（在首个 await 前防连点双击并发双开）
+  let claimed = false;
+  if (window.fanboxPty && typeof window.fanboxPty.claimOpen === 'function') {
+    const c = await window.fanboxPty.claimOpen(sessId);
+    if (c && !c.ok) {
+      if (c.existingTabId) {
+        const s = term.sessions.find((x) => !x.dead && x.id === c.existingTabId);
         if (s) {
-          s.claudeSessionId = sessId; // 补标记，下次点击走 ① 不再询问
-          s.sessionAgent = agent;
-          if (model) s.sessionModel = model;
-          s.claudeProj = projPath;
           if ($('#terminal-panel').classList.contains('hidden')) term.open();
           term.activate(s.id);
           s.xterm.focus();
-          syncSessTabTitles(); // tab 标题换成会话名
-          term.renderTabs(); // 同步 tab 引擎图标与状态圆点
+          return;
+        }
+      }
+      toast('该会话正在打开中，请稍候…');
+      return;
+    }
+    claimed = true;
+  }
+  const releaseClaim = () => {
+    if (claimed && window.fanboxPty && typeof window.fanboxPty.releaseOpen === 'function') {
+      window.fanboxPty.releaseOpen(sessId).catch(() => {});
+      claimed = false;
+    }
+  };
+  try {
+    const h = await api('/api/session-host?id=' + encodeURIComponent(sessId) + '&agent=' + encodeURIComponent(agent));
+    if (h && h.state === 'unknown') {
+      releaseClaim();
+      toast('会话存活状态探测失败，为防冲突暂不重复打开，请稍后重试', true);
+      return;
+    }
+    if (h && (h.open || h.state === 'local' || h.state === 'external')) {
+      if (h.termId && h.termId !== '__pending__') {
+        const s = term.sessions.find((x) => !x.dead && x.id === h.termId);
+        if (s) {
+          s.claudeSessionId = sessId;
+          s.sessionAgent = agent;
+          if (model) s.sessionModel = model;
+          s.claudeProj = projPath;
+          if (h.pid) s.agyPid = h.pid;
+          if (h.startTime) s.agyCreatedAt = h.startTime;
+          if (window.fanboxPty && typeof window.fanboxPty.bindTab === 'function') {
+            window.fanboxPty.bindTab({ tabId: s.id, sid: sessId, agent, source: 'lock', agyPid: h.pid || 0, agyCreatedAt: h.startTime || '' }).catch(() => {});
+          }
+          claimed = false;
+          if ($('#terminal-panel').classList.contains('hidden')) term.open();
+          term.activate(s.id);
+          s.xterm.focus();
+          syncSessTabTitles();
+          term.renderTabs();
           refreshSessionOpenState();
           return;
         }
       }
-      toast(`这个 ${sessAgentMeta(agent).short} 会话正在别的终端（iTerm/Warp/Terminal 等）里运行——别双开，会冲突或写坏会话记录`, true);
+      releaseClaim();
+      if (h.state === 'local' && h.opening) {
+        toast('该会话正在打开中，请稍候…');
+        return;
+      }
+      const extHint = isWinPlatform() ? '外部终端（Windows Terminal / PowerShell 等）' : '别的终端（iTerm/Warp/Terminal 等）';
+      toast(`这个 ${sessAgentMeta(agent).short} 会话正在${extHint}里运行——别双开，会冲突或写坏会话记录`, true);
       return;
     }
-  } catch { /* 服务端查不到就按未打开走，最多是旧行为 */ }
-  const sess = await term.openInDir(projPath, agent);
-  if (!sess || sess.dead) return;
+  } catch {
+    if (isWinPlatform()) {
+      releaseClaim();
+      toast('无法确认会话是否已在外部打开，请稍后重试', true);
+      return;
+    }
+  }
+  let sess = null;
+  try {
+    sess = await term.openInDir(projPath, agent);
+  } catch (err) {
+    releaseClaim();
+    toast('打开终端失败：' + ((err && err.message) || err || '未知错误'), true);
+    return;
+  }
+  if (!sess || sess.dead) { releaseClaim(); return; }
   sess.claudeSessionId = sessId;
   sess.sessionAgent = agent;
   sess.sessionModel = model || '';
   sess.claudeProj = projPath;
   sess.sessSpawnT = Date.now();
+  if (window.fanboxPty && typeof window.fanboxPty.bindTab === 'function') {
+    window.fanboxPty.bindTab({ tabId: sess.id, sid: sessId, agent, source: 'explicit' }).catch(() => {});
+    claimed = false;
+  }
   term.input(sess.id, buildSessionResumeCmd(agent, sessId, model) + '\r');
   sess.xterm.focus();
-  syncSessTabTitles(); // tab 标题立即换成会话名
-  term.renderTabs(); // 立即更新 tab 引擎图标与持久化快照
+  syncSessTabTitles();
+  term.renderTabs();
   refreshSessionOpenState();
   scheduleSessRefresh();
 }
+// ==== /二开: win-agy ====
 
 async function launchNewSession(projPath, agent = 'claude') {
   if (!term.available()) { toast('内嵌终端不可用（网页版）——请用桌面 App 开新会话', true); return; }
@@ -2645,8 +2970,14 @@ function adoptLiveSessions() {
     if (!list) return;
     const cur = t.claudeSessionId ? byId.get(t.claudeSessionId) : null;
     if (t.claudeSessionId && (!cur || cur.open)) return; // 旧会话仍存活或不在当前列表时绝不盲目覆盖
-    const cand = list.find((x) => x.id !== t.claudeSessionId && x.open && (!t.sessionAgent || x.agent === t.sessionAgent) && !claimed.has(x.id) && x.lastT > (t.sessSpawnT || 0));
-    if (!cand) return;
+    const cands = list.filter((x) => x.id !== t.claudeSessionId && x.open && (!t.sessionAgent || x.agent === t.sessionAgent) && !claimed.has(x.id) && x.lastT > (t.sessSpawnT || 0));
+    if (!cands.length) return;
+    if (isWinPlatform()) {
+      // Windows 已有主进程锁+进程树精确绑定，仅在同项目单未绑 Tab 唯一命中时兜底，有歧义严禁猜绑
+      const sameProjUnbound = term.sessions.filter((x) => !x.dead && x.claudeProj === t.claudeProj && !x.claudeSessionId);
+      if (sameProjUnbound.length > 1 || cands.length > 1) return;
+    }
+    const cand = cands[0];
     if (!t.claudeSessionId || (cand.lastT > cur.lastT && cur.lastT < (t.sessSpawnT || 0) + 15000)) {
       t.claudeSessionId = cand.id;
       t.sessionAgent = cand.agent || t.sessionAgent || 'claude';
@@ -2714,6 +3045,7 @@ async function checkSessionTabsAlive() {
       if (Date.now() - (t.sessSpawnT || 0) < 15000) continue; // 刚开的 tab 给 15s 宽限（agent 可能还没起来）
       try {
         const h = await api('/api/session-host?id=' + encodeURIComponent(t.claudeSessionId) + '&agent=' + encodeURIComponent(t.sessionAgent || ''));
+        if (h && h.state === 'unknown') continue; // 探活异常绝不当作关闭，防误摘标
         if (h && h.ok && h.open) { t._aliveMiss = 0; continue; }
         if (h && h.ok && !h.open) {
           // 连续两次探测均未存活才摘标，防止偶发 lsof/ps 抖动误清 sessionAgent 反复拆装 WebGL
@@ -2876,7 +3208,22 @@ function maybeShowGuide() {
   if (localStorage.getItem('fb_guided')) return;
   const ov = document.createElement('div');
   ov.className = 'guide-overlay';
-  ov.innerHTML = `<div class="guide-card">
+  // ==== 二开: win-agy —— Windows 纯 agy 驾驶舱专属首次引导文案 ====
+  const winAgy = isAgyOnly() && isWinPlatform();
+  ov.innerHTML = winAgy
+    ? `<div class="guide-card">
+    <div class="guide-logo">${svgWrap(SVG.box, 'currentColor', 46, true)}</div>
+    <h2>欢迎用 FanBox · Windows agy 驾驶舱</h2>
+    <p>专为 Antigravity (agy) 打造的本地驾驶舱——管理多项目会话、实时状态灯与右侧文件预览：</p>
+    <ul>
+      <li><b>Ctrl+K</b> / <b>Ctrl+Shift+P</b> 多盘全局搜文件；<b>Ctrl+B</b> 折叠侧栏；<b>Ctrl+F</b> / <b>Ctrl+Shift+F</b> 终端检索</li>
+      <li>侧栏项目悬停点 <b>＋</b> 一键开新 <code>agy</code> 会话（默认最高权限），点击历史会话自动续接并防双开</li>
+      <li>点击终端里的路径或链接自动在右侧悬浮展开（Markdown / 代码 / Office / 图片 / HTML），划选文字可甩回终端</li>
+      <li>支持 <b>Shift+Enter</b> / <b>Ctrl+Enter</b> 换行、粘贴截图与多文件、划词自动净化复制</li>
+    </ul>
+    <button id="guide-ok">开始使用</button>
+  </div>`
+    : `<div class="guide-card">
     <div class="guide-logo">${svgWrap(SVG.box, 'currentColor', 46, true)}</div>
     <h2>欢迎用 FanBox</h2>
     <p>vibe coding 的驾驶舱——找文件、跑 agent、看它改、随手改，都在一个窗口：</p>
@@ -2888,6 +3235,7 @@ function maybeShowGuide() {
     </ul>
     <button id="guide-ok">开始使用</button>
   </div>`;
+  // ==== /二开: win-agy ====
   document.body.appendChild(ov);
   $('#guide-ok').onclick = () => { localStorage.setItem('fb_guided', '1'); ov.remove(); };
 }
@@ -3319,6 +3667,93 @@ async function renderAgentButtons() {
 }
 
 // 设置面板：勾选即生效；未安装的显示「未装」，点它复制安装命令
+// ==== 二开: 终端字体本机可用探测（Canvas 度量对比，仅展示本机真实已安装字体，选中即生效）====
+const TERM_FONT_GROUPS = [
+  {
+    label: '等宽编程字体',
+    fonts: [
+      { value: 'Cascadia Mono', label: 'Cascadia Mono' },
+      { value: 'Cascadia Code', label: 'Cascadia Code' },
+      { value: 'JetBrainsMono Nerd Font', label: 'JetBrainsMono Nerd Font' },
+      { value: 'JetBrains Mono', label: 'JetBrains Mono' },
+      { value: 'Sarasa Mono SC', label: '更纱黑体 (Sarasa Mono SC)' },
+      { value: 'Maple Mono NF CN', label: 'Maple Mono NF CN' },
+      { value: 'Maple Mono', label: 'Maple Mono' },
+      { value: 'FiraCode Nerd Font', label: 'FiraCode Nerd Font' },
+      { value: 'Fira Code', label: 'Fira Code' },
+      { value: 'MesloLGS NF', label: 'MesloLGS NF' },
+      { value: 'Hack Nerd Font', label: 'Hack Nerd Font' },
+      { value: 'Hack', label: 'Hack' },
+      { value: 'Source Code Pro', label: 'Source Code Pro' },
+      { value: 'IBM Plex Mono', label: 'IBM Plex Mono' },
+      { value: 'Iosevka', label: 'Iosevka' },
+      { value: 'Ubuntu Mono', label: 'Ubuntu Mono' },
+      { value: 'PT Mono', label: 'PT Mono' },
+      { value: 'SF Mono', label: 'SF Mono' },
+      { value: 'Menlo', label: 'Menlo' },
+      { value: 'Monaco', label: 'Monaco' },
+      { value: 'Consolas', label: 'Consolas' },
+      { value: 'Lucida Console', label: 'Lucida Console' },
+      { value: 'Lucida Sans Typewriter', label: 'Lucida Sans Typewriter' },
+      { value: 'Courier New', label: 'Courier New' },
+      { value: 'NSimSun', label: '新宋体 (NSimSun)' },
+    ],
+  },
+  {
+    label: '清晰中文 / 现代字体',
+    fonts: [
+      { value: 'Microsoft YaHei UI', label: '微软雅黑 UI (Microsoft YaHei UI)' },
+      { value: 'Microsoft YaHei', label: '微软雅黑 (Microsoft YaHei)' },
+      { value: 'Noto Sans SC', label: '思源黑体 (Noto Sans SC)' },
+      { value: 'DengXian', label: '等线 (DengXian)' },
+      { value: 'PingFang SC', label: '苹方 (PingFang SC)' },
+      { value: 'Segoe UI', label: 'Segoe UI' },
+    ],
+  },
+];
+let _termFontCache = null;
+function detectInstalledTermFonts() {
+  if (_termFontCache) return _termFontCache;
+  let ctx = null;
+  try { ctx = document.createElement('canvas').getContext('2d'); } catch { /* */ }
+  const isAvail = (name) => {
+    if (!ctx) return true;
+    const bases = ['monospace', 'sans-serif', 'serif'];
+    const sample = 'mmmmmmmmmmlli10OQWM|中文测试';
+    return bases.some((base) => {
+      ctx.font = `72px ${base}`;
+      const bw = ctx.measureText(sample).width;
+      ctx.font = `72px "${name}", ${base}`;
+      return Math.abs(ctx.measureText(sample).width - bw) > 0.1;
+    });
+  };
+  const out = TERM_FONT_GROUPS.map((g) => ({
+    label: g.label,
+    fonts: g.fonts.filter((f) => isAvail(f.value)),
+  })).filter((g) => g.fonts.length > 0);
+  _termFontCache = out;
+  return out;
+}
+function buildTermFontSelectHtml(curFontVal) {
+  const groups = detectInstalledTermFonts();
+  const known = new Set(groups.flatMap((g) => g.fonts.map((f) => f.value)));
+  const cleanCur = String(curFontVal || '').trim();
+  const hasCur = !cleanCur || known.has(cleanCur);
+  let html = `<option value=""${!cleanCur ? ' selected' : ''}>皮肤默认</option>`;
+  if (cleanCur && !hasCur) {
+    html += `<option value="${escapeHtml(cleanCur)}" selected>${escapeHtml(cleanCur)}（当前）</option>`;
+  }
+  for (const g of groups) {
+    html += `<optgroup label="${escapeHtml(g.label)}">`;
+    for (const f of g.fonts) {
+      html += `<option value="${escapeHtml(f.value)}"${cleanCur === f.value ? ' selected' : ''}>${escapeHtml(f.label)}</option>`;
+    }
+    html += '</optgroup>';
+  }
+  html += '<option value="__custom__">自定义字体…</option>';
+  return html;
+}
+
 const agentsPop = {
   el: null, which: null,
   toggle() { if (this.el) this.close(); else this.open(); },
@@ -3327,23 +3762,35 @@ const agentsPop = {
     const on = new Set(agentState.enabled || AGENT_DEFAULTS);
     const pop = document.createElement('div');
     pop.className = 'agents-pop';
-    pop.innerHTML = `<div class="ap-head">一键启动的 coding agent</div>
+    const agyOnly = isAgyOnly();
+    const defFontName = isWinPlatform() ? 'Cascadia Mono' : 'PT Mono';
+    const savedFont = localStorage.getItem('fb_term_font');
+    const detectedSet = new Set(detectInstalledTermFonts().flatMap((g) => g.fonts.map((f) => f.value)));
+    const curFontVal = savedFont === null ? (detectedSet.has(defFontName) ? defFontName : '') : savedFont;
+    const curWeight = String(term.fontWeight());
+    pop.innerHTML = `${agyOnly ? '' : `<div class="ap-head">一键启动的 coding agent</div>
       <div class="ap-list">${AGENT_REGISTRY.map((a) => `
         <label class="ap-row" data-id="${a.id}">
           <input type="checkbox" ${on.has(a.id) ? 'checked' : ''}>
           <span class="ap-ic" data-ic="${a.id}"></span>
           <span class="ap-name">${escapeHtml(a.label)}</span>
           <span class="ap-flag" data-flag="${a.id}"></span>
-        </label>`).join('')}</div>
-      <div class="ap-head ap-sub">终端渲染</div>
-      <label class="ap-row" data-webgl title="长时间中文输出偶发乱码时可关掉：改用兼容渲染（DOM），立即生效，稍慢但稳">
+        </label>`).join('')}</div>`}
+      <div class="ap-head${agyOnly ? '' : ' ap-sub'}">终端渲染</div>
+      <label class="ap-row" data-webgl title="核显异常或长中文输出偶发乱码时可关掉：改用兼容渲染（DOM），立即生效">
         <input type="checkbox" ${(() => { try { return localStorage.getItem('fanbox.noWebgl') === '1' ? '' : 'checked'; } catch { return 'checked'; } })()}>
         <span class="ap-name">WebGL 加速渲染</span>
       </label>
-      <div class="ap-row ap-font" title="字体名要和「字体册」里显示的一致（如 PT Mono / JetBrainsMono Nerd Font）；留空回到皮肤默认。改完立即对所有终端标签生效">
+      <div class="ap-row ap-font" title="下拉选择本机已安装字体，选中后立即对所有终端标签实时生效（可连续切换对比）">
         <span class="ap-name">字体</span>
-        <input type="text" class="ap-font-family" placeholder="皮肤默认" value="${escapeHtml(localStorage.getItem('fb_term_font') === null ? 'PT Mono' : localStorage.getItem('fb_term_font'))}" spellcheck="false">
+        <select class="ap-font-family">${buildTermFontSelectHtml(curFontVal)}</select>
         <input type="number" class="ap-font-size" min="9" max="32" step="1" value="${term.fontSize()}"> px
+      </div>
+      <div class="ap-row ap-font" title="调节终端字重（默认 500；低 DPI 屏 500 更清晰，高分屏可改 400）">
+        <span class="ap-name">字重</span>
+        <select class="ap-font-weight">
+          ${['300', '400', '500', '600', '700'].map((w) => `<option value="${w}"${curWeight === w ? ' selected' : ''}>${w}</option>`).join('')}
+        </select>
       </div>
       <div class="ap-row ap-font ap-bg" title="终端垫一张背景图，上面盖半透明黑蒙版——文字看得清，皮肤也在。选图后拖滑杆调蒙版深浅；「清除」回纯色背景">
         <span class="ap-name">皮肤</span>
@@ -3351,7 +3798,7 @@ const agentsPop = {
         <input type="range" class="ap-bg-mask" min="0" max="95" step="5" value="${term.bgMask()}" title="蒙版深浅">
         <button class="ghost-btn ap-bg-clear"${term.bgImage() ? '' : ' disabled'}>清除</button>
       </div>
-      <div class="ap-row ap-font ap-scroll" title="滚轮一格滚多少行的倍率（基准 2 行/格）：3 倍≈6 行，10 倍≈20 行。改完对所有终端标签立即生效；按住 Alt 滚再快 5 倍">
+      <div class="ap-row ap-font ap-scroll" title="滚轮一格滚多少行的倍率（1–15x）。改完对所有终端标签立即生效；按住 Alt 滚再快 5 倍">
         <span class="ap-name">滚速</span>
         <input type="range" class="ap-scroll-sens" min="1" max="15" step="1" value="${Number(localStorage.getItem('fb_term_scroll')) || 3}">
         <span class="ap-scroll-val">${Number(localStorage.getItem('fb_term_scroll')) || 3}x</span>
@@ -3360,24 +3807,30 @@ const agentsPop = {
         <input type="checkbox" ${term.cleanCopyEnabled() ? 'checked' : ''}>
         <span class="ap-name">复制清理空格与折行</span>
       </label>
-      <div class="ap-head ap-sub">Agent 互控</div>
-      <div class="ap-row" title="装进 ~/.claude/skills 后，翻箱终端里的 claude 就能指挥兄弟窗口：新开窗口 / 读输出 / 发指令 / 等结果">
+      <label class="ap-row" data-sb-guard title="agy 多行输入撑高覆写顶行时自动保护回滚历史，缩回/提交精准去重">
+        <input type="checkbox" ${term.scrollbackGuardEnabled() ? 'checked' : ''}>
+        <span class="ap-name">agy 多行防吞行守卫</span>
+      </label>
+      <div class="ap-head ap-sub">${agyOnly ? '维护与存档' : 'Agent 互控'}</div>
+      ${agyOnly ? '' : `<div class="ap-row" title="装进 ~/.claude/skills 后，翻箱终端里的 claude 就能指挥兄弟窗口：新开窗口 / 读输出 / 发指令 / 等结果">
         <span class="ap-name">fanbox-agent skill</span>
         <span class="ap-flag" data-skill-flag="fanbox-agent"></span>
-      </div>
+      </div>`}
       <div class="ap-row" data-snap-entry title="查看与清理 ~/.fanbox/snapshots 回合存档磁盘占用，或将当前项目回滚到之前某轮">
         <span class="ap-name">回合存档与空间清理</span>
         <span class="ap-flag" style="cursor:pointer">打开</span>
       </div>
-      <div class="ap-foot">勾选即生效 · 点「未装」复制安装命令<br>高级：~/.fanbox/config.json 的 agents 数组可自定义命令 / 加新 agent</div>`;
+      <div class="ap-foot">${agyOnly ? '反重力 + GPT 双引擎驾驶舱 · 设置即改即生效' : '勾选即生效 · 点「未装」复制安装命令<br>高级：~/.fanbox/config.json 的 agents 数组可自定义命令 / 加新 agent'}</div>`;
     document.body.appendChild(pop);
     const r = $('#agent-config').getBoundingClientRect();
     pop.style.top = Math.round(r.bottom + 6) + 'px';
     pop.style.right = Math.max(8, Math.round(window.innerWidth - r.right - 8)) + 'px';
     this.el = pop;
-    AGENT_REGISTRY.forEach(async (a) => { const el = pop.querySelector(`[data-ic="${a.id}"]`); const ic = await agentIconHtml(a.id); if (el) el.innerHTML = ic || `<span class="agent-abbr">${escapeHtml(a.label.slice(0, 2))}</span>`; });
-    this.markInstalled(pop);
-    this.markSkill(pop);
+    if (!agyOnly) {
+      AGENT_REGISTRY.forEach(async (a) => { const el = pop.querySelector(`[data-ic="${a.id}"]`); const ic = await agentIconHtml(a.id); if (el) el.innerHTML = ic || `<span class="agent-abbr">${escapeHtml(a.label.slice(0, 2))}</span>`; });
+      this.markInstalled(pop);
+      this.markSkill(pop);
+    }
     // ==== 二开: cockpit ==== 驾驶舱藏了文件状态栏，在设置面板留一个回合存档清理入口
     const snapRow = pop.querySelector('[data-snap-entry]');
     if (snapRow) snapRow.onclick = () => {
@@ -3387,12 +3840,31 @@ const agentsPop = {
     };
     const wgCb = pop.querySelector('[data-webgl] input');
     if (wgCb) wgCb.onchange = () => { term.setWebgl(wgCb.checked); toast(wgCb.checked ? 'WebGL 渲染已开启' : '已切换兼容渲染（修中文乱码）'); };
-    // ==== 二开: 终端字体（改完即生效；输入框内敲键不触发面板外的全局快捷键）====
+    // ==== 二开: 终端字体下拉选择（选中即对所有终端实时生效；支持键盘上下对比与自定义输入）====
     const famIn = pop.querySelector('.ap-font-family'), sizeIn = pop.querySelector('.ap-font-size');
     if (famIn && sizeIn) {
-      const apply = () => { term.setFont(famIn.value, Number(sizeIn.value) || 18); };
-      famIn.onchange = apply; sizeIn.onchange = apply;
-      [famIn, sizeIn].forEach((el) => { el.addEventListener('keydown', (ev) => { ev.stopPropagation(); if (ev.key === 'Enter') { ev.preventDefault(); apply(); toast('终端字体已更新'); } }); });
+      let lastValidFont = famIn.value;
+      const applyFont = async () => {
+        if (famIn.value === '__custom__') {
+          const custom = await inputDialog('自定义终端字体', lastValidFont || '', '输入本机已安装的字体名称（留空恢复皮肤默认）');
+          if (custom === null) { famIn.value = lastValidFont; return; }
+          const v = custom.trim();
+          lastValidFont = v;
+          term.setFont(v, Number(sizeIn.value) || 18);
+          famIn.innerHTML = buildTermFontSelectHtml(v);
+          famIn.value = v;
+          toast(v ? '字体已切换为 ' + v : '已恢复皮肤默认字体');
+          return;
+        }
+        lastValidFont = famIn.value;
+        term.setFont(famIn.value, Number(sizeIn.value) || 18);
+        toast(famIn.value ? '字体已切换为 ' + famIn.value : '已恢复皮肤默认字体');
+      };
+      const applySize = () => { term.setFont(undefined, Number(sizeIn.value) || 18); };
+      famIn.onchange = applyFont;
+      sizeIn.onchange = applySize;
+      sizeIn.oninput = () => { const n = Number(sizeIn.value); if (n >= 9 && n <= 32) term.setFont(undefined, n); };
+      [famIn, sizeIn].forEach((el) => { el.addEventListener('keydown', (ev) => { ev.stopPropagation(); if (ev.key === 'Enter' && el === sizeIn) { ev.preventDefault(); applySize(); toast('字号已更新'); } }); });
     }
     // ==== 二开: 终端皮肤垫图（选图 → 即时生效；滑杆调蒙版；清除回纯色）====
     const bgPick = pop.querySelector('.ap-bg-pick'), bgMask = pop.querySelector('.ap-bg-mask'), bgClear = pop.querySelector('.ap-bg-clear');
@@ -3419,10 +3891,22 @@ const agentsPop = {
       };
     }
     // ==== 二开: 终端复制净化开关（默认开启，右键留「复制原文」逃生口）====
+    const fwSel = pop.querySelector('.ap-font-weight');
+    if (fwSel) {
+      fwSel.onchange = () => {
+        term.setFont(undefined, undefined, fwSel.value);
+        toast('字重已切换为 ' + fwSel.value);
+      };
+    }
     const ccCb = pop.querySelector('[data-clean-copy] input');
     if (ccCb) ccCb.onchange = () => {
       term.setCleanCopy(ccCb.checked);
       toast(ccCb.checked ? '已开启终端复制空格与折行清理' : '已关闭终端复制清理（恢复原样复制）');
+    };
+    const sbCb = pop.querySelector('[data-sb-guard] input');
+    if (sbCb) sbCb.onchange = () => {
+      term.setScrollbackGuard(sbCb.checked);
+      toast(sbCb.checked ? '已开启 agy 内联多行防吞行守卫' : '已关闭 agy 防吞行守卫');
     };
     // ==== 二开 end ====
     pop.querySelectorAll('.ap-list .ap-row input').forEach((cb) => {
@@ -3516,7 +4000,7 @@ function bindEvents() {
   $('#term-dock').onclick = () => term.setDock(term.dock === 'bottom' ? 'right' : 'bottom');
   $('#term-replay').onclick = () => player.open();
   const muteBtn = $('#term-mute');
-  const syncMute = () => { muteBtn.textContent = state.muted ? '🔕' : '🔔'; muteBtn.title = state.muted ? '提示音已关（点击开启）' : '提示音已开（点击静音）'; };
+  const syncMute = () => { muteBtn.textContent = state.muted ? '🔕' : '🔔'; muteBtn.title = state.muted ? '通知与提示音已关（点击开启）' : '通知与提示音已开（点击免打扰）'; };
   syncMute();
   muteBtn.onclick = () => { state.muted = !state.muted; localStorage.setItem('fb_muted', state.muted ? '1' : '0'); syncMute(); if (!state.muted) playChime('tick'); };
   $('#term-close').onclick = () => term.close();
@@ -3641,15 +4125,18 @@ function bindEvents() {
   }, true);
   document.addEventListener('keydown', (e) => {
     if (!$('#replay-overlay').classList.contains('hidden')) return; // 录像回放开着时，交给它自己的快捷键
+    // ==== 二开: win-agy —— 全局前置 IME 组合输入门禁，严禁抢占中文输入法组合态 ====
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Escape' && $('#context-menu')) { closeContextMenu(); return; }
-    // ==== 二开: term-search 快捷键（⌘F 当前 Tab / ⌘⇧F 全部 Tab / ⌘G 翻跳 / Esc 关闭）====
+    const activeInTerm = !!document.activeElement?.closest('.xterm');
+    const activeInPreview = !!document.activeElement?.closest('#preview');
+    // ==== 二开: term-search 快捷键（Ctrl/⌘+F 当前 Tab / Shift+F 全部 Tab / Ctrl/⌘+G 与 F3 翻跳 / Esc 关闭）====
     if (typeof termSearch !== 'undefined') {
       const isMac = /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || '');
       const primary = isMac ? (e.metaKey && !e.ctrlKey) : (e.ctrlKey && !e.metaKey);
       if (primary && !e.altKey && (e.key === 'f' || e.key === 'F')) {
-        const inPreview = !!document.activeElement?.closest('#preview');
-        // 焦点在右侧预览/Monaco 时，⌘F 留给编辑器文件内查找；⌘⇧F 始终唤起跨 Tab 终端检索
-        if (e.shiftKey || !inPreview) {
+        // 焦点在右侧预览/Monaco 时放行给编辑器查找；Shift+F 始终唤起跨 Tab 终端检索
+        if (e.shiftKey || !activeInPreview) {
           if (term.available() && term.sessions.length) {
             e.preventDefault();
             termSearch.open(e.shiftKey ? 'all' : 'current');
@@ -3657,7 +4144,7 @@ function bindEvents() {
           }
         }
       }
-      if (primary && !e.altKey && (e.key === 'g' || e.key === 'G') && termSearch.isOpen()) {
+      if (((primary && !e.altKey && (e.key === 'g' || e.key === 'G')) || (!e.ctrlKey && !e.metaKey && !e.altKey && e.key === 'F3')) && termSearch.isOpen()) {
         e.preventDefault();
         termSearch.step(e.shiftKey ? -1 : 1);
         return;
@@ -3671,7 +4158,19 @@ function bindEvents() {
     // ==== /二开: term-search ====
     const cmdkOpen = !$('#cmdk').classList.contains('hidden');
     const lbOpen = !!document.querySelector('.lightbox');
-    if ((e.metaKey || e.ctrlKey) && e.key === 'k') { e.preventDefault(); cmdkOpen ? cmdk.close() : cmdk.open(); return; }
+    // Ctrl+Shift+P 任意焦点唤起全局文件搜；Ctrl+K 在 Windows 上仅非终端焦点唤起（避免抢终端内删至行尾）
+    if ((e.metaKey || e.ctrlKey) && e.shiftKey && !e.altKey && (e.key === 'p' || e.key === 'P')) {
+      e.preventDefault();
+      cmdkOpen ? cmdk.close() : cmdk.open();
+      return;
+    }
+    if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && (e.key === 'k' || e.key === 'K')) {
+      if (!isWinPlatform() || !activeInTerm) {
+        e.preventDefault();
+        cmdkOpen ? cmdk.close() : cmdk.open();
+        return;
+      }
+    }
     if (cmdkOpen) {
       if (e.key === 'Escape') cmdk.close();
       else if (e.key === 'ArrowDown') { e.preventDefault(); cmdk.move(1); }
@@ -3690,7 +4189,7 @@ function bindEvents() {
     if (e.key === 'Escape' && inInput) { document.activeElement.blur(); return; }
     if (e.key === 'Escape' && !$('#preview').classList.contains('hidden')) { closePreview(); return; }
     if ((e.metaKey || e.ctrlKey) && e.key === '[') { e.preventDefault(); goBack(); return; }
-    if ((e.metaKey || e.ctrlKey) && (e.key === 'b' || e.key === 'B') && !inInput) { e.preventDefault(); toggleSidebar(); return; }
+    if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && (e.key === 'b' || e.key === 'B') && (!inInput || (isAgyOnly() && inTerm))) { e.preventDefault(); toggleSidebar(); return; }
     if (inInput) return;
     // 主区键盘导航
     if (e.key === 'ArrowDown') { e.preventDefault(); moveCursor(state.cols); }
@@ -3719,6 +4218,14 @@ function applyTheme(skin, rerender = true) {
   document.querySelectorAll('#theme-switch .theme-seg button').forEach((b) => b.classList.toggle('active', b.dataset.skin === skin));
   if (typeof term !== 'undefined' && term.sessions.length) term.retheme();
   if (typeof mona !== 'undefined') mona.retheme();
+  if (isWinPlatform() && window.fanboxWin && typeof window.fanboxWin.setTitleBarOverlay === 'function') {
+    const isLight = skin === 'warm' || skin === 'editorial';
+    window.fanboxWin.setTitleBarOverlay({
+      color: '#00000000',
+      symbolColor: isLight ? '#1a1a18' : '#e4eef5',
+      height: 38,
+    }).catch(() => {});
+  }
   if (rerender && state.entries.length) {
     renderFiles();
     // 预览里的代码高亮配色随皮肤切换，重渲染当前选中项
@@ -4111,7 +4618,8 @@ const term = {
     const img = this.bgImage();
     if (img) {
       const m = (this.bgMask() / 100).toFixed(2);
-      host.style.backgroundImage = `linear-gradient(rgba(0,0,0,${m}), rgba(0,0,0,${m})), url("/fs${encodeURI(img)}")`;
+      const bgUrl = isWinPlatform() ? `/api/raw?path=${encodeURIComponent(img)}` : toFsUrlPath(img);
+      host.style.backgroundImage = `linear-gradient(rgba(0,0,0,${m}), rgba(0,0,0,${m})), url("${bgUrl}")`;
       host.style.backgroundSize = 'cover';
       host.style.backgroundPosition = 'center';
     } else {
@@ -4130,7 +4638,8 @@ const term = {
   fontFamily() {
     const fallback = getComputedStyle(document.documentElement).getPropertyValue('--font-term').trim() || 'monospace';
     const saved = localStorage.getItem('fb_term_font');
-    const user = (saved === null ? 'PT Mono' : saved).trim();
+    const defFont = isWinPlatform() ? 'Cascadia Mono' : 'PT Mono';
+    const user = (saved === null ? defFont : saved).trim();
     return user ? `"${user}", ${fallback}` : fallback;
   },
   fontSize() { return Math.max(9, Math.min(32, Number(localStorage.getItem('fb_term_fontsize')) || 18)); },
@@ -4183,7 +4692,7 @@ const term = {
   },
   // ==== 二开: cockpit —— 标签快照升级（连同绑定的会话 ID、引擎、上次模型、标题、分组归属、右侧文件与活跃定时任务一并持久化，重启自动原位续接）====
   persistTabs() {
-    if (this._restoring) return;
+    if (this._restoring || this._booting) return;
     try {
       this.loadGroups();
       localStorage.setItem('fb_term_tabs', JSON.stringify({
@@ -4193,12 +4702,12 @@ const term = {
             : (s._pendingSchedules && s._pendingSchedules.length ? s._pendingSchedules : []);
           const schedules = (!s.dead && s.claudeSessionId) ? this.filterPendingSchedules(rawScheds) : [];
           return {
-            cwd: s.claudeProj || s.cwd || s.startDir || '',
+            cwd: stripWinExtPrefix(s.claudeProj || s.cwd || s.startDir || ''),
             sid: (!s.dead && s.claudeSessionId) || '',
             agent: (!s.dead && s.sessionAgent) || '',
             model: (!s.dead && s.sessionModel) || '',
             title: (!s.dead && s.claudeSessionId && s.title) || '',
-            file: s.cockpitFile ? { name: s.cockpitFile.name, path: s.cockpitFile.path, kind: s.cockpitFile.kind, isDir: false } : null,
+            file: null, // 右侧预览默认是当次临时悬浮抽屉，不跨重启自动弹出（运行期切 tab 隔离不受影响）
             gid: this.validGroupId(s.groupId),
             schedules,
           };
@@ -4221,45 +4730,76 @@ const term = {
       this.applyDock();
       $('#btn-terminal').classList.add('active');
       // ==== 二开: tab-schedules & multi-tab restore ==== 解除 16 标签硬上限至 50；仅激活态前景标签立即挂 WebGL，后台标签延迟按需挂（杜绝撞穿 Chromium 16 上限）
-      const tabsToRestore = (saved.tabs || []).slice(0, 50);
+      // ==== 二开: win-agy —— agyOnly 仅消费 agy 与裸 shell（缺 agent 不回退 claude），探活确认 closed 才绑定续接 ====
+      const rawTabs = (saved.tabs || []).slice(0, 50);
+      const tabsToRestore = isAgyOnly()
+        ? rawTabs.filter((t) => !t.sid || t.agent === 'agy' || t.agent === 'codex')
+        : rawTabs;
       const wantIdx = (typeof saved.active === 'number' && saved.active >= 0 && saved.active < tabsToRestore.length) ? saved.active : 0;
+      const skippedExt = [];
       for (let idx = 0; idx < tabsToRestore.length; idx++) {
         const t = tabsToRestore[idx];
         const isWant = idx === wantIdx;
-        const sess = await this.newTab(t.cwd || undefined, t.sid ? (t.agent || 'claude') : '', this.validGroupId(t.gid), { deferWebgl: !isWant });
-        if (!sess || sess.dead) continue;
-        if (isWant) wantSess = sess;
-        if (t.file && t.file.path) sess.cockpitFile = cockpitPreview.entryOf(t.file.path, t.file);
         if (t.sid) {
-          const agent = t.agent || 'claude';
+          const agent = t.agent || (isAgyOnly() ? 'agy' : 'claude');
+          let hostState = 'closed';
+          try {
+            const h = await api('/api/session-host?id=' + encodeURIComponent(t.sid) + '&agent=' + encodeURIComponent(agent));
+            if (h && h.state) hostState = h.state;
+            else if (h && h.open && !h.termId) hostState = 'external';
+          } catch {
+            if (isWinPlatform()) hostState = 'unknown';
+          }
+          if (hostState !== 'closed') {
+            // 外部已开或探活未知：绝不建空 shell 贴错该 sid，避免被侧栏误跳转
+            skippedExt.push(t.title || t.sid.slice(0, 8));
+            continue;
+          }
+          let claimed = false;
+          if (window.fanboxPty && typeof window.fanboxPty.claimOpen === 'function') {
+            const c = await window.fanboxPty.claimOpen(t.sid);
+            if (c && !c.ok) continue;
+            claimed = true;
+          }
+          const cleanCwd = stripWinExtPrefix(t.cwd || '');
+          const sess = await this.newTab(cleanCwd || undefined, agent, this.validGroupId(t.gid), { deferWebgl: !isWant });
+          if (!sess || sess.dead) {
+            if (claimed && window.fanboxPty && typeof window.fanboxPty.releaseOpen === 'function') window.fanboxPty.releaseOpen(t.sid).catch(() => {});
+            continue;
+          }
+          if (isWant) wantSess = sess;
           sess.claudeSessionId = t.sid;
           sess.sessionAgent = agent;
           sess.sessionModel = t.model || '';
-          sess.claudeProj = t.cwd || sess.startDir;
-          sess.sessSpawnT = Date.now() + 15000; // 多标签并发拉起，给足 30s 启动宽限期防误摘标签
+          sess.claudeProj = cleanCwd || sess.startDir;
+          sess.sessSpawnT = Date.now() + 15000;
           if (t.title) sess.title = t.title;
-          let extOpen = false;
-          try {
-            const h = await api('/api/session-host?id=' + encodeURIComponent(t.sid) + '&agent=' + encodeURIComponent(agent));
-            if (h && h.open && !h.termId) extOpen = true;
-          } catch { /* */ }
-          if (!extOpen) {
-            this.input(sess.id, buildSessionResumeCmd(agent, t.sid, t.model || '') + '\r');
-            resumedAny = true;
-            // ==== 二开: tab-schedules ==== 仅对未过期且由本窗口重启拉起的 agy 会话挂入待重挂队列（过期一次性任务静默跳过）
-            if (agent === 'agy' && Array.isArray(t.schedules) && t.schedules.length) {
-              const valid = this.filterPendingSchedules(t.schedules);
-              if (valid.length) sess._pendingSchedules = valid;
-            }
+          if (window.fanboxPty && typeof window.fanboxPty.bindTab === 'function') {
+            window.fanboxPty.bindTab({ tabId: sess.id, sid: t.sid, agent, source: 'explicit' }).catch(() => {});
           }
+          this.input(sess.id, buildSessionResumeCmd(agent, t.sid, t.model || '') + '\r');
+          resumedAny = true;
+          if (agent === 'agy' && Array.isArray(t.schedules) && t.schedules.length) {
+            const valid = this.filterPendingSchedules(t.schedules);
+            if (valid.length) sess._pendingSchedules = valid;
+          }
+        } else {
+          const sess = await this.newTab(stripWinExtPrefix(t.cwd || '') || undefined, '', this.validGroupId(t.gid), { deferWebgl: !isWant });
+          if (!sess || sess.dead) continue;
+          if (isWant) wantSess = sess;
         }
       }
+      if (skippedExt.length) {
+        setTimeout(() => toast(`${skippedExt.length} 个会话已在外部打开或状态未明，已跳过续接防冲突`), 900);
+      }
+      // ==== /二开: win-agy ====
     } finally {
       this._restoring = false;
     }
     const want = wantSess || this.sessions[saved.active] || this.sessions[0];
     if (want) this.activate(want.id);
-    if (!this.sessions.length) await this.newTab(); // 快照坏了也保证有一个标签
+    else if (cockpitOn()) cockpitPreview.sync(null);
+    if (!this.sessions.length && !cockpitOn()) await this.newTab(); // 非驾驶舱模式快照坏了保证有一个标签
     this.renderTabs();
     if (resumedAny) { refreshSessionOpenState(); scheduleSessRefresh(); }
     this.refreshScheduleRestoreBar();
@@ -4311,58 +4851,82 @@ const term = {
     return this.newTab(dir, agentHint);
   },
   // 拖拽文件/文件夹进来：把 shell 转义后的路径插入活动终端（作为 agent 上下文）
-  insertPath(p) {
-    if (!this.available()) { openWith(dirOf(p), 'terminal'); return; }
-    const wasHidden = $('#terminal-panel').classList.contains('hidden');
-    if (wasHidden) this.open();
-    const write = () => { if (this.active) this.input(this.active, shQuote(p) + ' '); const s = this.sessions.find((x) => x.id === this.active); if (s) s.xterm.focus(); };
-    if (wasHidden) setTimeout(write, 280); else write();
+  // ==== 二开: win-agy —— 锁目标 targetTabId，区分裸 shell (PowerShell 单引号) 与 agy 输入框引用 ====
+  formatPathForTab(sess, fp) {
+    const raw = String(fp || '');
+    if (!isWinPlatform()) return shQuote(raw);
+    const isAgent = !!(sess && (sess.claudeSessionId || sess.sessionAgent === 'agy' || sess.sessionAgent === 'codex' || sess.claudeProj));
+    if (isAgent) {
+      // agy TUI 输入框按空格/括号分词，含空格或特殊字符时用双引号包裹字面路径
+      return /[\s()&^%!]/.test(raw) ? `"${raw.replace(/"/g, '\\"')}"` : raw;
+    }
+    return shQuote(raw);
   },
-  // ⌘V / 右键粘贴：文字照常粘。网页、微信里复制的图片在剪贴板上没有路径，
-  // navigator.clipboard 只看得见文字，于是这类粘贴一直是「按了没反应」——
-  // 走主进程把位图落盘成临时 png，再把路径插进去，终端里的 agent 就能读到那张图了。
-  async pasteInto(xterm) {
-    this.pastedAt = Date.now(); // 同步打点：⌘V 还会顺着系统「编辑>粘贴」再触发一次 paste 事件，让那边认出是同一次
-    // ==== 二开: input-box-editor —— 粘贴前捕获输入区选区，支持选区替换与 ⌘Z 撤销 ====
-    const targetSess = this.sessions.find((x) => x.xterm === xterm) || this.sessions.find((x) => x.id === this.active);
-    const replaceSel = (targetSess && !targetSess.dead) ? this.getInputSelection(targetSess, xterm) : null;
-    const pasteTextInto = (txt) => {
-      if (!txt) return;
-      if (targetSess && !targetSess.dead) {
-        if (replaceSel) { this.replaceInputSelection(targetSess, replaceSel, txt, true); return; }
-        this.captureInputUndo(targetSess, 'paste');
+  insertPath(p, targetTabId) {
+    if (!this.available()) { openWith(dirOf(p), 'terminal'); return; }
+    const needOpen = $('#terminal-panel').classList.contains('hidden') || !this.sessions.length;
+    if (needOpen) this.open();
+    const tid = targetTabId || this.active;
+    const write = () => {
+      const s = this.sessions.find((x) => x.id === tid && !x.dead) || this.sessions.find((x) => x.id === this.active && !x.dead);
+      if (s) {
+        this.input(s.id, this.formatPathForTab(s, p) + ' ');
+        s.xterm.focus();
       }
-      xterm.paste(txt);
     };
-    // ==== /二开: input-box-editor ====
+    if (needOpen) setTimeout(write, 280); else write();
+  },
+  async pasteInto(xterm, targetTabId) {
+    this.pastedAt = Date.now();
+    // 触发瞬间锁定目标 Tab，防异步等待剪贴板期间用户切 Tab 粘错窗口
+    const lockedId = targetTabId || (this.sessions.find((x) => x.xterm === xterm) || {}).id || this.active;
     const bridge = window.fanboxClipboard && window.fanboxClipboard.readForPaste;
-    if (!bridge) { // 浏览器版没有主进程桥，退回纯文字
-      try { const t = await navigator.clipboard.readText(); if (t) pasteTextInto(t); } catch { /* 无权限时走 Electron 菜单兜底 */ }
+    if (!bridge) {
+      try {
+        const t = await navigator.clipboard.readText();
+        if (t) {
+          const s0 = this.sessions.find((x) => x.id === lockedId && !x.dead);
+          if (s0) this.recordInputUndo(s0, xterm, 'bulk', true);
+          const sel0 = s0 ? this.getInputSelection(s0, xterm) : null;
+          if (sel0) this.deleteInputSelection(s0, xterm, sel0, () => xterm.paste(t));
+          else xterm.paste(t);
+        }
+      } catch { /* */ }
       return;
     }
     const r = await bridge().catch(() => null);
     if (!r) return;
-    if (r.kind === 'text') { pasteTextInto(r.text); return; }
-    if (r.kind === 'image' || r.kind === 'file') {
-      // ==== 二开: 图片粘贴贴近 Warp 的 [image] 观感 ====
-      // 落盘路径已由主进程桥准备好；喂给 claude 的是「路径整行」——交互式 TUI 看到路径会调 Read 读图。
-      // 回显带 [image] 前缀让用户一眼知道这是张图、不是误粘的文字路径（claude TUI 里 [image N] 是 Warp 私有协议，
-      // 真·claude CLI 复刻不了，这里取观感、用 claude 认的路径引用）
-      const s = targetSess || this.sessions.find((x) => x.id === this.active);
-      if (s && !s.dead) {
-        const refText = (r.kind === 'image' ? '[image] ' : '') + r.path + ' ';
-        if (replaceSel) this.replaceInputSelection(s, replaceSel, refText, true);
-        else { this.captureInputUndo(s, 'paste'); this.input(s.id, refText); }
+    const s = this.sessions.find((x) => x.id === lockedId && !x.dead);
+    if (!s) { toast('目标终端已关闭，已取消粘贴', true); return; }
+    if (r.kind === 'text') {
+      this.recordInputUndo(s, s.xterm, 'bulk', true);
+      const sel = this.getInputSelection(s, s.xterm);
+      if (sel) this.deleteInputSelection(s, s.xterm, sel, () => s.xterm.paste(r.text));
+      else s.xterm.paste(r.text);
+      return;
+    }
+    if (r.kind === 'image' || r.kind === 'file' || r.kind === 'files') {
+      const list = Array.isArray(r.paths) && r.paths.length ? r.paths : (r.path ? [r.path] : []);
+      if (!list.length) { toast('剪贴板文件列表为空'); return; }
+      const formatted = list.map((fp) => {
+        if (r.kind === 'image') return '[image] ' + (isWinPlatform() ? this.formatPathForTab(s, fp) : fp);
+        return isWinPlatform() ? this.formatPathForTab(s, fp) : fp;
+      }).join(' ') + ' ';
+      this.recordInputUndo(s, s.xterm, 'bulk', true);
+      const sel = this.getInputSelection(s, s.xterm);
+      const doInsert = () => {
+        this.input(s.id, formatted);
         s.xterm.focus();
-        toast(r.kind === 'image' ? '图片已存盘，路径已喂给 agent' : '文件路径已插入终端');
-      } else {
-        toast('先开一个终端再粘贴', true);
-      }
+        toast(r.kind === 'image' ? '图片已存盘，路径已喂给 agent' : (list.length > 1 ? `已插入 ${list.length} 个文件路径` : '文件路径已插入终端'));
+      };
+      if (sel) this.deleteInputSelection(s, s.xterm, sel, doInsert);
+      else doInsert();
       return;
     }
     if (r.kind === 'error') toast('读剪贴板失败：' + (r.error || ''), true);
     else toast('剪贴板是空的');
   },
+  // ==== /二开: win-agy ====
   // 一键在终端启动 coding agent：当前标签是空闲 shell 就地启动；正跑着东西（claude/codex/任何前台程序）
   // 则新开标签，不打断也不把命令打进别的程序里
   async launchAgent(cmd) {
@@ -4398,8 +4962,8 @@ const term = {
     try {
       const r = await window.fanboxPty.proc(s.id);
       if (!r || !r.ok || !r.proc) return false;
-      const name = String(r.proc).split('/').pop().replace(/^-/, '').toLowerCase();
-      return ['zsh', 'bash', 'fish', 'sh', 'dash', 'tcsh', 'nu', 'pwsh', 'powershell.exe', 'cmd.exe'].includes(name);
+      const name = String(r.proc).split(/[\\/]/).pop().replace(/^-/, '').replace(/\.exe$/i, '').toLowerCase();
+      return ['zsh', 'bash', 'fish', 'sh', 'dash', 'tcsh', 'nu', 'pwsh', 'powershell', 'cmd'].includes(name);
     } catch { return false; }
   },
   // 把预览里选中的文字作为「上下文」喂给终端 agent：带文件出处 + 围栏，bracketed paste 防逐行误提交
@@ -4434,7 +4998,7 @@ const term = {
     toast('指令已递进终端，看一眼没问题就回车');
   },
   // 用户输入统一入口：记 lastInput 供回显过滤（击键/粘贴/拖路径/跟随 cd 引发的重绘不算 agent 干活）
-  input(id, d) {
+  _rawInput(id, d) {
     const s = this.sessions.find((x) => x.id === id);
     if (s) {
       s.lastInput = Date.now();
@@ -4443,27 +5007,47 @@ const term = {
     }
     window.fanboxPty.input(id, d);
   },
+  input(id, d) {
+    const s = this.sessions.find((x) => x.id === id);
+    if (s && s._pendingEditQueue) { s._pendingEditQueue.push(d); return; }
+    this._rawInput(id, d);
+  },
   // ==== 二开: 接管终端 OSC 8 超链接 —— 仅左键触发（http/https 直呼系统默认浏览器，file:// 交给右侧预览），右键留给复制菜单 ====
   // ==== 二开: osc8-repair —— 解析并修复被 agy 0x9C 截断的 OSC 8 file:// 链接 ====
   // agy 把未转码中文放进 OSC 8 后，其 Go ANSI 解析器会把 UTF-8 里的 0x9C（本/朱/果/在/地/场/月/有/最/机/作等）
   // 误认作 C1 ST 提前截断 URI（末尾带 U+FFFD），并把后半截 URI 漏到屏幕上；折行续段也会保留同 linkId 的完整兄弟 URI。
   decodeOscFilePath(uri) {
     const u = String(uri || '').trim();
-    let pathname = '', hash = '';
+    let pathname = '', host = '', hash = '';
     try {
       const parsed = new URL(u);
       if (parsed.protocol !== 'file:') return null;
+      host = parsed.hostname || '';
       pathname = parsed.pathname || '';
       hash = /^#L\d+/i.test(parsed.hash) ? parsed.hash : '';
     } catch {
       if (!/^file:\/\//i.test(u)) return null;
       const mh = u.match(/(#L\d+(?:-L?\d+)?)$/i);
       hash = mh ? mh[1] : '';
-      pathname = u.replace(/^file:\/\/(localhost)?/i, '').replace(/#.*$/, '');
+      const rest = u.replace(/^file:\/\//i, '').replace(/#.*$/, '');
+      if (/^localhost\//i.test(rest)) pathname = rest.slice('localhost'.length);
+      else if (rest.startsWith('/')) pathname = rest;
+      else {
+        const si = rest.indexOf('/');
+        if (si > 0) { host = rest.slice(0, si); pathname = rest.slice(si); }
+        else pathname = rest;
+      }
     }
     let p = pathname;
     try { p = decodeURIComponent(p); } catch {
       p = p.replace(/%[0-9a-fA-F]{2}/g, (m) => { try { return decodeURIComponent(m); } catch { return m; } });
+    }
+    if (isWinPlatform()) {
+      if (host && host.toLowerCase() !== 'localhost') {
+        p = '\\\\' + host + p.replace(/\//g, '\\');
+      } else if (/^\/[A-Za-z]:[\\/]/.test(p)) {
+        p = p.slice(1).replace(/\//g, '\\');
+      }
     }
     return { path: p, hash };
   },
@@ -4607,11 +5191,11 @@ const term = {
           return;
         }
         if (parsed.protocol === 'file:' && id) {
-          const hash = /^#L\d+/i.test(parsed.hash) ? parsed.hash : '';
-          const fileUri = 'file://' + parsed.pathname + hash;
+          const dec = this.decodeOscFilePath(u);
+          const fileArg = dec ? (dec.path + (dec.hash || '')) : ('file://' + parsed.pathname + (/^#L\d+/i.test(parsed.hash) ? parsed.hash : ''));
           // ==== 二开: osc8-repair ==== 仅在检测到截断 URI（含 U+FFFD）时提取同 linkId 兄弟 URI 与屏幕漏出文本
           const oscRepair = (u.includes('\uFFFD') || /%ef%bf%bd/i.test(u)) ? this.inspectOscFileLink(id, u, range) : null;
-          this.openTermPath(id, fileUri, '', range && range.end ? range.end.y - 1 : undefined, oscRepair ? { oscRepair } : undefined);
+          this.openTermPath(id, fileArg, '', range && range.end ? range.end.y - 1 : undefined, oscRepair ? { oscRepair } : undefined);
         }
       },
     };
@@ -4623,12 +5207,20 @@ const term = {
     let p = String(raw).replace(/^['"]+/, '').replace(/[)\]'"`,:;]+$/, '');
     // ==== 二开: cockpit ==== 兼容 file:// URI 与末尾 :line(:col) / #Lline 行号后缀；基准目录取该 tab 自身目录
     if (/^file:\/\//i.test(p)) {
-      try { p = decodeURIComponent(p.replace(/^file:\/\/(localhost)?/i, '')); } catch { p = p.replace(/^file:\/\/(localhost)?/i, ''); }
+      const dec = this.decodeOscFilePath(p);
+      if (dec) p = dec.path + (dec.hash || '');
+      else {
+        try { p = decodeURIComponent(p.replace(/^file:\/\/(localhost)?/i, '')); } catch { p = p.replace(/^file:\/\/(localhost)?/i, ''); }
+        if (isWinPlatform() && /^\/[A-Za-z]:[\\/]/.test(p)) p = p.slice(1).replace(/\//g, '\\');
+      }
+    } else if (isWinPlatform() && /^\/[A-Za-z]:[\\/]/.test(p)) {
+      p = p.slice(1).replace(/\//g, '\\');
     }
     const oscRep = opts && opts.oscRepair;
     let lineJump = 0;
     const mLine = p.match(/^(.+?)(?::(\d+)(?::\d+)?|#L(\d+)(?:-L?\d+)?)$/);
-    if (mLine) { p = mLine[1]; lineJump = Number(mLine[2] || mLine[3]) || 0; }
+    // 跳过 Windows 盘符冒号本身（例如 C: 不可能匹配 \d+，但防单字符边界）
+    if (mLine && !(isWinPlatform() && /^[A-Za-z]$/.test(mLine[1]))) { p = mLine[1]; lineJump = Number(mLine[2] || mLine[3]) || 0; }
     else { const mt = String(tail || '').match(/^:(\d+)/); if (mt) lineJump = Number(mt[1]) || 0; }
     // ==== 二开: osc8-repair ==== 从漏出尾段或同 linkId 兄弟 URI 兜底提取 #L 行号跳转
     if (!lineJump && oscRep) {
@@ -4640,11 +5232,13 @@ const term = {
     let cwd = (ownSess && (ownSess.claudeProj || ownSess.cwd || ownSess.startDir)) || state.cwd;
     try { const r0 = await window.fanboxPty.cwd(id); if (r0 && r0.ok && r0.cwd) cwd = r0.cwd; } catch { /* */ }
     let candidate = p;
-    const isRel = !p.startsWith('/') && !p.startsWith('~');
+    const isRel = !isAbsPath(p);
     if (isRel) {
-      candidate = (cwd || '').replace(/\/$/, '') + '/' + p.replace(/^\.\//, '');
+      const sep = isWinPlatform() ? '\\' : '/';
+      const baseDir = (cwd || '').replace(/[\\/]+$/, '');
+      candidate = baseDir + sep + p.replace(/^\.[\\/]/, '');
     }
-    const name = p.replace(/\/+$/, '').split('/').pop(); // 去掉目录结尾 / 再取 basename，否则名为空 basename 搜索失效
+    const name = p.replace(/[\\/]+$/, '').split(/[\\/]/).pop();
     // 回扫 scrollback：agent 生成文件时几乎总打印过全路径（裸文件名常常不在 cwd 下），比模糊搜索可信
     let alt = isRel ? this.scanScrollbackFor(id, name, rowHint) : '';
     // ==== 二开: osc8-repair ==== 组装截断链接精确候选（兄弟 URI / 兄弟 URI+尾段 / 绝对可见路径 / 同前缀同目录可见名）
@@ -4666,10 +5260,11 @@ const term = {
       }
       const lbl = (oscRep.visibleLabel || '').trim();
       if (lbl) {
-        if (lbl.startsWith('/') || lbl.startsWith('~/')) addAlt(lbl);
-        else if (!lbl.includes('/') && prefix.includes('/')) {
-          const segPrefix = prefix.endsWith('/') ? '' : prefix.split('/').pop();
-          if (segPrefix && lbl.startsWith(segPrefix)) addAlt(dirOf(prefix) + '/' + lbl);
+        if (isAbsPath(lbl)) addAlt(lbl);
+        else if (!/[\\/]/.test(lbl) && /[\\/]/.test(prefix)) {
+          const segPrefix = /[\\/]$/.test(prefix) ? '' : prefix.split(/[\\/]/).pop();
+          const sep = isWinPlatform() ? '\\' : '/';
+          if (segPrefix && lbl.startsWith(segPrefix)) addAlt(dirOf(prefix).replace(/[\\/]+$/, '') + sep + lbl);
         }
       }
       if (altCands.length) alt = altCands.concat(alt ? alt.split('\n') : []).slice(0, 6).join('\n');
@@ -4683,16 +5278,46 @@ const term = {
     const r = await api(`/api/locate?path=${q(candidate)}&name=${q(name)}&root=${q(cwd || state.home)}&tail=${q(tail || '')}&alt=${q(alt)}&roots=${q(roots.join('\n'))}${oscQuery}`);
     const dispName = (oscRep && oscRep.visibleLabel) ? oscRep.visibleLabel : name.replace(/\uFFFD/g, '');
     if (!r.found) { toast('没找到「' + (dispName || name) + '」', true); return; }
-    if (r.isDir) { navigate(r.path); toast('已跳到目录：' + baseOf(r.path)); return; }
-    if (cockpitOn()) {
-      const e = cockpitPreview.entryOf(r.path, r.entry);
+    const openResolved = async (hit) => {
+      if (hit.isDir) { navigate(hit.path); toast('已跳到目录：' + baseOf(hit.path)); return; }
+      if (cockpitOn()) {
+        const e = cockpitPreview.entryOf(hit.path, hit.entry);
+        if (lineJump > 0) e._lineJump = lineJump;
+        if (ownSess) ownSess.cockpitFile = e;
+        recordRecent(hit.path);
+        if (this.active === id) await openPreview(e);
+        toast(hit.viaSearch ? '已打开匹配项「' + baseOf(hit.path) + '」' : (hit.viaScrollback ? '已按会话里出现过的路径打开' : '已在右侧展开'));
+        return;
+      }
+      await navigate(dirOf(hit.path));
+      const e = state.entries.find((x) => x.path === hit.path) || { path: hit.path, name: baseOf(hit.path), kind: 'text', isDir: false };
       if (lineJump > 0) e._lineJump = lineJump;
-      if (ownSess) ownSess.cockpitFile = e;
-      recordRecent(r.path);
-      if (this.active === id) await openPreview(e);
-      toast(r.viaSearch ? '未精确命中，已打开最接近的「' + baseOf(r.path) + '」' : (r.viaScrollback ? '已按会话里出现过的路径打开' : '已在右侧展开'));
+      applySelection(hit.path); openPreview(e); recordRecent(hit.path);
+      toast(hit.viaSearch ? '已打开匹配项「' + baseOf(hit.path) + '」' : (hit.viaScrollback ? '已按会话里出现过的路径打开' : '已打开'));
+    };
+    // 模糊命中多个同名文件时弹出候选列表，避免静默盲开错文件
+    if (r.viaSearch && Array.isArray(r.candidates) && r.candidates.length > 1) {
+      document.querySelectorAll('.path-pick-pop').forEach((el) => el.remove());
+      const pop = document.createElement('div');
+      pop.className = 'path-pick-pop';
+      pop.innerHTML = `<div class="pp-head">找到 ${r.candidates.length} 个同名项「${escapeHtml(baseOf(r.path))}」，请选择要预览的文件</div>`;
+      r.candidates.forEach((c) => {
+        const b = document.createElement('button');
+        b.className = 'pp-item';
+        b.textContent = tilde(c.path);
+        b.title = c.path;
+        b.onclick = () => { pop.remove(); openResolved({ ...c, viaSearch: true }); };
+        pop.appendChild(b);
+      });
+      document.body.appendChild(pop);
+      pop.style.left = Math.max(16, Math.round((window.innerWidth - pop.offsetWidth) / 2)) + 'px';
+      pop.style.top = Math.max(56, Math.round(window.innerHeight * 0.22)) + 'px';
+      const closePop = (ev) => { if (!pop.contains(ev.target)) { pop.remove(); document.removeEventListener('mousedown', closePop, true); } };
+      document.addEventListener('mousedown', closePop, true);
       return;
     }
+    await openResolved(r);
+    return;
     await navigate(dirOf(r.path));
     const e = state.entries.find((x) => x.path === r.path) || { path: r.path, name: baseOf(r.path), kind: 'text', isDir: false };
     if (lineJump > 0) e._lineJump = lineJump;
@@ -4707,7 +5332,7 @@ const term = {
     if (!s || !name) return '';
     const buf = s.xterm.buffer.active;
     const esc = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const re = new RegExp('(?:~|/)(?:[^\\s\'"`()]*/)?' + esc + '(?=$|[\\s\'"`)\\],:;。，）】、？！；：])', 'gu');
+    const re = new RegExp('(?:~|/|[A-Za-z]:[\\\\/]|\\\\\\\\[^\\\\\\s]+\\\\[^\\\\\\s]+[\\\\/])(?:[^\\s\'"`()]*[\\\\/])?' + esc + '(?=$|[\\s\'"`)\\],:;。，）】、？！；：])', 'gu');
     const hits = [];
     let row = Math.min(fromRow == null ? buf.length - 1 : fromRow, buf.length - 1);
     let budget = 2000;
@@ -4761,7 +5386,7 @@ const term = {
     } catch { /* 取不到就保持原标题 */ }
   },
   async newTab(cwdOverride, agentHint, groupId, opts) {
-    const startDir = cwdOverride || state.cwd;
+    const startDir = stripWinExtPrefix(cwdOverride || state.cwd);
     const id = 't' + (++this.seq);
     const isComfort = agentHint === 'agy' || agentHint === 'devin' || agentHint === 'codex'; // ==== 二开: agy/devin/codex 一步到位 1.42 行高，免二次建 WebGL ====
     const host = document.createElement('div');
@@ -4784,6 +5409,8 @@ const term = {
       // ==== 二开: 滚轮一格多滚几行（默认 3 倍≈9 行/格），Alt+滚轮再加速 5 倍翻长输出
       scrollSensitivity: Number(localStorage.getItem('fb_term_scroll')) || 3,
       fastScrollSensitivity: 5, // 按住 Alt 滚 = scrollSensitivity × 5
+      // ==== 二开: win-agy —— Windows ConPTY 显式配置（防止窗口缩放/切并排丢回滚行）====
+      ...(isWinPlatform() ? { windowsPty: { backend: 'conpty', buildNumber: (window.fanboxEnv && window.fanboxEnv.windowsBuild) || 19041 } } : {}),
       // ==== 二开: OSC 8 超链接接管 ====
       linkHandler: this.oscLinkHandler(id),
     });
@@ -4815,7 +5442,9 @@ const term = {
         const dims = (() => { try { return xterm._core._renderService.dimensions.css.cell; } catch { return null; } })();
         const cellH = (dims && dims.height) || 20, cellW = (dims && dims.width) || 10;
         const mult = ev.altKey ? sens * 5 : sens; // Alt 快滚保持 ×5 约定
-        sess._wheelAcc = (sess._wheelAcc || 0) + (ev.deltaY / cellH) * mult;
+        // Windows 鼠标滚轮每格常上报 ±100~120px，按 1/3 基准归一化以免默认 3x 过冲
+        const baseStep = (isWinPlatform() && Math.abs(ev.deltaY) >= 80) ? (ev.deltaY / 100) * 1.6 : (ev.deltaY / cellH);
+        sess._wheelAcc = (sess._wheelAcc || 0) + baseStep * mult;
         const lines = Math.trunc(sess._wheelAcc);
         if (lines) {
           sess._wheelAcc -= lines;
@@ -4849,18 +5478,60 @@ const term = {
     else sess.cwd = r.cwd || startDir; // 末尾 renderTabs 统一带上 cwd 重画
     xterm.onData((d) => {
       if (sess.dead) { if (d === '\r' || d === '\n') this.respawn(sess); return; } // 进程退出后回车真重开
-      // ==== 二开: input-box-editor —— 统一经输入区编辑器入口处理选区替换、异步排队与撤销节拍 ====
-      this.handleTerminalInputData(sess, d);
-      // ==== /二开: input-box-editor ====
+      this.input(id, d);
     });
     xterm.onResize(({ cols, rows }) => { sess.lastInput = Date.now(); sess._outSeq = (sess._outSeq || 0) + 1; window.fanboxPty.resize(id, cols, rows); }); // resize 引发的 TUI 重绘不算 agent 干活
+    // ==== 二开: win-agy —— 监听 PowerShell OSC 9;9 与 OSC 7 实时同步真实 cwd（零子进程开销）====
+    if (xterm.parser && typeof xterm.parser.registerOscHandler === 'function') {
+      const applyOscCwd = (newCwd) => {
+        const clean = stripWinExtPrefix(String(newCwd || '').trim());
+        if (!clean || !isAbsPath(clean)) return;
+        if (sess.cwd !== clean) {
+          sess.cwd = clean;
+          if (!sess.claudeSessionId) {
+            sess.title = baseOf(clean) || sess.title;
+            this.renderTabs();
+          }
+          if (window.fanboxPty && typeof window.fanboxPty.updateCwd === 'function') {
+            window.fanboxPty.updateCwd(id, clean);
+          }
+        }
+      };
+      xterm.parser.registerOscHandler(9, (data) => {
+        if (typeof data === 'string' && data.startsWith('9;')) {
+          let dir = data.slice(2).replace(/^"|"$/g, '').trim();
+          if (dir) applyOscCwd(dir);
+          return true;
+        }
+        return false;
+      });
+      xterm.parser.registerOscHandler(7, (data) => {
+        if (typeof data === 'string' && /^file:\/\//i.test(data)) {
+          const dec = this.decodeOscFilePath(data);
+          if (dec && dec.path) applyOscCwd(dec.path);
+          return true;
+        }
+        return false;
+      });
+    }
+    // ==== /二开: win-agy ====
     window.fanboxPty.resize(id, xterm.cols, xterm.rows); // spawn 等待期间 fit 过的 resize 事件无人监听会丢：补发一次对齐 PTY
 
     // #66 豆包等输入法的中文标点不走组合（keyCode 不是 229）：xterm 在 keydown 就按键位发出英文 , . 并拦下默认行为，
     // 输入法真正给出的「，。」随之被吞。标点键照 xterm 对 A-Z 的老办法放到 keypress 再发——它带的就是输入法给的字符；
     // 多字符标点（……——）走 input 事件由下面接住；两样都没来（keyup 时还悬着）就按键位补发，保证不丢字
     let punct = null;
+    host.addEventListener('compositionstart', () => {
+      this.recordInputUndo(sess, xterm, 'ime', false);
+      const sel = this.getInputSelection(sess, xterm);
+      if (sel) this.deleteInputSelection(sess, xterm, sel);
+    }, true);
     host.addEventListener('input', (ev) => {
+      if (!punct && ev.inputType === 'insertText' && ev.data && !ev.isComposing) {
+        this.recordInputUndo(sess, xterm, 'type', false);
+        const sel = this.getInputSelection(sess, xterm);
+        if (sel) this.deleteInputSelection(sess, xterm, sel);
+      }
       if (!punct || ev.inputType !== 'insertText' || !ev.data || ev.isComposing) return;
       punct = null;
       ev.stopPropagation(); // xterm 自己的 input 处理在 keydown 未抬起时本就不收，这里接手，免得两边都发
@@ -4868,98 +5539,207 @@ const term = {
       this.handleTerminalInputData(sess, ev.data);
     }, true);
     // 自定义键盘处理：⌘C 有选中文本则复制，否则发 SIGINT；⌘V 粘贴；⌘+/⌘-/⌘0 字体缩放
+    // ==== 二开: win-agy —— 统一 IME 前置门禁 + Windows 记事本级输入体验 + 快捷键矩阵（防 keyup 重复触发）====
     xterm.attachCustomKeyEventHandler((e) => {
-      // ==== 二开: input-box-editor —— 输入区 ⌘A/⌘X/⌘Z/⌘⇧Z、选区删改与方向键/Esc 归位 ====
-      const inEditRes = this.handleInputEditorKey(sess, xterm, e);
-      if (inEditRes === false) return false;
-      // ==== /二开: input-box-editor ====
+      // 严禁抢占中文输入法组合态
+      if (e.isComposing || e.keyCode === 229) return true;
       if (e.type === 'keydown') {
         punct = null;
-        if (!e.metaKey && !e.ctrlKey && !e.altKey && !e.isComposing && e.keyCode !== 229 && e.key.length === 1 && /[^\p{L}\p{N}\s]/u.test(e.key)) {
-          const sel = this.getInputSelection(sess, xterm);
-          if (sel) this.ensureInputEditState(sess).pendingReplaceSel = sel;
+        if (!e.metaKey && !e.ctrlKey && !e.altKey && e.key.length === 1 && /[^\p{L}\p{N}\s]/u.test(e.key)) {
+          const sel = term.getInputSelection(sess, xterm);
+          if (sel) {
+            term.recordInputUndo(sess, xterm, 'bulk', true);
+            term.deleteInputSelection(sess, xterm, sel);
+          } else {
+            term.recordInputUndo(sess, xterm, 'type', false);
+          }
           punct = e.key;
           return false;
         }
       } else if (e.type === 'keypress') punct = null;
       else if (e.type === 'keyup' && punct) { const k = punct; punct = null; this.handleTerminalInputData(sess, k); }
       const cmd = e.metaKey || e.ctrlKey;
-      if (cmd && (e.key === 'c' || e.key === 'C')) {
+      const isMac = /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || '');
+      const primary = isMac ? (e.metaKey && !e.ctrlKey) : (e.ctrlKey && !e.metaKey);
+      // Ctrl+A（Windows）/ Cmd+A（macOS）：全选输入区文字（不覆盖系统剪贴板；非输入区保持原透传）
+      if (primary && !e.shiftKey && !e.altKey && (e.key === 'a' || e.key === 'A')) {
+        const box = term.locateEditableInput(sess, xterm);
+        if (box) {
+          e.preventDefault();
+          if (e.type === 'keydown') { term._stampInputMenu(sess, 'selectAll'); term.selectAllInput(sess, xterm, box); }
+          return false;
+        }
+        return true;
+      }
+      // Ctrl+Z 撤销 / Ctrl+Shift+Z 与 Ctrl+Y 重做（仅在可编辑输入区接管，对齐记事本；非输入区保持原生透传）
+      if (primary && !e.altKey && (e.key === 'z' || e.key === 'Z')) {
+        const box = term.locateEditableInput(sess, xterm);
+        if (box) {
+          e.preventDefault();
+          if (e.type === 'keydown') {
+            term._stampInputMenu(sess, e.shiftKey ? 'redo' : 'undo');
+            if (e.shiftKey) term.redoInput(sess, xterm);
+            else term.undoInput(sess, xterm);
+          }
+          return false;
+        }
+        return true;
+      }
+      if (primary && !e.shiftKey && !e.altKey && (e.key === 'y' || e.key === 'Y')) {
+        const box = term.locateEditableInput(sess, xterm);
+        if (box) {
+          e.preventDefault();
+          if (e.type === 'keydown') { term._stampInputMenu(sess, 'redo'); term.redoInput(sess, xterm); }
+          return false;
+        }
+        return true;
+      }
+      // Ctrl+X（输入区剪切：有选区时复制净文本并删除；无选区在输入区内静默不泄漏控制符；非输入区保持透传）
+      if (primary && !e.shiftKey && !e.altKey && (e.key === 'x' || e.key === 'X')) {
+        const sel = term.getInputSelection(sess, xterm);
+        if (sel) {
+          e.preventDefault();
+          if (e.type === 'keydown') { term._stampInputMenu(sess, 'cut'); term.cutInputSelection(sess, sel); }
+          return false;
+        }
+        if (term.locateEditableInput(sess, xterm)) { e.preventDefault(); return false; }
+        return true;
+      }
+      // Ctrl+C（有选区复制净化 / 无选区透传 SIGINT）& Ctrl+Shift+C
+      if (cmd && !e.altKey && (e.key === 'c' || e.key === 'C')) {
         if (xterm.hasSelection()) {
-          // 有选中 → 复制到剪贴板，不发给 PTY
-          try {
-            // ==== 二开: 终端复制净化（输入区走同口径无提示符纯文本）====
-            const inSel = term.getInputSelection(sess, xterm);
-            const sel = inSel ? inSel.text : term.getCleanedSelection(sess, xterm);
-            // ==== 二开 end ====
-            navigator.clipboard.writeText(sel);
-            xterm.clearSelection();
-          } catch { /* 剪贴板不可用时走菜单兜底 */ }
+          if (e.type === 'keydown') {
+            try {
+              const inSel = term.getInputSelection(sess, xterm);
+              const sel = inSel ? term.readInputSelectionText(sess, xterm, inSel) : term.getCleanedSelection(sess, xterm);
+              navigator.clipboard.writeText(sel);
+              term.clearSelectionSilent(xterm, sess);
+            } catch { /* */ }
+          }
           e.preventDefault();
           return false;
         }
-        // 无选中 → 正常发送 SIGINT (⌘C 本来的行为)
+        if (e.shiftKey) { e.preventDefault(); return false; }
         return true;
       }
-      if (cmd && (e.key === 'v' || e.key === 'V')) {
-        // ⌘V 粘贴：文字/图片/文件都收（图片和文件落成路径）
+      // Ctrl+V / Ctrl+Shift+V（仅 keydown 触发一次，锁定当前 sess.id）
+      if (cmd && !e.altKey && (e.key === 'v' || e.key === 'V')) {
         e.preventDefault();
-        term.pasteInto(xterm);
+        if (e.type === 'keydown') term.pasteInto(xterm, sess.id);
         return false;
       }
-      // ==== 二开: term-search 终端内快捷键拦截（macOS 仅拦 ⌘F/⌘⇧F/⌘G，不抢终端 Ctrl+F 光标右移）====
+      // Ctrl+Shift+P 任意焦点唤起全局文件搜；agyOnly 下 Ctrl+B 折叠侧栏
+      if (primary && e.shiftKey && !e.altKey && (e.key === 'p' || e.key === 'P')) {
+        e.preventDefault();
+        if (e.type === 'keydown') { const open = !$('#cmdk').classList.contains('hidden'); open ? cmdk.close() : cmdk.open(); }
+        return false;
+      }
+      if (isAgyOnly() && primary && !e.shiftKey && !e.altKey && (e.key === 'b' || e.key === 'B')) {
+        e.preventDefault();
+        if (e.type === 'keydown') toggleSidebar();
+        return false;
+      }
+      // 终端检索：Ctrl+F / Ctrl+Shift+F / Ctrl+G / F3
       if (typeof termSearch !== 'undefined') {
-        const isMac = /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || '');
-        const primary = isMac ? (e.metaKey && !e.ctrlKey) : (e.ctrlKey && !e.metaKey);
         if (primary && !e.altKey && (e.key === 'f' || e.key === 'F')) {
-          if (isMac || e.shiftKey) {
-            e.preventDefault();
-            if (e.type === 'keydown') termSearch.open(e.shiftKey ? 'all' : 'current');
-            return false;
-          }
+          e.preventDefault();
+          if (e.type === 'keydown') termSearch.open(e.shiftKey ? 'all' : 'current');
+          return false;
         }
-        if (primary && !e.altKey && (e.key === 'g' || e.key === 'G') && termSearch.isOpen()) {
+        if (((primary && !e.altKey && (e.key === 'g' || e.key === 'G')) || (!e.ctrlKey && !e.metaKey && !e.altKey && e.key === 'F3')) && termSearch.isOpen()) {
           e.preventDefault();
           if (e.type === 'keydown') termSearch.step(e.shiftKey ? -1 : 1);
           return false;
         }
       }
-      // ==== /二开: term-search ====
-      // ==== 二开: ⌘+Enter / Shift+Enter 换行（claude TUI 默认 Enter 是提交）====
-      // 发送 ESC+CR（=Option+Enter 在 iTerm/VS Code 里的等价序列），claude 收到后换行不提交。
-      // 只在 keydown 发送——handler 对同一次按键会收到 keydown/keyup 两个事件，不过滤会换两行
-      if ((e.metaKey || e.shiftKey) && (e.key === 'Enter' || e.key === 'Return')) {
+      // Shift+← / Shift+→ / Shift+Home / Shift+End（及 Ctrl+Shift+Home/End）：键盘扩选输入区文字（不污染剪贴板）
+      if (e.shiftKey && !e.altKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'Home' || e.key === 'End')) {
+        const allowCtrl = primary && (e.key === 'Home' || e.key === 'End');
+        if (!cmd || allowCtrl) {
+          const box = term.locateEditableInput(sess, xterm);
+          if (box && !(box.startY === box.endY && box.isPlaceholder(box.startY))) {
+            e.preventDefault();
+            if (e.type === 'keydown') term.extendKeyboardSelection(sess, xterm, box, e.key, allowCtrl);
+            return false;
+          }
+        }
+      }
+      // 输入区按 Backspace / Delete（含 Ctrl+Backspace / Ctrl+Delete）：有选区则整段删，无选区记录撤回快照后正常删
+      if (!e.altKey && (e.key === 'Backspace' || e.key === 'Delete')) {
+        if (!cmd) {
+          const sel = term.getInputSelection(sess, xterm);
+          if (sel) {
+            e.preventDefault();
+            if (e.type === 'keydown') {
+              term.recordInputUndo(sess, xterm, 'bulk', true);
+              term.deleteInputSelection(sess, xterm, sel);
+            }
+            return false;
+          }
+          if (e.type === 'keydown') term.recordInputUndo(sess, xterm, 'del', false);
+        } else if (e.type === 'keydown') {
+          term.recordInputUndo(sess, xterm, 'bulk', true);
+        }
+        return true;
+      }
+      // 输入区直接键入可打印字符（字母/数字/空格等）：有选区先删选区再写入新字符，无选区记录打字撤回锚点
+      if (!cmd && !e.altKey && e.key.length === 1) {
+        const sel = term.getInputSelection(sess, xterm);
+        if (sel) {
+          e.preventDefault();
+          if (e.type === 'keydown') {
+            const ch = e.key;
+            term.recordInputUndo(sess, xterm, 'bulk', true);
+            term.deleteInputSelection(sess, xterm, sel, () => term.input(id, ch));
+          }
+          return false;
+        }
+        if (e.type === 'keydown') term.recordInputUndo(sess, xterm, 'type', false);
+      }
+      // Shift+Enter / Ctrl+Enter / Cmd+Enter 换行不误提交
+      if ((e.metaKey || e.shiftKey || (isWinPlatform() && e.ctrlKey)) && !e.altKey && (e.key === 'Enter' || e.key === 'Return')) {
         e.preventDefault();
-        if (e.type === 'keydown') term.input(sess.id, '\x1b\r');
+        if (e.type === 'keydown') {
+          term.recordInputUndo(sess, xterm, 'bulk', true);
+          if (term.getInputSelection(sess, xterm)) term.clearSelectionSilent(xterm, sess);
+          term.input(sess.id, '\x1b\r');
+        }
         return false;
       }
-      // ==== 二开: 四引擎输入框 ↑/↓ 边界增强（Claude Code + Antigravity + Devin + Codex）==== 首/末行不在行首/行尾时先到行首/行尾，再按才翻历史
-      if (!cmd && !e.altKey && !e.shiftKey && !e.isComposing && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+      // 导航/提交键自动解除输入区选区高亮，避免残留选区导致后续误删；普通 Enter 提交清空本轮撤销栈
+      if (e.type === 'keydown' && !cmd && !e.altKey && !e.shiftKey && /^(ArrowLeft|ArrowRight|ArrowUp|ArrowDown|Home|End|PageUp|PageDown|Enter|Escape|Tab)$/.test(e.key)) {
+        if (term.getInputSelection(sess, xterm)) term.clearSelectionSilent(xterm, sess);
+        else { sess._kbSelAnchor = null; sess._kbSelFocus = null; }
+        if (e.key === 'Enter' && term.locateEditableInput(sess, xterm)) {
+          term.resetInputUndo(sess);
+        }
+      }
+      // 输入框 ↑/↓ 边界增强
+      if (!cmd && !e.altKey && !e.shiftKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
         const seq = term.arrowBoundary(sess, xterm, e.key);
         if (seq) {
           e.preventDefault();
-          if (e.type === 'keydown') term.input(sess.id, seq); // 只在 keydown 发，keyup 不重复
+          if (e.type === 'keydown') term.input(sess.id, seq);
           return false;
         }
         return true;
       }
-      if (cmd && (e.key === '=' || e.key === '+' || e.key === '0')) {
+      if (cmd && !e.altKey && (e.key === '=' || e.key === '+' || e.key === '0')) {
         e.preventDefault();
-        const delta = e.key === '0' ? 0 : (e.key === '=' || e.key === '+' ? 1 : -1);
-        term.adjustFont(sess, delta);
+        if (e.type === 'keydown') term.adjustFont(sess, e.key === '0' ? 0 : 1);
         return false;
       }
-      if (cmd && e.key === '-') {
+      if (cmd && !e.altKey && e.key === '-') {
         e.preventDefault();
-        term.adjustFont(sess, -1);
+        if (e.type === 'keydown') term.adjustFont(sess, -1);
         return false;
       }
       return true;
     });
+    // ==== /二开: win-agy ====
 
     // ==== 二开: 点击终端输入框任意位置移动光标（覆盖 Claude Code / Antigravity / Devin）====
     this.bindInputClick(sess);
-    this.bindInputBoxEditor(sess);
     this.bindDevinMouseGuard(sess);
     this.bindCursorImeGuard(sess);
     this.bindAgyInlineScrollbackGuard(sess);
@@ -4976,7 +5756,7 @@ const term = {
       }
       if (hasSel) {
         items.push({ label: '复制', fn: () => {
-          try { navigator.clipboard.writeText(inSel ? inSel.text : term.getCleanedSelection(sess, xterm)); xterm.clearSelection(); } catch {}
+          try { navigator.clipboard.writeText(inSel ? inSel.text : term.getCleanedSelection(sess, xterm)); term.clearSelectionSilent(xterm, sess); } catch {}
         }});
         if (term.cleanCopyEnabled()) items.push({ label: '复制原文', fn: () => {
           try { navigator.clipboard.writeText(xterm.getSelection()); xterm.clearSelection(); } catch {}
@@ -4996,40 +5776,35 @@ const term = {
           try { navigator.clipboard.writeText(copyVal); toast(isUrl ? '已复制链接' : '已复制路径'); } catch {}
         }});
       }
-      items.push({ label: '粘贴', fn: () => term.pasteInto(xterm) });
+      items.push({ label: '粘贴', fn: () => term.pasteInto(xterm, sess.id) });
       popupMenu(e, items);
     });
     // 走系统「编辑 > 粘贴」菜单的那条路：图片会以 File 形式落在 clipboardData 上，
     // xterm 只认文字会当没粘。这里截下来落盘换路径，和 ⌘V 一个口径。
     host.addEventListener('paste', (ev) => {
-      if (Date.now() - (term.pastedAt || 0) < 800) return; // ⌘V 那条路已经插过了，别插第二遍
       const files = ev.clipboardData ? [...(ev.clipboardData.files || [])] : [];
       const img = files.find((f) => f.type.startsWith('image/'));
-      const inSel = term.getInputSelection(sess, xterm);
       if (!img || !window.fanboxDrop) {
-        // ==== 二开: input-box-editor —— 系统菜单「编辑 > 粘贴」同样支持输入区选区替换与 ⌘Z 撤销 ====
-        const txt = ev.clipboardData ? ev.clipboardData.getData('text/plain') : '';
-        if (txt && inSel) {
-          ev.preventDefault();
-          ev.stopPropagation();
-          term.replaceInputSelection(sess, inSel, txt, true);
-        } else if (txt && term.locateInputBox(sess, xterm)) {
-          term.captureInputUndo(sess, 'paste');
+        if (Date.now() - (term.pastedAt || 0) >= 800 && ev.clipboardData) {
+          const txt = ev.clipboardData.getData('text/plain');
+          if (txt) term.recordInputUndo(sess, xterm, 'bulk', true);
+          const sel = txt ? term.getInputSelection(sess, xterm) : null;
+          if (sel) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            term.deleteInputSelection(sess, xterm, sel, () => xterm.paste(txt));
+          }
         }
-        return;
+        return; // 无输入区选区时纯文字粘贴交给 xterm 自己处理
       }
       ev.preventDefault();
       ev.stopPropagation(); // 别让 xterm 拿这个事件去粘一段空文本
+      if (Date.now() - (term.pastedAt || 0) < 800) return; // ⌘V 那条路已经插过了，别插第二遍
+      const targetTabId = sess.id;
       const ext = (img.type.split('/')[1] || 'png').replace('jpeg', 'jpg');
       img.arrayBuffer()
         .then((buf) => window.fanboxDrop.saveTemp(`粘贴图片-${fmtStamp()}.${ext}`, buf))
-        .then((r) => {
-          if (r && r.ok) {
-            if (inSel) term.replaceInputSelection(sess, inSel, '[image] ' + r.path + ' ', true);
-            else { term.captureInputUndo(sess, 'paste'); term.insertPath(r.path); }
-            toast('剪贴板图片已存成文件，路径已插入终端');
-          }
-        })
+        .then((r) => { if (r && r.ok) { term.insertPath(r.path, targetTabId); toast('剪贴板图片已存成文件，路径已插入终端'); } })
         .catch(() => toast('剪贴板图片存盘失败', true));
     }, true);
 
@@ -5115,12 +5890,20 @@ const term = {
             const url = m[0].replace(/[)\],.:;。，？！?!）】>]+$/, '');
             push(m.index, m.index + url.length, url, '', () => window.open(url));
           }
-          // 1. 引号串：拖拽插入/agent 输出常用 '…' 包路径，内容像路径或文件名就整体认
+          // 1. 引号串：拖拽插入/agent 输出常用 '…' / "…" 包路径，内容像路径或文件名就整体认
           const reQ = /'([^']{3,})'|"([^"]{3,})"/g;
           while ((m = reQ.exec(t)) !== null) {
             const inner = m[1] || m[2];
-            if (!inner.includes('/') && !/\.[A-Za-z0-9]{1,8}$/.test(inner)) continue;
+            if (!inner.includes('/') && !inner.includes('\\') && !/\.[A-Za-z0-9]{1,8}$/.test(inner)) continue;
             push(m.index + 1, m.index + 1 + inner.length, inner, '');
+          }
+          // 1.5 Windows 绝对盘符路径（C:\... / D:/...）与 UNC 路径（\\server\share\...）
+          const reWin = /(?:[A-Za-z]:[\\/]|\\\\[^\s'"`<>|*?\\/]+\\[^\s'"`<>|*?\\/]+[\\/])[^\s'"`<>|*?）（【】「」，。、？！；]+/g;
+          while ((m = reWin.exec(t)) !== null) {
+            let raw = m[0].split(/[，。、？！—]+/)[0].replace(/[)\],.;]+$/, '');
+            if (raw.length < 4 || overlaps(m.index, m.index + raw.length)) continue;
+            const tail = t.slice(m.index + raw.length).split(/['"`]/)[0].slice(0, 160);
+            push(m.index, m.index + raw.length, raw, tail);
           }
           // 2. 含斜杠的 token：宽进严出——整个 token 都收（.claude/x、写作/01-xx、/abs、~/x 全覆盖），
           // 配不配下划线交给服务端 stat 验证（散文里的「分发/产品演示——……」会被验证刷掉）。
@@ -5233,7 +6016,17 @@ const term = {
     if (typeof termSearch !== 'undefined') termSearch.onTabClosed(id);
     if (s._pendingSchedules && s._pendingSchedules.length) this.refreshScheduleRestoreBar();
     updateWatches(); // 该终端的项目目录不再需要监听
-    if (!this.sessions.length) { if (cockpitOn()) cockpitPreview.sync(null); this.close(); return; }
+    if (!this.sessions.length) {
+      this.active = null;
+      if (cockpitOn()) {
+        cockpitPreview.sync(null);
+        this.renderTabs(); // 清空标签栏并立即落盘 tabs: []，杜绝关闭全部 tab 后残留旧快照/预览复活
+      } else {
+        this.persistTabs();
+        this.close();
+      }
+      return;
+    }
     // ==== 二开: tab 分组 —— 关闭组内活跃 tab 时优先切回同组相邻 tab ====
     if (this.active === id) {
       const sameGrp = s.groupId ? this.sessions.filter((x) => x.groupId === s.groupId) : [];
@@ -5338,6 +6131,7 @@ const term = {
       s.webgl = wg;
       s._webglNeedsRecover = false;
       this.watchAtlas(wg);
+      this.patchWebglBg(s);
       return true;
     } catch {
       this.disposeWebgl(wg);
@@ -5345,6 +6139,117 @@ const term = {
       return false;
     }
   },
+  // ==== 二开: win-agy —— 修复 WebGL 透明垫图下 dim/italic 纯黑补丁 + 精简 Codex 三行灰砖用户消息条 ====
+  patchWebglBg(s) {
+    try {
+      const xt = s && s.xterm;
+      const rs = xt && xt._core && xt._core._renderService;
+      const ren = rs && rs._renderer && rs._renderer.value;
+      const rr = ren && ren._rectangleRenderer && ren._rectangleRenderer.value;
+      if (!rr || rr._fbBgPatched || typeof rr.updateBackgrounds !== 'function' || typeof rr._updateRectangle !== 'function') return;
+      rr._fbBgPatched = true;
+
+      const BG_MODE_MASK = 50331648;  // 0x03000000
+      const BG_COLOR_MASK = 67108863; // 0x03FFFFFF（剔除 DIM / ITALIC / EXTENDED 等非背景色标志位）
+      const P256_MODE = 33554432;
+      const INVERSE_MASK = 67108864;
+      const CODEX_USER_BG = P256_MODE | 238; // Codex CLI 硬编码 256 色 #238 (#444444)
+
+      const origRenderBg = rr.renderBackgrounds.bind(rr);
+      rr.renderBackgrounds = () => {
+        const gl = rr._gl;
+        if (gl && typeof gl.blendFuncSeparate === 'function') {
+          gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+          try { origRenderBg(); }
+          finally { gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); }
+          return;
+        }
+        origRenderBg();
+      };
+
+      const isLightTheme = () => state.theme === 'paper' || state.theme === 'editorial';
+      const row238Meta = (buf, y) => {
+        if (!buf || y < 0 || y >= buf.length) return { is238: false, hasText: false };
+        const ln = buf.getLine(y);
+        if (!ln) return { is238: false, hasText: false };
+        const c0 = ln.getCell(0);
+        if (!c0 || c0.getBgColorMode() !== P256_MODE || c0.getBgColor() !== 238) return { is238: false, hasText: false };
+        return { is238: true, hasText: ln.translateToString(true).trim().length > 0 };
+      };
+
+      const origUpdateRect = rr._updateRectangle.bind(rr);
+      rr._updateRectangle = (verts, offset, fg, bg, x0, x1, y) => {
+        const isCodex = !!(s.sessionAgent === 'codex' || (s.host && s.host.classList.contains('is-codex')));
+        if (isCodex && !(INVERSE_MASK & fg) && (BG_COLOR_MASK & bg) === CODEX_USER_BG) {
+          const dim = rr._dimensions;
+          if (verts.attributes.length < offset + 8) {
+            const next = new Float32Array(Math.max(verts.attributes.length * 2, offset + 16));
+            next.set(verts.attributes);
+            verts.attributes = next;
+          }
+          const px = x0 * dim.device.cell.width;
+          const py = y * dim.device.cell.height;
+          const pw = (x1 - x0) * dim.device.cell.width;
+          const ph = dim.device.cell.height;
+          if (isLightTheme()) {
+            // 浅色主题下 Codex 用户消息文字为 fg=255 浅白，保留克制的深灰半透条保证对比度
+            rr._addRectangle(verts.attributes, offset, px, py, pw, ph, 0.16, 0.18, 0.21, 0.84);
+          } else {
+            // 暗色/蓝莓/壁纸主题：柔和冷灰玻璃底条，替代刺眼不透明 #444444
+            rr._addRectangle(verts.attributes, offset, px, py, pw, ph, 0.58, 0.70, 0.80, 0.16);
+          }
+          return;
+        }
+        return origUpdateRect(verts, offset, fg, bg, x0, x1, y);
+      };
+
+      rr.updateBackgrounds = (model) => {
+        const t = rr._terminal;
+        const verts = rr._vertices;
+        const buf = xt.buffer && xt.buffer.active;
+        const isCodex = !!(s.sessionAgent === 'codex' || (s.host && s.host.classList.contains('is-codex')));
+        const baseRow = buf ? buf.viewportY : 0;
+        let g = 1;
+        for (let row = 0; row < t.rows; row++) {
+          let skipCodexPad = false;
+          if (isCodex && buf) {
+            const absY = baseRow + row;
+            const cur = row238Meta(buf, absY);
+            if (cur.is238 && !cur.hasText) {
+              const above = row238Meta(buf, absY - 1);
+              const below = row238Meta(buf, absY + 1);
+              // 仅隐藏 Codex 用户消息首尾纯空白灰底行（保留多行消息内部段落空行）
+              if (!above.is238 || !below.is238) skipCodexPad = true;
+            }
+          }
+          let runStart = -1, runBg = 0, runFg = 0, runInv = false;
+          for (let col = 0; col < t.cols; col++) {
+            const idx = (row * t.cols + col) * 4;
+            const rawBg = model.cells[idx + 1];
+            const fg = model.cells[idx + 2];
+            const inv = !!(INVERSE_MASK & fg);
+            let bg = (BG_MODE_MASK & rawBg) ? (BG_COLOR_MASK & rawBg) : 0;
+            if (skipCodexPad && !inv && bg === CODEX_USER_BG) bg = 0;
+            if (bg !== runBg || (fg !== runFg && (runInv || inv))) {
+              if (runBg !== 0 || runInv) {
+                rr._updateRectangle(verts, 8 * g++, runFg, runBg, runStart, col, row);
+              }
+              runStart = col;
+              runBg = bg;
+              runFg = fg;
+              runInv = inv;
+            }
+          }
+          if (runBg !== 0 || runInv) {
+            rr._updateRectangle(verts, 8 * g++, runFg, runBg, runStart, t.cols, row);
+          }
+        }
+        verts.count = g;
+      };
+      xt.refresh(0, xt.rows - 1);
+    } catch { /* WebGL 内部结构变化时静默降级 */ }
+  },
+  // ==== /二开: win-agy ====
   recoverWebgl(s) {
     if (!s || !s.xterm || s.webgl || !this.webglEnabled() || !this.sessions.includes(s)) return false;
     const now = Date.now();
@@ -5467,8 +6372,10 @@ const term = {
       if (startY !== endY || y !== startY || buf.cursorX > 2) return false;
       const ln = buf.getLine(y);
       const c2 = ln && ln.getCell(2);
-      if (!c2 || !c2.getChars().replace(/\xa0/g, ' ').trim()) return true;
-      return !!(c2.isDim() || !c2.isFgDefault());
+      const ch2 = c2 ? c2.getChars().replace(/\xa0/g, ' ') : '';
+      if (!ch2.trim()) return true;
+      if (c2.isDim()) return true;
+      return !c2.isFgDefault() && !/^[/@\[]/.test(ch2);
     };
     const eol = (y) => {
       if (isPlaceholder(y)) return 2;
@@ -5577,552 +6484,366 @@ const term = {
       this.input(sess.id, vSeq);
     }, true);
   },
-  // ==== 二开: input-box-editor —— 终端输入区 txt 级编辑体验（⌘A 全选 / 选中删改 / ⌘X 剪切 / ⌘V 替换 / ⌘Z 撤销 / ⌘⇧Z 重做）====
-  // 核心机制：
-  // 1. 以 locateInputBox(sess, xterm) 精准框定四引擎输入区 [startY..endY, col 2..eol]，输入区外选区（AI 历史输出）零干扰；
-  // 2. 用相对行号 relRow = y - box.startY + onWriteParsed 逐行闭环删除，免疫贴底输入框行号漂移与软折行/硬换行差异；
-  // 3. 维护每 Tab 独立 Undo/Redo 快照栈与输入缓冲队列，支持英文/标点/IME 中文上屏/粘贴无缝替换，并由 electron/main.js 菜单桥统一路由。
-  ensureInputEditState(sess) {
-    if (!sess._inEdit) {
-      sess._inEdit = {
-        busy: false,
-        queue: [],
-        bufferedKeys: '',
-        internalSending: false,
-        undo: [],
-        redo: [],
-        lastOpType: '',
-        lastTypeAt: 0,
-        pendingReplaceSel: null,
-        imeReplaceSel: null,
-        imeExpireTimer: null,
-        lastMenuAct: '',
-        lastMenuAt: 0,
-      };
-    }
-    return sess._inEdit;
+  // ==== 二开: win-agy —— 输入区选区删除、Ctrl+A 全选、直接打字/IME/粘贴替换（兼容 TUI 多行框与 PowerShell）====
+  clearSelectionSilent(xterm, sess) {
+    if (sess) { sess._kbSelAnchor = null; sess._kbSelFocus = null; }
+    if (!xterm || !xterm.hasSelection()) return;
+    this._suppressAutoCopy = true;
+    try { xterm.clearSelection(); }
+    catch { /* */ }
+    finally { this._suppressAutoCopy = false; }
   },
-  bindInputBoxEditor(sess) {
-    if (!sess || !sess.host || sess._inputBoxEditorBound) return;
-    sess._inputBoxEditorBound = true;
-    const ed = this.ensureInputEditState(sess);
-    // 中文输入法（IME）直接打字替换当前选区：compositionstart 冻结选区快照，compositionend 有字则经 onData 替换，取消则保留原内容
-    sess.host.addEventListener('compositionstart', () => {
-      if (sess.dead || !sess.xterm) return;
-      const sel = this.getInputSelection(sess, sess.xterm);
-      if (sel) {
-        ed.imeReplaceSel = sel;
-        if (ed.imeExpireTimer) { clearTimeout(ed.imeExpireTimer); ed.imeExpireTimer = null; }
-      }
-    }, true);
-    sess.host.addEventListener('compositionend', (ev) => {
-      if (!ed.imeReplaceSel) return;
-      if (!ev || !ev.data) {
-        ed.imeReplaceSel = null;
-        return;
-      }
-      // 正常情况下 xterm 在同 tick 触发 onData(ev.data) 消费 imeReplaceSel；加 250ms 过期清理防残留
-      if (ed.imeExpireTimer) clearTimeout(ed.imeExpireTimer);
-      ed.imeExpireTimer = setTimeout(() => { ed.imeReplaceSel = null; ed.imeExpireTimer = null; }, 250);
-    }, true);
-    sess.host.addEventListener('mousedown', () => {
-      ed.pendingReplaceSel = null;
-    }, true);
-  },
-  _inputCellCount(xterm, y, fromCol, toCol) {
+  readRowRangeText(xterm, y, fromX, toX) {
     const ln = xterm && xterm.buffer && xterm.buffer.active && xterm.buffer.active.getLine(y);
-    if (!ln || toCol <= fromCol) return 0;
-    let steps = 0;
-    for (let x = fromCol; x < toCol;) {
+    if (!ln || toX <= fromX) return '';
+    let out = '';
+    for (let x = fromX; x < toX; ) {
       const c = ln.getCell(x);
       if (c && c.getWidth() === 0) { x++; continue; }
-      steps++;
+      const ch = (c ? c.getChars().replace(/\xa0/g, ' ') : '') || ' ';
+      out += ch;
       x += Math.max(1, (c && c.getWidth()) || 1);
     }
-    return steps;
+    return out;
   },
-  _inputLineSlice(xterm, y, fromCol, toCol) {
-    const ln = xterm && xterm.buffer && xterm.buffer.active && xterm.buffer.active.getLine(y);
-    if (!ln || toCol <= fromCol) return '';
-    let out = '';
-    for (let x = fromCol; x < toCol;) {
-      const c = ln.getCell(x);
-      if (!c || c.getWidth() === 0) { x++; continue; }
-      const ch = (c.getChars() || ' ').replace(/\xa0/g, ' ');
-      out += ch;
-      x += Math.max(1, c.getWidth() || 1);
+  joinInputRows(xterm, box, rowEntries) {
+    if (!rowEntries.length) return '';
+    if (box.isShell) return rowEntries.map((r) => r.text).join('');
+    let out = rowEntries[0].text;
+    for (let i = 1; i < rowEntries.length; i++) {
+      const prev = rowEntries[i - 1];
+      const cur = rowEntries[i];
+      const prevLn = box.buf.getLine(prev.y);
+      const curLn = box.buf.getLine(cur.y);
+      const cols = xterm.cols || 80;
+      const prevEol = prev.fullEol;
+      // 判定软折行 vs 硬换行：终端原生 isWrapped 或上行触达右边缘且下行首个词放不回上行
+      const firstWord = (cur.text.match(/^\S+/) || [''])[0];
+      let fwCols = 0;
+      for (const ch of [...firstWord]) fwCols += /[\u2e80-\u9fff\uff00-\uffef]/.test(ch) ? 2 : 1;
+      const softWrap = !!((curLn && curLn.isWrapped) || (prev.text.length > 0 && cur.text.length > 0 && prevEol >= cols - 4 && prevEol + 1 + fwCols >= cols - 1));
+      if (softWrap) {
+        const lastCh = prev.text[prev.text.length - 1] || '';
+        const firstCh = cur.text[0] || '';
+        const needSpace = prevEol < cols - 1 && /[A-Za-z0-9.,;:!?]/.test(lastCh) && /[A-Za-z0-9]/.test(firstCh);
+        out += (needSpace ? ' ' : '') + cur.text;
+      } else {
+        out += '\n' + cur.text;
+      }
+      void prevLn;
     }
     return out;
   },
-  _inputFirstTokWidth(xterm, y, fromCol, eolCol) {
-    const ln = xterm && xterm.buffer && xterm.buffer.active && xterm.buffer.active.getLine(y);
-    if (!ln || fromCol >= eolCol) return 0;
-    let w = 0, seen = false;
-    for (let x = fromCol; x < eolCol;) {
-      const c = ln.getCell(x);
-      if (!c || c.getWidth() === 0) { x++; continue; }
-      const ch = (c.getChars() || ' ').replace(/\xa0/g, ' ');
-      const cw = Math.max(1, c.getWidth() || 1);
-      if (ch === ' ' || ch === '\t') { if (seen) break; x += cw; continue; }
-      seen = true;
-      w += cw;
-      if (cw >= 2 || /[\u4e00-\u9fff]/.test(ch)) break;
-      x += cw;
+  readInputSelectionText(sess, xterm, sel) {
+    if (!sel || !sel.box || !xterm) return '';
+    const box = sel.box;
+    const rows = [];
+    for (let y = sel.startY; y <= sel.endY; y++) {
+      const fromX = y === sel.startY ? sel.startX : box.startCol(y);
+      const toX = y === sel.endY ? sel.endX : box.eol(y);
+      rows.push({ y, text: this.readRowRangeText(xterm, y, fromX, toX), fullEol: box.eol(y) });
     }
-    return w;
+    return this.joinInputRows(xterm, box, rows);
   },
-  readInputRangeText(xterm, box, startY, startCol, endY, endCol) {
-    if (!xterm || !box || startY > endY) return '';
-    const cols = xterm.cols || 80;
-    const wrapEdge = Math.max(10, cols - 2);
-    let out = '';
-    for (let y = startY; y <= endY; y++) {
-      const eolY = box.eol(y);
-      const c0 = y === startY ? Math.max(2, startCol) : 2;
-      const c1 = y === endY ? Math.min(eolY, endCol) : eolY;
-      const seg = this._inputLineSlice(xterm, y, c0, c1);
-      if (y === startY) {
-        out = seg;
+  readInputBoxSnapshot(sess, xterm, box) {
+    const b = box || this.locateEditableInput(sess, xterm);
+    if (!b || !xterm) return null;
+    if (b.startY === b.endY && b.isPlaceholder(b.startY)) {
+      return { text: '', isShell: !!b.isShell };
+    }
+    const rows = [];
+    for (let y = b.startY; y <= b.endY; y++) {
+      const eol = b.eol(y);
+      rows.push({ y, text: this.readRowRangeText(xterm, y, b.startCol(y), eol), fullEol: eol });
+    }
+    return { text: this.joinInputRows(xterm, b, rows), isShell: !!b.isShell };
+  },
+  resetInputUndo(sess) {
+    if (!sess) return;
+    sess._undoStack = [];
+    sess._redoStack = [];
+    sess._undoEditKind = null;
+    sess._undoLastAt = 0;
+  },
+  recordInputUndo(sess, xterm, kind, force) {
+    if (!sess || !xterm || sess._applyingSnapshot) return;
+    const box = this.locateEditableInput(sess, xterm);
+    if (!box) return;
+    const now = Date.now();
+    const shouldPush = !!force
+      || sess._undoEditKind !== kind
+      || (now - (sess._undoLastAt || 0)) > 650;
+    sess._undoEditKind = kind;
+    sess._undoLastAt = now;
+    if (!shouldPush) return;
+    const snap = this.readInputBoxSnapshot(sess, xterm, box);
+    if (!snap) return;
+    if (!sess._undoStack) sess._undoStack = [];
+    const top = sess._undoStack[sess._undoStack.length - 1];
+    if (!top || top.text !== snap.text) {
+      sess._undoStack.push(snap);
+      if (sess._undoStack.length > 50) sess._undoStack.shift();
+    }
+    sess._redoStack = [];
+  },
+  applyInputSnapshot(sess, xterm, targetSnap) {
+    if (!sess || sess.dead || !xterm || !targetSnap) return false;
+    const box = this.locateEditableInput(sess, xterm);
+    if (!box) return false;
+    this.clearSelectionSilent(xterm, sess);
+    sess._applyingSnapshot = true;
+    sess._undoEditKind = null;
+    sess._undoLastAt = 0;
+
+    const releaseWhenPainted = () => {
+      let done = false;
+      const core = xterm._core;
+      const isSync = () => !!(core && core.coreService && core.coreService.decPrivateModes && core.coreService.decPrivateModes.synchronizedOutput);
+      const finishRelease = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(t);
+        if (disp && disp.dispose) disp.dispose();
+        sess._applyingSnapshot = false;
+      };
+      const disp = xterm.onWriteParsed ? xterm.onWriteParsed(() => { if (!isSync()) finishRelease(); }) : null;
+      const t = setTimeout(finishRelease, 140);
+    };
+
+    const writeRestored = () => {
+      const raw = String(targetSnap.text || '');
+      if (raw) {
+        if (box.isShell) {
+          // 裸 shell 绝不注入原始换行防误执行命令
+          this._rawInput(sess.id, raw.replace(/[\r\n]+/g, ' '));
+        } else {
+          // 统一将换行转为 Shift+Enter（\x1b\r），既不触发 Codex 折叠大段粘贴块，也绝不发裸 \r 误提交
+          const clean = raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+          this._rawInput(sess.id, clean.replace(/\n/g, '\x1b\r'));
+        }
+      }
+      releaseWhenPainted();
+    };
+
+    const isEmpty = box.startY === box.endY && (box.isPlaceholder(box.startY) || box.eol(box.startY) <= box.startCol(box.startY));
+    if (isEmpty) {
+      writeRestored();
+      return true;
+    }
+    const fullSel = {
+      box,
+      startY: box.startY,
+      startX: box.startCol(box.startY),
+      endY: box.endY,
+      endX: box.eol(box.endY),
+      isFullBox: true,
+    };
+    this.deleteInputSelection(sess, xterm, fullSel, writeRestored);
+    return true;
+  },
+  undoInput(sess, xterm) {
+    if (!sess || !xterm || sess._applyingSnapshot) return false;
+    const box = this.locateEditableInput(sess, xterm);
+    if (!box) return false;
+    const stack = sess._undoStack || [];
+    if (!stack.length) return false;
+    const cur = this.readInputBoxSnapshot(sess, xterm, box);
+    if (!cur) return false;
+    let target = null;
+    while (stack.length) {
+      const cand = stack.pop();
+      if (cand && cand.text !== cur.text) { target = cand; break; }
+    }
+    if (!target) return false;
+    if (!sess._redoStack) sess._redoStack = [];
+    sess._redoStack.push(cur);
+    if (sess._redoStack.length > 50) sess._redoStack.shift();
+    return this.applyInputSnapshot(sess, xterm, target);
+  },
+  redoInput(sess, xterm) {
+    if (!sess || !xterm || sess._applyingSnapshot) return false;
+    const box = this.locateEditableInput(sess, xterm);
+    if (!box) return false;
+    const stack = sess._redoStack || [];
+    if (!stack.length) return false;
+    const cur = this.readInputBoxSnapshot(sess, xterm, box);
+    if (!cur) return false;
+    let target = null;
+    while (stack.length) {
+      const cand = stack.pop();
+      if (cand && cand.text !== cur.text) { target = cand; break; }
+    }
+    if (!target) return false;
+    if (!sess._undoStack) sess._undoStack = [];
+    sess._undoStack.push(cur);
+    if (sess._undoStack.length > 50) sess._undoStack.shift();
+    return this.applyInputSnapshot(sess, xterm, target);
+  },
+  extendKeyboardSelection(sess, xterm, box, key, toBoxEdge) {
+    if (!sess || !xterm || !box) return false;
+    const curSel = this.getInputSelection(sess, xterm);
+    if (!curSel || !sess._kbSelAnchor || !sess._kbSelFocus) {
+      if (curSel) {
+        sess._kbSelAnchor = { y: curSel.startY, x: curSel.startX };
+        sess._kbSelFocus = { y: curSel.endY, x: curSel.endX };
       } else {
-        const prevEol = box.eol(y - 1);
-        const nextTokW = this._inputFirstTokWidth(xterm, y, 2, eolY);
-        const softWrap = prevEol > 2 && eolY > 2 && nextTokW > 0 && (prevEol + nextTokW >= wrapEdge);
-        out += (softWrap ? '' : '\n') + seg;
+        const ax = Math.max(box.startCol(box.curY), Math.min(box.buf.cursorX, box.eol(box.curY)));
+        sess._kbSelAnchor = { y: box.curY, x: ax };
+        sess._kbSelFocus = { y: box.curY, x: ax };
       }
     }
-    return out;
-  },
-  readInputBoxText(xterm, box) {
-    if (!xterm || !box) return '';
-    if (box.isPlaceholder(box.startY)) return '';
-    const endEol = box.eol(box.endY);
-    if (box.startY === box.endY && endEol <= 2) return '';
-    return this.readInputRangeText(xterm, box, box.startY, 2, box.endY, endEol);
-  },
-  getInputSelection(sess, xterm) {
-    if (!sess || sess.dead || !xterm || !xterm.hasSelection || !xterm.hasSelection()) return null;
-    const pos = xterm.getSelectionPosition && xterm.getSelectionPosition();
-    if (!pos || !pos.start || !pos.end) return null;
-    const box = this.locateInputBox(sess, xterm);
-    if (!box || box.isPlaceholder(box.startY)) return null;
-    let s = pos.start, e = pos.end;
-    if (s.y > e.y || (s.y === e.y && s.x > e.x)) { const t = s; s = e; e = t; }
-    // 严格限定在输入区行范围内，绝不碰上方 AI 输出或边框外内容
-    if (s.y < box.startY || e.y > box.endY) return null;
-    const alignCol = (y, col, biasRight) => {
-      const ln = xterm.buffer.active.getLine(y);
-      if (!ln || col <= 2) return 2;
-      const c = ln.getCell(col);
-      if (c && c.getWidth() === 0) return biasRight ? col + 1 : Math.max(2, col - 1);
-      return col;
-    };
-    const startEol = box.eol(s.y);
-    const endEol = box.eol(e.y);
-    const startCol = alignCol(s.y, Math.max(2, Math.min(startEol, s.x)), false);
-    const endCol = alignCol(e.y, Math.max(2, Math.min(endEol, e.x)), true);
-    if (s.y === e.y && startCol >= endCol) return null;
-    const isFullBox = s.y === box.startY && startCol <= 2 && e.y === box.endY && endCol >= box.eol(box.endY);
-    const text = this.readInputRangeText(xterm, box, s.y, startCol, e.y, endCol);
-    if (!text && !isFullBox && s.y === e.y) return null;
-    return {
-      box,
-      startY: s.y,
-      startCol,
-      endY: e.y,
-      endCol,
-      relStartRow: s.y - box.startY,
-      relEndRow: e.y - box.startY,
-      isFullBox,
-      text,
-    };
-  },
-  selectInputAll(sess) {
-    if (!sess || sess.dead || !sess.xterm) return false;
-    const xterm = sess.xterm;
-    const buf = xterm.buffer.active;
-    if (buf.viewportY !== buf.baseY) return false; // 正在上滚看历史：不劫持
-    const box = this.locateInputBox(sess, xterm);
-    if (!box) return false;
-    const endEol = box.eol(box.endY);
-    const isEmpty = box.isPlaceholder(box.startY) || (box.startY === box.endY && endEol <= 2);
-    if (isEmpty) {
-      xterm.clearSelection();
-      return true; // 空输入框也拦住浏览器整页全选，避免整个页面变蓝
+    let { y, x } = sess._kbSelFocus;
+    const minC = box.startCol(y);
+    const maxC = box.eol(y);
+    if (key === 'Home') {
+      if (toBoxEdge) { y = box.startY; x = box.startCol(box.startY); }
+      else x = minC;
+    } else if (key === 'End') {
+      if (toBoxEdge) { y = box.endY; x = box.eol(box.endY); }
+      else x = maxC;
+    } else if (key === 'ArrowLeft') {
+      if (x > minC) {
+        const ln = box.buf.getLine(y);
+        x--;
+        if (ln && x > minC) {
+          const c = ln.getCell(x);
+          if (c && c.getWidth() === 0) x--;
+        }
+      } else if (y > box.startY) {
+        y--;
+        x = box.eol(y);
+      }
+    } else if (key === 'ArrowRight') {
+      if (x < maxC) {
+        const ln = box.buf.getLine(y);
+        const c = ln && ln.getCell(x);
+        x = Math.min(maxC, x + Math.max(1, (c && c.getWidth()) || 1));
+      } else if (y < box.endY) {
+        y++;
+        x = box.startCol(y);
+      }
     }
-    const cols = xterm.cols || 80;
-    const len = box.startY === box.endY
-      ? Math.max(1, endEol - 2)
-      : Math.max(1, (cols - 2) + (box.endY - box.startY - 1) * cols + Math.max(2, endEol));
+    sess._kbSelFocus = { y, x };
+    let a = sess._kbSelAnchor, f = sess._kbSelFocus;
+    if (a.y === f.y && a.x === f.x) {
+      this._suppressAutoCopy = true;
+      try { xterm.clearSelection(); } catch {}
+      finally { this._suppressAutoCopy = false; }
+      return true;
+    }
+    const start = (a.y < f.y || (a.y === f.y && a.x < f.x)) ? a : f;
+    const end = start === a ? f : a;
+    const totalCols = (end.y - start.y) * xterm.cols + (end.x - start.x);
+    if (totalCols <= 0) return false;
     this._suppressAutoCopy = true;
-    try { xterm.select(2, box.startY, len); }
+    try { xterm.select(start.x, start.y, totalCols); }
+    catch { /* */ }
     finally { this._suppressAutoCopy = false; }
     return true;
   },
-  exactColMoveSeq(xterm, y, fromX, targetX) {
-    if (!xterm || fromX === targetX) return '';
-    const lo = Math.min(fromX, targetX), hi = Math.max(fromX, targetX);
-    const steps = this._inputCellCount(xterm, y, lo, hi);
-    if (!steps) return '';
-    const pre = xterm.modes.applicationCursorKeysMode ? '\x1bO' : '\x1b[';
-    return (pre + (targetX < fromX ? 'D' : 'C')).repeat(steps);
-  },
-  _waitNextFrame(xterm, checkFn, timeoutMs = 110) {
-    return new Promise((resolve) => {
-      let done = false;
-      const finish = (ok) => {
-        if (done) return;
-        done = true;
-        clearTimeout(timer);
-        if (disp && disp.dispose) disp.dispose();
-        resolve(ok);
-      };
-      const onParse = () => {
-        try { if (!checkFn || checkFn()) finish(true); } catch { finish(false); }
-      };
-      const disp = xterm && xterm.onWriteParsed ? xterm.onWriteParsed(onParse) : null;
-      const timer = setTimeout(() => finish(false), timeoutMs);
-    });
-  },
-  _sendInternal(sess, seq) {
-    if (!seq || !sess || sess.dead) return;
-    const ed = this.ensureInputEditState(sess);
-    ed.internalSending = true;
-    try { this.input(sess.id, seq); }
-    finally { ed.internalSending = false; }
-  },
-  async _moveInputCursorTo(sess, targetRelRow, targetCol) {
-    const xterm = sess.xterm;
-    const box0 = this.locateInputBox(sess, xterm);
-    if (!box0) return false;
-    const curRel0 = box0.curY - box0.startY;
-    const pre = xterm.modes.applicationCursorKeysMode ? '\x1bO' : '\x1b[';
-    if (curRel0 !== targetRelRow) {
-      const dv = targetRelRow - curRel0;
-      const vSeq = (pre + (dv < 0 ? 'A' : 'B')).repeat(Math.abs(dv));
-      const p = this._waitNextFrame(xterm, () => {
-        const b = this.locateInputBox(sess, xterm);
-        return b && (b.curY - b.startY === targetRelRow);
-      }, 180);
-      this._sendInternal(sess, vSeq);
-      await p;
+  locateEditableInput(sess, xterm) {
+    const box = this.locateInputBox(sess, xterm);
+    if (box) return { ...box, startCol: () => 2, isShell: false };
+    if (!sess || sess.dead || !xterm || sess.sessionAgent) return null;
+    const buf = xterm.buffer && xterm.buffer.active;
+    if (!buf || buf.type !== 'normal') return null;
+    const curY = buf.baseY + buf.cursorY;
+    const maxY = buf.baseY + xterm.rows - 1;
+    const rowText = (y) => { const l = buf.getLine(y); return l ? l.translateToString(true).replace(/\xa0/g, ' ') : ''; };
+    let startY = curY;
+    while (startY > buf.baseY) {
+      const ln = buf.getLine(startY);
+      if (!ln || !ln.isWrapped) break;
+      startY--;
     }
-    const box1 = this.locateInputBox(sess, xterm);
-    if (!box1) return false;
-    const curX = xterm.buffer.active.cursorX;
-    const wantX = Math.max(2, Math.min(box1.eol(box1.curY), targetCol));
-    if (curX !== wantX) {
-      const hSeq = this.exactColMoveSeq(xterm, box1.curY, curX, wantX);
-      if (hSeq) {
-        const p = this._waitNextFrame(xterm, () => xterm.buffer.active.cursorX === wantX, 120);
-        this._sendInternal(sess, hSeq);
-        await p;
-      }
+    let endY = curY;
+    while (endY < maxY) {
+      const nextLn = buf.getLine(endY + 1);
+      if (!nextLn || !nextLn.isWrapped) break;
+      endY++;
     }
-    return true;
-  },
-  async _deleteInputBackTo(sess, targetRelRow, targetCol, isFullBox) {
-    const xterm = sess.xterm;
-    let staleCount = 0;
-    let prevSig = '';
-    for (let iter = 0; iter < 48; iter++) {
-      if (sess.dead) return false;
-      let box = this.locateInputBox(sess, xterm);
-      if (!box) {
-        await this._waitNextFrame(xterm, () => !!this.locateInputBox(sess, xterm), 180);
-        box = this.locateInputBox(sess, xterm);
-        if (!box) return false;
-      }
-      const curRel = box.curY - box.startY;
-      const curX = xterm.buffer.active.cursorX;
-      const totalRows = box.endY - box.startY + 1;
-      const isEmpty = box.isPlaceholder(box.startY) || (totalRows === 1 && box.eol(box.startY) <= 2);
-      if (isFullBox) {
-        if (isEmpty) return true;
-        // 若全选清空时当前光标不在输入框末尾（例如还有后续行/行尾字符），先瞬移到真实框尾再往回清
-        const lastRel = box.endY - box.startY;
-        const lastEol = box.eol(box.endY);
-        if (curRel < lastRel || (curRel === lastRel && curX < lastEol)) {
-          await this._moveInputCursorTo(sess, lastRel, lastEol);
-          continue;
-        }
-      } else {
-        if (curRel < targetRelRow || (curRel === targetRelRow && curX <= targetCol)) return true;
-      }
-      const curSig = `${totalRows}:${curRel}:${curX}:${box.eol(box.curY)}`;
-      if (curSig === prevSig) {
-        if (++staleCount >= 2) return false; // 连续两轮无进展，立即退出防卡死
-      } else {
-        staleCount = 0;
-        prevSig = curSig;
-      }
-      let delCount = 0;
-      if (curRel > targetRelRow) {
-        delCount = curX > 2 ? this._inputCellCount(xterm, box.curY, 2, curX) : 1; // 行首只发 1 个 \x7f 跨回上行，下一帧读真实列
-      } else {
-        delCount = Math.max(1, this._inputCellCount(xterm, box.curY, targetCol, curX));
-      }
-      const p = this._waitNextFrame(xterm, () => {
-        const b = this.locateInputBox(sess, xterm);
-        if (!b) return false; // 半帧重绘期间不提前放行，等完整边框与光标帧落定
-        const r = b.curY - b.startY;
-        const x = xterm.buffer.active.cursorX;
-        return r !== curRel || x !== curX || (b.endY - b.startY + 1) !== totalRows || b.isPlaceholder(b.startY);
-      }, 220);
-      this._sendInternal(sess, '\x7f'.repeat(delCount));
-      await p;
+    const head = rowText(startY);
+    const m = head.match(/^PS [^\r\n>]+> /);
+    if (!m) return null;
+    const headLn = buf.getLine(startY);
+    if (!headLn) return null;
+    // 用逐 cell 累计字符长度换算精确终端列宽（兼容含中文目录名的 PS C:\反重力项目> 提示符）
+    let acc = '', promptEndCol = 0;
+    for (let x = 0; x < headLn.length; ) {
+      const c = headLn.getCell(x);
+      if (c && c.getWidth() === 0) { x++; continue; }
+      const ch = (c ? c.getChars().replace(/\xa0/g, ' ') : '') || ' ';
+      const w = Math.max(1, (c && c.getWidth()) || 1);
+      acc += ch;
+      x += w;
+      if (acc.length >= m[0].length) { promptEndCol = x; break; }
     }
-    return true;
-  },
-  async _writeInputTextRaw(sess, text, preferPaste = false, waitEcho = false) {
-    if (!text || !sess || sess.dead || !sess.xterm) return;
-    const xterm = sess.xterm;
-    const norm = String(text).replace(/\r\n?/g, '\n');
-    const bp = !!(xterm.modes && xterm.modes.bracketedPasteMode);
-    const wrapLine = (s) => (bp && (preferPaste || s.length > 1) ? '\x1b[200~' + s + '\x1b[201~' : s);
-    let seq = '';
-    if (!norm.includes('\n')) {
-      seq = wrapLine(norm);
-    } else {
-      // 多行按行分片 + ESC+CR 换行：兼容 Claude/Agy/Devin/Codex 且避免触发多行粘贴折叠成 [Pasted text]
-      const lines = norm.split('\n');
-      for (let i = 0; i < lines.length; i++) {
-        if (i > 0) seq += '\x1b\r';
-        if (lines[i]) seq += wrapLine(lines[i]);
+    if (!promptEndCol || (curY === startY && buf.cursorX < promptEndCol)) return null;
+    const startCol = (y) => (y === startY ? promptEndCol : 0);
+    const eol = (y) => {
+      const minC = startCol(y);
+      const ln = buf.getLine(y);
+      let end = minC;
+      for (let x = Math.min(xterm.cols, ln ? ln.length : 0) - 1; x >= minC; x--) {
+        const c = ln.getCell(x);
+        if (c && c.getChars().replace(/\xa0/g, ' ').trim()) { end = Math.max(minC, x + (c.getWidth() || 1)); break; }
       }
+      return y === curY ? Math.max(end, buf.cursorX) : end;
+    };
+    const isPlaceholder = (y) => startY === endY && y === startY && eol(startY) <= promptEndCol;
+    return { buf, curY, startY, endY, startCol, eol, isPlaceholder, isShell: true };
+  },
+  getInputSelection(sess, xterm) {
+    if (!sess || sess.dead || !xterm || !xterm.hasSelection()) return null;
+    const selSvc = xterm._core && xterm._core._selectionService;
+    if (selSvc && selSvc._activeSelectionMode === 3) return null; // 矩形列选不做线性删除
+    const box = this.locateEditableInput(sess, xterm);
+    if (!box) return null;
+    const pos = typeof xterm.getSelectionPosition === 'function' ? xterm.getSelectionPosition() : null;
+    if (!pos || !pos.start || !pos.end) return null;
+    let sY = pos.start.y, sX = pos.start.x, eY = pos.end.y, eX = pos.end.x;
+    if (sY > eY || (sY === eY && sX > eX)) { [sY, sX, eY, eX] = [eY, eX, sY, sX]; }
+    if (eY > sY && eX === 0) { eY -= 1; eX = box.eol(eY); }
+    // 严守输入区边界：选区触及聊天历史区或底部状态栏时绝不误删
+    if (sY < box.startY || eY > box.endY) return null;
+    if (sY === box.startY && box.isPlaceholder(sY)) return null;
+    const minStart = box.startCol(sY), maxStart = box.eol(sY);
+    const minEnd = box.startCol(eY), maxEnd = box.eol(eY);
+    sX = Math.max(minStart, Math.min(sX, maxStart));
+    eX = Math.max(minEnd, Math.min(eX, maxEnd));
+    // CJK 双宽字符半格对齐：起点落在宽字后半格向左归位，终点落在宽字后半格向右归位
+    const sLn = box.buf.getLine(sY);
+    if (sLn && sX > minStart) {
+      const sc = sLn.getCell(sX);
+      if (sc && sc.getWidth() === 0) sX--;
     }
-    const p = waitEcho ? this._waitNextFrame(xterm, () => true, 120) : null;
-    this._sendInternal(sess, seq);
-    if (p) await p;
-  },
-  captureInputUndo(sess, opTag = 'edit', forceClearRedo = true) {
-    if (!sess || sess.dead || !sess.xterm) return;
-    const box = this.locateInputBox(sess, sess.xterm);
-    if (!box) return;
-    const ed = this.ensureInputEditState(sess);
-    const snap = this.readInputBoxText(sess.xterm, box);
-    if (!ed.undo.length || ed.undo[ed.undo.length - 1] !== snap) {
-      ed.undo.push(snap);
-      if (ed.undo.length > 50) ed.undo.shift();
+    const eLn = box.buf.getLine(eY);
+    if (eLn && eX < maxEnd) {
+      const ec = eLn.getCell(eX);
+      if (ec && ec.getWidth() === 0) eX++;
     }
-    if (forceClearRedo) ed.redo.length = 0;
-    ed.lastOpType = opTag;
-    ed.lastTypeAt = Date.now();
+    if (sY === eY && eX <= sX) return null;
+    const isFullBox = sY === box.startY && sX <= minStart && eY === box.endY && eX >= maxEnd;
+    const selObj = { box, startY: sY, startX: sX, endY: eY, endX: eX, isFullBox };
+    selObj.text = this.readInputSelectionText(sess, xterm, selObj);
+    return selObj;
   },
-  runInputEdit(sess, fn) {
-    const ed = this.ensureInputEditState(sess);
-    return new Promise((resolve) => {
-      ed.queue.push({ fn, resolve });
-      if (ed.busy) return;
-      const drain = async () => {
-        ed.busy = true;
-        try {
-          while (ed.queue.length) {
-            const job = ed.queue.shift();
-            let res = false;
-            try { res = await job.fn(); } catch { res = false; }
-            try { job.resolve(res); } catch {}
-          }
-        } finally {
-          ed.busy = false;
-          // 吐出异步编辑期间缓存的后续按键，保证快打零丢字零乱序
-          if (ed.bufferedKeys) {
-            const extra = ed.bufferedKeys;
-            ed.bufferedKeys = '';
-            if (!sess.dead) this.input(sess.id, extra);
-          }
-        }
-      };
-      drain();
-    });
-  },
-  deleteInputSelection(sess, sel) {
-    if (!sess || !sel) return Promise.resolve(false);
-    this.captureInputUndo(sess, 'sel-del');
-    sess.xterm.clearSelection();
-    return this.runInputEdit(sess, async () => {
-      await this._moveInputCursorTo(sess, sel.relEndRow, sel.endCol);
-      return this._deleteInputBackTo(sess, sel.relStartRow, sel.startCol, sel.isFullBox);
-    });
-  },
-  replaceInputSelection(sess, sel, replacement, preferPaste = false) {
-    if (!sess || !sel) return Promise.resolve(false);
-    this.captureInputUndo(sess, 'sel-rep');
-    sess.xterm.clearSelection();
-    return this.runInputEdit(sess, async () => {
-      await this._moveInputCursorTo(sess, sel.relEndRow, sel.endCol);
-      await this._deleteInputBackTo(sess, sel.relStartRow, sel.startCol, sel.isFullBox);
-      if (replacement) await this._writeInputTextRaw(sess, replacement, preferPaste, true);
-      return true;
-    });
+  _stampInputMenu(sess, action) {
+    if (!sess) return;
+    sess._lastMenuAct = action;
+    sess._lastMenuAt = Date.now();
   },
   cutInputSelection(sess, selOverride) {
-    if (!sess || sess.dead || !sess.xterm) return false;
-    const sel = selOverride || this.getInputSelection(sess, sess.xterm);
-    if (!sel) return false;
-    try { navigator.clipboard.writeText(sel.text); } catch { /* */ }
-    this.deleteInputSelection(sess, sel);
-    return true;
-  },
-  undoInput(sess) {
-    if (!sess || sess.dead || !sess.xterm) return false;
-    if (!this.locateInputBox(sess, sess.xterm)) return false;
-    const ed = this.ensureInputEditState(sess);
-    sess.xterm.clearSelection();
-    // 放入串行编辑队列，避免连续快按 ⌘Z 读到半截重绘态
-    this.runInputEdit(sess, async () => {
-      const b = this.locateInputBox(sess, sess.xterm);
-      if (!b) return false;
-      const curText = this.readInputBoxText(sess.xterm, b);
-      while (ed.undo.length && ed.undo[ed.undo.length - 1] === curText) ed.undo.pop();
-      if (!ed.undo.length) return true;
-      const targetText = ed.undo.pop();
-      if (!ed.redo.length || ed.redo[ed.redo.length - 1] !== curText) {
-        ed.redo.push(curText);
-        if (ed.redo.length > 50) ed.redo.shift();
-      }
-      ed.lastOpType = 'undo';
-      const isEmpty = b.isPlaceholder(b.startY) || (b.startY === b.endY && b.eol(b.startY) <= 2);
-      if (!isEmpty) {
-        await this._moveInputCursorTo(sess, b.endY - b.startY, b.eol(b.endY));
-        await this._deleteInputBackTo(sess, 0, 2, true);
-      }
-      if (targetText) await this._writeInputTextRaw(sess, targetText, true, true);
-      return true;
-    });
-    return true;
-  },
-  redoInput(sess) {
-    if (!sess || sess.dead || !sess.xterm) return false;
-    if (!this.locateInputBox(sess, sess.xterm)) return false;
-    const ed = this.ensureInputEditState(sess);
-    sess.xterm.clearSelection();
-    this.runInputEdit(sess, async () => {
-      const b = this.locateInputBox(sess, sess.xterm);
-      if (!b) return false;
-      const curText = this.readInputBoxText(sess.xterm, b);
-      while (ed.redo.length && ed.redo[ed.redo.length - 1] === curText) ed.redo.pop();
-      if (!ed.redo.length) return true;
-      const targetText = ed.redo.pop();
-      if (!ed.undo.length || ed.undo[ed.undo.length - 1] !== curText) {
-        ed.undo.push(curText);
-        if (ed.undo.length > 50) ed.undo.shift();
-      }
-      ed.lastOpType = 'redo';
-      const isEmpty = b.isPlaceholder(b.startY) || (b.startY === b.endY && b.eol(b.startY) <= 2);
-      if (!isEmpty) {
-        await this._moveInputCursorTo(sess, b.endY - b.startY, b.eol(b.endY));
-        await this._deleteInputBackTo(sess, 0, 2, true);
-      }
-      if (targetText) await this._writeInputTextRaw(sess, targetText, true, true);
-      return true;
-    });
-    return true;
-  },
-  handleTerminalInputData(sess, d) {
-    if (!sess || sess.dead) return;
-    const ed = this.ensureInputEditState(sess);
-    // 异步选区删改进行中：暂存后续键入，完成后按原顺序补发
-    if (ed.busy && !ed.internalSending) {
-      ed.bufferedKeys += d;
-      return;
-    }
-    // 消费 IME 中文上屏或标点延迟键的选区替换请求
-    const repSel = ed.imeReplaceSel || ed.pendingReplaceSel;
-    if (repSel) {
-      ed.imeReplaceSel = null;
-      ed.pendingReplaceSel = null;
-      if (ed.imeExpireTimer) { clearTimeout(ed.imeExpireTimer); ed.imeExpireTimer = null; }
-      const isControl = /^[\x00-\x1f\x7f]/.test(d);
-      if (!isControl && d) {
-        this.replaceInputSelection(sess, repSel, d, d.length > 1);
-        return;
-      }
-    }
-    // 维护日常打字 / 删除 / 换行的撤销快照节拍（裸 Enter 提交时清空本轮撤销栈）
-    if (!ed.internalSending && sess.xterm && this.locateInputBox(sess, sess.xterm)) {
-      if (d === '\r') {
-        ed.undo.length = 0;
-        ed.redo.length = 0;
-        ed.lastOpType = '';
-      } else {
-        const isDel = d === '\x7f' || d === '\b' || d === '\x1b[3~' || d === '\x15' || d === '\x17';
-        const isNl = d === '\x1b\r' || d === '\n';
-        const isText = !/^[\x00-\x1f\x7f]/.test(d);
-        if (isDel || isNl || isText) {
-          const op = isDel ? 'del' : (isNl ? 'nl' : 'ins');
-          const now = Date.now();
-          if (!ed.undo.length || op !== ed.lastOpType || op === 'nl' || now - ed.lastTypeAt > 700) {
-            this.captureInputUndo(sess, op);
-          } else {
-            ed.lastTypeAt = now;
-          }
-        }
-      }
-    }
-    this.input(sess.id, d);
-  },
-  handleInputEditorKey(sess, xterm, e) {
-    if (!sess || sess.dead || !xterm || !e) return true;
-    const isMac = /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || '');
-    const primary = isMac ? (e.metaKey && !e.ctrlKey) : (e.ctrlKey && !e.metaKey);
-    const key = e.key || '';
-    const low = key.toLowerCase();
-
-    // 1. ⌘A 全选输入区 / ⌘X 剪切 / ⌘Z 撤销 / ⌘⇧Z 重做（macOS 用 ⌘，不抢终端 Ctrl+A/X/Z）
-    if (primary && !e.altKey && (low === 'a' || low === 'x' || low === 'z')) {
-      const act = low === 'a' ? 'selectAll' : (low === 'x' ? 'cut' : (e.shiftKey ? 'redo' : 'undo'));
-      if (act === 'selectAll' && e.shiftKey) return true;
-      if (act === 'cut' && e.shiftKey) return true;
-      // 仅在命中输入区时拦截并返回 false（避免 keydown/keyup 双触发）
-      const canHandle = act === 'cut'
-        ? !!this.getInputSelection(sess, xterm)
-        : !!this.locateInputBox(sess, xterm);
-      if (canHandle) {
-        e.preventDefault();
-        if (e.type === 'keydown') this.dispatchMenuEdit(act, sess);
-        return false;
-      }
-      return true;
-    }
-
-    // 2. 输入区有选区时的直接编辑键：Backspace/Delete 删选区、Esc 清选区、←/→ 落到选区边缘、可打印字符直接替换
-    if (!e.metaKey && !e.ctrlKey && !e.altKey && !e.isComposing && e.keyCode !== 229) {
-      const sel = this.getInputSelection(sess, xterm);
-      if (sel) {
-        if (key === 'Backspace' || key === 'Delete') {
-          e.preventDefault();
-          if (e.type === 'keydown') this.deleteInputSelection(sess, sel);
-          return false;
-        }
-        if (key === 'Escape') {
-          e.preventDefault();
-          if (e.type === 'keydown') xterm.clearSelection();
-          return false;
-        }
-        if (key === 'ArrowLeft' || key === 'ArrowRight') {
-          e.preventDefault();
-          if (e.type === 'keydown') {
-            xterm.clearSelection();
-            this.runInputEdit(sess, () => this._moveInputCursorTo(
-              sess,
-              key === 'ArrowLeft' ? sel.relStartRow : sel.relEndRow,
-              key === 'ArrowLeft' ? sel.startCol : sel.endCol
-            ));
-          }
-          return false;
-        }
-        // 非标点延迟键的普通单字符（字母/数字/空格）在 keydown 直接删选区并写入
-        if (key.length === 1 && /[\p{L}\p{N}\s]/u.test(key)) {
-          e.preventDefault();
-          if (e.type === 'keydown') this.replaceInputSelection(sess, sel, key, false);
-          return false;
-        }
-      }
-    }
+    const xterm = sess && sess.xterm;
+    if (!sess || sess.dead || !xterm) return false;
+    const sel = selOverride || this.getInputSelection(sess, xterm);
+    if (!sel) return !!this.locateEditableInput(sess, xterm);
+    try { navigator.clipboard.writeText(sel.text || this.readInputSelectionText(sess, xterm, sel)); } catch { /* */ }
+    this.recordInputUndo(sess, xterm, 'bulk', true);
+    this.deleteInputSelection(sess, xterm, sel);
     return true;
   },
   dispatchMenuEdit(action, sessOverride) {
-    // 非终端编辑焦点（右侧预览/Monaco/搜索框/⌘K/弹窗等）交回原生 webContents
     if (!sessOverride) {
       if (typeof termSearch !== 'undefined' && termSearch.isOpen && termSearch.isOpen() && document.activeElement?.closest('#term-search')) return false;
       if (!$('#cmdk').classList.contains('hidden')) return false;
@@ -6136,19 +6857,215 @@ const term = {
     }
     const sess = sessOverride || this.sessions.find((x) => x.id === this.active);
     if (!sess || sess.dead || !sess.xterm) return false;
-    const ed = this.ensureInputEditState(sess);
-    // 40ms 去重，防止 Electron 菜单 accelerator 与渲染进程 keydown 同次按键双触发
     const now = Date.now();
-    if (ed.lastMenuAct === action && now - ed.lastMenuAt < 40) return true;
-    ed.lastMenuAct = action;
-    ed.lastMenuAt = now;
-    if (action === 'selectAll') return this.selectInputAll(sess);
+    if (sess._lastMenuAct === action && now - (sess._lastMenuAt || 0) < 60) return true;
+    sess._lastMenuAct = action;
+    sess._lastMenuAt = now;
+    const box = this.locateEditableInput(sess, sess.xterm);
+    if (!box) return false;
+    if (action === 'selectAll') { this.selectAllInput(sess, sess.xterm, box); return true; }
     if (action === 'cut') return this.cutInputSelection(sess);
-    if (action === 'undo') return this.undoInput(sess);
-    if (action === 'redo') return this.redoInput(sess);
+    if (action === 'undo') { this.undoInput(sess, sess.xterm); return true; }
+    if (action === 'redo') { this.redoInput(sess, sess.xterm); return true; }
     return false;
   },
-  // ==== /二开: input-box-editor ====
+  selectAllInput(sess, xterm, box) {
+    const b = box || this.locateEditableInput(sess, xterm);
+    if (!b || !xterm) return false;
+    const firstCol = b.startCol(b.startY);
+    const lastCol = b.eol(b.endY);
+    if (b.startY === b.endY && (b.isPlaceholder(b.startY) || lastCol <= firstCol)) {
+      this.clearSelectionSilent(xterm);
+      return false;
+    }
+    const totalCols = (b.endY - b.startY) * xterm.cols + (lastCol - firstCol);
+    if (totalCols <= 0) {
+      this.clearSelectionSilent(xterm);
+      return false;
+    }
+    if (sess) { sess._kbSelAnchor = { y: b.startY, x: firstCol }; sess._kbSelFocus = { y: b.endY, x: lastCol }; }
+    this._suppressAutoCopy = true;
+    try { xterm.select(firstCol, b.startY, totalCols); }
+    catch { /* */ }
+    finally { this._suppressAutoCopy = false; }
+    return true;
+  },
+  countRowCells(xterm, y, fromX, toX) {
+    const ln = xterm && xterm.buffer && xterm.buffer.active && xterm.buffer.active.getLine(y);
+    if (!ln || toX <= fromX) return 0;
+    let steps = 0;
+    for (let x = fromX; x < toX; ) {
+      const c = ln.getCell(x);
+      if (c && c.getWidth() === 0) { x++; continue; }
+      steps++;
+      x += Math.max(1, (c && c.getWidth()) || 1);
+    }
+    return steps;
+  },
+  colMoveSeq(xterm, y, fromX, toX) {
+    if (toX === fromX) return '';
+    const steps = this.countRowCells(xterm, y, Math.min(fromX, toX), Math.max(fromX, toX));
+    if (!steps) return '';
+    const pre = xterm.modes && xterm.modes.applicationCursorKeysMode ? '\x1bO' : '\x1b[';
+    return (pre + (toX < fromX ? 'D' : 'C')).repeat(steps);
+  },
+  deleteInputSelection(sess, xterm, sel, afterFn) {
+    if (!sess || sess.dead || !xterm || !sel || !sel.box) {
+      if (afterFn) afterFn();
+      return false;
+    }
+    if (sess._clickMoveCancel) { sess._clickMoveCancel(); sess._clickMoveCancel = null; }
+    if (sess._selDeleteCancel) { sess._selDeleteCancel(); sess._selDeleteCancel = null; }
+    this.clearSelectionSilent(xterm, sess);
+    const box = sel.box;
+    const pre = xterm.modes && xterm.modes.applicationCursorKeysMode ? '\x1bO' : '\x1b[';
+
+    // 路径 ①：裸 PowerShell 单行/自动折行命令 —— 严禁发 ↑/↓（会翻历史），按线性格距发 ←/→ + \x7f 一次原子到位
+    if (box.isShell) {
+      const linearOffset = (ty, tx) => {
+        let total = 0;
+        for (let y = box.startY; y < ty; y++) {
+          total += this.countRowCells(xterm, y, box.startCol(y), xterm.cols);
+        }
+        total += this.countRowCells(xterm, ty, box.startCol(ty), tx);
+        return total;
+      };
+      const curPos = linearOffset(box.curY, box.buf.cursorX);
+      const startPos = linearOffset(sel.startY, sel.startX);
+      const endPos = linearOffset(sel.endY, sel.endX);
+      const moveDelta = endPos - curPos;
+      const moveSeq = moveDelta ? (pre + (moveDelta < 0 ? 'D' : 'C')).repeat(Math.abs(moveDelta)) : '';
+      const delCount = Math.max(0, endPos - startPos);
+      if (moveSeq || delCount) this._rawInput(sess.id, moveSeq + '\x7f'.repeat(delCount));
+      if (afterFn) afterFn();
+      return true;
+    }
+
+    // 路径 ②：TUI 输入框同行选区且光标就在本行 —— 单次原子移动 + 精准 \x7f，零延迟无闪烁
+    if (sel.startY === sel.endY && sel.startY === box.curY) {
+      const moveSeq = this.colMoveSeq(xterm, sel.startY, box.buf.cursorX, sel.endX);
+      const delCount = this.countRowCells(xterm, sel.startY, sel.startX, sel.endX);
+      if (moveSeq || delCount) this._rawInput(sess.id, moveSeq + '\x7f'.repeat(delCount));
+      if (afterFn) afterFn();
+      return true;
+    }
+
+    // 路径 ③：TUI 跨行选区或跨行光标 —— 闭环帧校验逐行向选区起点精准回删（兼容硬换行与软折行、防 DEC 2026 半帧误判、期间缓存快打字符）
+    const targetRelRow = sel.startY - box.startY;
+    const targetCol = sel.startX;
+    const endRelRow = sel.endY - box.startY;
+    const endCol = sel.endX;
+    const singleLine = sel.startY === sel.endY;
+    const isFullBox = !!sel.isFullBox;
+    const core = xterm._core;
+    const isSyncOutput = () => !!(core && core.coreService && core.coreService.decPrivateModes && core.coreService.decPrivateModes.synchronizedOutput);
+    const frameSig = (b) => {
+      const ln = b.buf.getLine(b.curY);
+      const txt = ln ? ln.translateToString(true) : '';
+      return (b.curY - b.startY) + '|' + b.buf.cursorX + '|' + (b.endY - b.startY + 1) + '|' + txt;
+    };
+
+    sess._pendingEditQueue = [];
+    let phase = (box.curY === sel.endY) ? 'atEnd' : 'moveVert';
+    let done = false;
+    let steps = 0;
+    let awaitingSig = null;
+    let idleTimer = null;
+    let maxTimer = null;
+    let disp = null;
+
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(idleTimer);
+      clearTimeout(maxTimer);
+      if (disp && disp.dispose) disp.dispose();
+      if (sess._selDeleteCancel === finish) sess._selDeleteCancel = null;
+      const queued = sess._pendingEditQueue || [];
+      sess._pendingEditQueue = null;
+      if (afterFn) { try { afterFn(); } catch { /* */ } }
+      for (const d of queued) this.input(sess.id, d);
+    };
+    const bumpIdle = () => {
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(finish, 260);
+    };
+    maxTimer = setTimeout(finish, 1400);
+    sess._selDeleteCancel = finish;
+
+    const stepDeleteOnCurrentRow = (curBox) => {
+      const curRelRow = curBox.curY - curBox.startY;
+      const curCol = curBox.buf.cursorX;
+      const rowMin = curBox.startCol(curBox.curY);
+      if (isFullBox && curBox.startY === curBox.endY && (curBox.isPlaceholder(curBox.startY) || curBox.eol(curBox.startY) <= rowMin)) {
+        finish();
+        return;
+      }
+      if (curRelRow < targetRelRow || (curRelRow === targetRelRow && curCol <= targetCol)) {
+        finish();
+        return;
+      }
+      const sig = frameSig(curBox);
+      if (awaitingSig !== null && sig === awaitingSig) return;
+      if (++steps > 45) { finish(); return; }
+      bumpIdle();
+      if (curRelRow > targetRelRow) {
+        awaitingSig = sig;
+        if (curCol > rowMin) {
+          const n = this.countRowCells(xterm, curBox.curY, rowMin, curCol);
+          this._rawInput(sess.id, '\x7f'.repeat(Math.max(1, n)));
+        } else {
+          // 光标已在该行首列：发单个 \x7f 跨过硬换行或软折行边界，由下一稳态帧确认真实落点
+          this._rawInput(sess.id, '\x7f');
+        }
+        return;
+      }
+      // 已回到选区首行 targetRelRow，直接删掉 [targetCol, curCol) 后原子收尾
+      const n = this.countRowCells(xterm, curBox.curY, targetCol, curCol);
+      if (n > 0) this._rawInput(sess.id, '\x7f'.repeat(n));
+      finish();
+    };
+
+    const kickEndRow = (curBox) => {
+      const hSeq = this.colMoveSeq(xterm, curBox.curY, curBox.buf.cursorX, endCol);
+      if (singleLine) {
+        const delCount = this.countRowCells(xterm, curBox.curY, targetCol, endCol);
+        if (hSeq || delCount) this._rawInput(sess.id, hSeq + '\x7f'.repeat(delCount));
+        finish();
+        return;
+      }
+      const rowMin = curBox.startCol(curBox.curY);
+      const delCount = this.countRowCells(xterm, curBox.curY, rowMin, endCol);
+      phase = 'deleting';
+      awaitingSig = frameSig(curBox);
+      bumpIdle();
+      this._rawInput(sess.id, hSeq + '\x7f'.repeat(Math.max(1, delCount)));
+    };
+
+    const onFrame = () => {
+      if (done || isSyncOutput()) return;
+      const curBox = this.locateEditableInput(sess, xterm);
+      if (!curBox) { finish(); return; }
+      if (phase === 'moveVert') {
+        const curRel = curBox.curY - curBox.startY;
+        if (curRel !== endRelRow) return;
+        kickEndRow(curBox);
+        return;
+      }
+      if (phase === 'deleting') stepDeleteOnCurrentRow(curBox);
+    };
+
+    disp = xterm.onWriteParsed ? xterm.onWriteParsed(onFrame) : null;
+    bumpIdle();
+    if (phase === 'moveVert') {
+      const vSeq = (pre + (sel.endY < box.curY ? 'A' : 'B')).repeat(Math.abs(sel.endY - box.curY));
+      this._rawInput(sess.id, vSeq);
+    } else {
+      kickEndRow(box);
+    }
+    return true;
+  },
+  // ==== /二开: win-agy ====
   // ==== 二开: Devin 鼠标点击/划词保护 —— ~/bin/devin 为渲染底部状态栏包了一层 tmux（set -g mouse on），
   // 会触发 xterm 的 mouseTrackingMode="drag"：原生划词被禁用，左键点击/拖拽/双击全被 tmux copy-mode 吃掉，
   // 松手触发 copy-pipe-and-cancel 瞬间弹回底部输入框，且右键还会弹出 tmux 文本菜单。
@@ -6379,7 +7296,7 @@ const term = {
 
       ih.setModePrivate = (params) => {
         try {
-          if (has2026(params) && !dm.synchronizedOutput && bs.buffer === normalBuf) {
+          if (term.scrollbackGuardEnabled() && has2026(params) && !dm.synchronizedOutput && bs.buffer === normalBuf) {
             const texts = readVpTexts(normalBuf);
             if (st.stash.length > 0 || isAgyTarget(texts)) {
               const box = findInputBox(texts, bs.cols);
@@ -6533,6 +7450,12 @@ const term = {
   // ==== 二开: 终端复制净化（去行尾填充空格 / 剥离 TUI 左边距顶格 / 还原按屏宽硬切的软折行）====
   // 根因：agy（glamour/bubbletea）用显式 0x20 空格把每行铺满到终端右边界（约 cols-3 列）并给正文/代码块加 2/4 格左边距，
   // 且按屏宽写入硬换行；xterm getTrimmedLength() 仅跳过空 cell (code=0) 不裁显式空格，导致复制后 60%+ 是尾随空格并夹带断行。
+  scrollbackGuardEnabled() {
+    try { return localStorage.getItem('fb_term_scrollback_guard') !== '0'; } catch { return true; }
+  },
+  setScrollbackGuard(on) {
+    try { localStorage.setItem('fb_term_scrollback_guard', on ? '1' : '0'); } catch {}
+  },
   cleanCopyEnabled() {
     try { return localStorage.getItem('fb_term_clean_copy') !== '0'; } catch { return true; }
   },
@@ -6796,6 +7719,8 @@ const term = {
         if (/\bstill running\b/i.test(foot) || /·\s*\d+\s+(shells?|monitors?|tasks?|agents?)\b/i.test(foot)) return;
         const ask = dur > 600 && TERM_ASK_RE.test(tail); // 停在审批/确认界面：等你拍板（不设 4s 门槛，审批常来得很快）
         if (ask || dur > 1500) this.awaitGlow();
+        // ==== 二开: win-agy —— 已绑定 agy/codex Tab 由 SQLite 权威状态迁移作为唯一响铃/通知源，杜绝双响 ====
+        if ((s.sessionAgent === 'agy' || s.sessionAgent === 'codex') && s.claudeSessionId) return;
         if (ask) {
           playChime('ask'); // 非 done → 单音，和「完成」的双音区分开
           if (!document.hasFocus() || s.id !== this.active) this.notify(s, '等待你确认 · ' + (s.title || 'shell'), this.lastReplyExcerpt(s) || (s.title || 'shell') + ' 在等你拍板');
@@ -6823,6 +7748,17 @@ const term = {
     return text.length > maxLen ? text.slice(0, maxLen) + '…' : text;
   },
   notify(s, title, body) {
+    if (state.muted) return; // 关掉右上角铃铛后一并屏蔽桌面系统通知（免打扰）
+    // 优先走主进程原生 Electron Notification（Windows 配合 AUMID 稳定弹通知气泡，点击按 sid 精准找回活 Tab）
+    if (window.fanboxNotify && typeof window.fanboxNotify.show === 'function') {
+      window.fanboxNotify.show({
+        title: String(title || 'FanBox'),
+        body: String(body || ''),
+        sid: (s && s.claudeSessionId) || '',
+        tabId: (s && s.id) || '',
+      }).catch(() => {});
+      return;
+    }
     try {
       if (typeof Notification === 'undefined') return;
       const fire = () => {
@@ -7088,27 +8024,68 @@ const term = {
         if (msgEl) msgEl.innerHTML = `正在重挂 <b>${i + 1}/${entries.length}</b>：${escapeHtml(sess.title || sess.id)}…`;
         const ready = await this.waitForAgyReady(sess, 45000);
         if (!ready) { failedTabs++; continue; }
-        // 幂等复查：发指令前查实时数据库，避免已挂任务重复创建
+        // ==== 二开: win-agy —— 前置查询失败中止不盲发 + 进程代次校验 + 确认落库后再移出队列 ====
         let need = fresh;
+        let preLive = [];
         try {
           const cur = await api('/api/session-schedules?ids=' + encodeURIComponent(sess.claudeSessionId));
-          const live = (cur && cur.ok && cur.schedules && cur.schedules[sess.claudeSessionId]) || [];
-          need = fresh.filter((p) => !this.scheduleMatchesActive(p, live));
+          if (!cur || !cur.ok) throw new Error('schedule precheck failed');
+          preLive = (cur.schedules && cur.schedules[sess.claudeSessionId]) || [];
+          need = fresh.filter((p) => !this.scheduleMatchesActive(p, preLive));
           skippedDup += fresh.length - need.length;
-        } catch { /* 查询失败时按原队列发送 */ }
+        } catch {
+          // 前置查询失败：中止该条重挂并保留在确认条，绝不盲发
+          failedTabs++;
+          continue;
+        }
         if (!need.length) {
           sess._pendingSchedules = null;
           this.persistTabs();
           continue;
         }
+        // 校验目标 Tab 进程代次未换代
+        if (window.fanboxPty && typeof window.fanboxPty.registrySnapshot === 'function') {
+          try {
+            const snap = await window.fanboxPty.registrySnapshot();
+            const meta = snap && snap.entries && snap.entries[sess.id];
+            if (meta && meta.sid && meta.sid !== sess.claudeSessionId) { failedTabs++; continue; }
+            if (meta && sess.agyPid && meta.agyPid && (meta.agyPid !== sess.agyPid || (sess.agyCreatedAt && meta.agyCreatedAt && meta.agyCreatedAt !== sess.agyCreatedAt))) {
+              failedTabs++;
+              continue;
+            }
+          } catch { /* */ }
+        }
         const prompt = this.buildScheduleRearmPrompt(need, Date.now());
         this.input(sess.id, '\x1b[200~' + prompt + '\x1b[201~');
         await new Promise((r) => setTimeout(r, 180));
         this.input(sess.id, '\r');
-        sess._pendingSchedules = null;
+        // 等待 3–8s 轮询 SQLite 确认新 schedule 步（step_type=132, status=2）已落库后再清队列
+        let remaining = need;
+        for (let attempt = 0; attempt < 4; attempt++) {
+          await new Promise((r) => setTimeout(r, attempt === 0 ? 3000 : 1800));
+          try {
+            const chk = await api('/api/session-schedules?ids=' + encodeURIComponent(sess.claudeSessionId));
+            if (chk && chk.ok && chk.schedules) {
+              const nowLive = chk.schedules[sess.claudeSessionId] || [];
+              remaining = remaining.filter((p) => !this.scheduleMatchesActive(p, nowLive));
+              if (!remaining.length) break;
+            }
+          } catch { /* 继续重试直到窗口结束 */ }
+        }
+        if (!remaining.length) {
+          sess._pendingSchedules = null;
+          sentTabs++;
+          sentTasks += need.length;
+        } else {
+          sess._pendingSchedules = remaining;
+          if (remaining.length < need.length) {
+            sentTabs++;
+            sentTasks += (need.length - remaining.length);
+          }
+          failedTabs++;
+        }
         this.persistTabs();
-        sentTabs++;
-        sentTasks += need.length;
+        // ==== /二开: win-agy ====
         // 错峰 2.5s 防多标签并发打爆模型限流
         if (i + 1 < entries.length) await new Promise((r) => setTimeout(r, 2500));
       }
@@ -7696,9 +8673,12 @@ ${m.cwd}` : '');
   applyAgentStyle(s, agentHint) {
     if (!s || !s.xterm || !s.host) return;
     const ag = agentHint || s.sessionAgent;
-    const isComfort = !s.dead && (ag === 'agy' || ag === 'devin' || ag === 'codex');
+    const isComfort = !s.dead && (ag === 'agy' || ag === 'devin');
+    const wasCodex = s.host.classList.contains('is-codex');
+    const isCodex = !s.dead && ag === 'codex';
     s.host.classList.toggle('is-devin', !s.dead && ag === 'devin');
-    s.host.classList.toggle('is-codex', !s.dead && ag === 'codex');
+    s.host.classList.toggle('is-codex', isCodex);
+    if (wasCodex !== isCodex) { try { s.xterm.refresh(0, s.xterm.rows - 1); } catch {} }
     if (!!s._agyStyled === isComfort) return; // 幂等：Claude Code / 裸 shell 首行即退，完全不碰 xterm 配置与图集
     s._agyStyled = isComfort;
     s.host.classList.toggle('is-agy', isComfort);
@@ -9790,9 +10770,165 @@ const cronPanel = {
   },
 };
 
+// ==== 二开: win-agy —— 平台样式标记、单连接 SSE ~1s 实时变灯、唯一通知源、代次表同步与关窗刷盘 ====
+function applyPlatformClasses() {
+  const root = document.documentElement;
+  if (isWinPlatform()) {
+    root.classList.add('win32');
+    const kbd = document.querySelector('#cmdk-trigger kbd');
+    if (kbd) kbd.textContent = 'Ctrl+K';
+    const sbBtn = $('#btn-sidebar');
+    if (sbBtn) sbBtn.title = '折叠 / 展开侧栏 (Ctrl+B)';
+  }
+  root.classList.toggle('agy-only', isAgyOnly());
+}
+
+const agyAuthStatusMap = new Map(); // sid -> last authoritative status
+function handleAgyAuthoritativeStatus(sid, nextStatus, info) {
+  if (!sid) return;
+  const prev = agyAuthStatusMap.get(sid);
+  if (nextStatus) agyAuthStatusMap.set(sid, nextStatus);
+  else agyAuthStatusMap.delete(sid);
+  if (!prev || prev === nextStatus) return;
+  const s = term.sessions.find((x) => !x.dead && (x.sessionAgent === 'agy' || x.sessionAgent === 'codex') && x.claudeSessionId === sid);
+  if (!s) return;
+  const agLabel = s.sessionAgent === 'codex' ? 'GPT (Codex)' : '反重力';
+  const title = (info && (info.name || info.title)) || s.title || agLabel;
+  if (nextStatus === 'waiting') {
+    term.awaitGlow();
+    playChime('ask');
+    if (!document.hasFocus() || s.id !== term.active) {
+      term.notify(s, '等待审批确认 · ' + title, term.lastReplyExcerpt(s) || `${agLabel} 正在等你确认操作`);
+    }
+  } else if (prev === 'running' && nextStatus === 'done') {
+    rippleFileArea();
+    term.awaitGlow();
+    playChime('done');
+    if (!document.hasFocus() || s.id !== term.active) {
+      term.notify(s, '任务已完成 · ' + title, term.lastReplyExcerpt(s) || `${agLabel} 已完成当前轮次`);
+    }
+  }
+}
+
+let agySseHealthy = false;
+let agySseSyncTimer = null;
+function startAgySessionSse() {
+  if (typeof EventSource === 'undefined' || startAgySessionSse._started) return;
+  startAgySessionSse._started = true;
+  const es = new EventSource('/api/session-events');
+  es.onopen = () => { agySseHealthy = true; };
+  es.onerror = () => { agySseHealthy = false; };
+  es.onmessage = async (ev) => {
+    agySseHealthy = true;
+    let msg;
+    try { msg = JSON.parse(ev.data); } catch { return; }
+    if (!msg) return;
+    if (msg.type === 'sync') {
+      clearTimeout(agySseSyncTimer);
+      agySseSyncTimer = setTimeout(() => loadAgentProjects(), 150);
+      return;
+    }
+    if (msg.type === 'dirty' && Array.isArray(msg.convIds) && msg.convIds.length) {
+      try {
+        const res = await api('/api/session-status-batch?ids=' + encodeURIComponent(msg.convIds.join(',')));
+        if (!res || !res.ok || !res.items) return;
+        let needFullSync = false;
+        let touched = false;
+        for (const [cid, item] of Object.entries(res.items)) {
+          handleAgyAuthoritativeStatus(cid, item.open ? item.status : null, item);
+          const cur = sessUI.projects.flatMap((p) => p.sessions).find((x) => x.id === cid);
+          if (!cur) {
+            if (!item.missing) needFullSync = true;
+            continue;
+          }
+          if (cur.open !== item.open || cur.status !== item.status || cur.title !== item.title || cur.lastT !== item.lastT || cur.name !== item.name) {
+            cur.open = item.open;
+            cur.status = item.status;
+            if (item.title) cur.title = item.title;
+            if (item.name !== undefined) cur.name = item.name;
+            if (item.lastT) cur.lastT = item.lastT;
+            touched = true;
+          }
+        }
+        if (needFullSync) {
+          clearTimeout(agySseSyncTimer);
+          agySseSyncTimer = setTimeout(() => loadAgentProjects(), 200);
+        } else if (touched) {
+          loadAgentProjects._sig = null;
+          renderSessionNav();
+          syncSessTabTitles();
+          term.renderTabs();
+          refreshSessionOpenState();
+        }
+      } catch { /* 静默等待 30s 兜底心跳 */ }
+    }
+  };
+}
+
+function wireWinAgyBridges() {
+  if (wireWinAgyBridges._wired) return;
+  wireWinAgyBridges._wired = true;
+  // 1. 主进程权威代次表实时推送：精准绑定/换代接力/核销旧 SID（不经过 sessionAgent = null，零 WebGL 拆装）
+  if (window.fanboxPty && typeof window.fanboxPty.onTabChanged === 'function') {
+    window.fanboxPty.onTabChanged(({ tabId, sid, prevSid, agent, agyPid, agyCreatedAt, action } = {}) => {
+      const s = term.sessions.find((x) => x.id === tabId && !x.dead);
+      if (!s) return;
+      if (action === 'unbind') {
+        if (s.claudeSessionId === prevSid || !sid) {
+          s.claudeSessionId = null;
+          s.agyPid = 0;
+          s.agyCreatedAt = '';
+          s.title = baseOf(s.cwd || s.startDir || '') || 'shell';
+        }
+      } else if (sid) {
+        s.claudeSessionId = sid;
+        s.sessionAgent = agent || s.sessionAgent || 'agy';
+        if (agyPid) s.agyPid = agyPid;
+        if (agyCreatedAt) s.agyCreatedAt = agyCreatedAt;
+        if (s.cwd && !s.claudeProj) s.claudeProj = s.cwd;
+      }
+      syncSessTabTitles();
+      term.renderTabs();
+      refreshSessionOpenState();
+      term.persistTabs();
+    });
+  }
+  // 2. 点击主进程 Windows 原生通知：按 sid / tabId 精准拉前台并切到对应活 Tab
+  if (window.fanboxNotify && typeof window.fanboxNotify.onClicked === 'function') {
+    window.fanboxNotify.onClicked(({ sid, tabId } = {}) => {
+      const s = (sid && term.sessions.find((x) => !x.dead && x.claudeSessionId === sid))
+        || (tabId && term.sessions.find((x) => !x.dead && x.id === tabId));
+      if (s) {
+        if ($('#terminal-panel').classList.contains('hidden')) term.open();
+        term.activate(s.id);
+        s.xterm.focus();
+      }
+    });
+  }
+  // 3. 响应主进程优雅退出前刷盘：落盘未保存编辑 + Tab 快照 + 定时任务快照
+  if (window.fanboxWin && typeof window.fanboxWin.onBeforeQuitFlush === 'function') {
+    window.fanboxWin.onBeforeQuitFlush(async ({ reqId } = {}) => {
+      try {
+        if (autosaveFlush) {
+          const f = autosaveFlush;
+          await Promise.race([f(), new Promise((r) => setTimeout(r, 1200))]);
+        }
+      } catch { /* */ }
+      try { term.persistTabs(); } catch { /* */ }
+      try { await Promise.race([term.syncSessionSchedules(), new Promise((r) => setTimeout(r, 800))]); } catch { /* */ }
+      try { term.persistTabs(); } catch { /* */ }
+      try { window.fanboxWin.sendFlushDone(reqId); } catch { /* */ }
+    });
+  }
+}
+// ==== /二开: win-agy ====
+
 async function init() {
+  term._booting = true; // 启动恢复完成前禁止早到的 loadAgentProjects/renderTabs 把旧 fb_term_tabs 覆写成空
   // 桌面 app：标记 body，给顶部交通灯留位、顶部可拖拽
   if (window.fanboxEnv && window.fanboxEnv.isDesktopApp) document.documentElement.classList.add('desktop');
+  applyPlatformClasses();
+  wireWinAgyBridges();
   try { window.fanboxWin?.trafficLights(true); } catch { /* 重载后兜底恢复系统按钮，防上次全屏藏了没显回来 */ }
   applyTheme(state.theme, false);
   if (state.sidebarCollapsed) { $('#app').classList.add('sidebar-collapsed'); $('#btn-sidebar')?.classList.add('on'); }
@@ -9821,33 +10957,42 @@ async function init() {
       const abs0 = img.dataset.fsAbs || '';
       if (!abs0) return;
       img.dataset.fsStage = 'fs';
-      img.src = '/fs' + encodeURI(abs0);
+      img.src = isWinPlatform() ? ('/api/raw?path=' + encodeURIComponent(abs0)) : toFsUrlPath(abs0);
       return;
     }
     if (/^(https?:|data:|blob:)/.test(src) || src.startsWith('/api/') || src.startsWith('/fs/')) return;
     let abs = src;
-    if (!abs.startsWith('/')) {
-      const stack = (state.selected || '').split('/').slice(0, -1);
-      for (const seg of abs.split('/')) {
-        if (seg === '..') stack.pop(); else if (seg && seg !== '.') stack.push(seg);
-      }
-      abs = '/' + stack.filter(Boolean).join('/');
+    if (!isAbsPath(abs)) {
+      const baseDir = dirOf(state.selected || '');
+      abs = normPath(baseDir + '/' + abs);
+    } else {
+      abs = normPath(abs);
     }
     img.dataset.fsAbs = abs;
     if (canThumb(abs)) { img.dataset.fsStage = 'thumb'; img.src = thumbUrl(abs, displayImgWidth()); }
-    else { img.dataset.fsStage = 'fs'; img.src = '/fs' + encodeURI(abs); }
+    else { img.dataset.fsStage = 'fs'; img.src = isWinPlatform() ? ('/api/raw?path=' + encodeURIComponent(abs)) : toFsUrlPath(abs); }
   }, true);
   document.querySelectorAll('#theme-switch .theme-seg button').forEach((b) => { b.onclick = () => applyTheme(b.dataset.skin); });
   await loadRoots();
   await loadFavorites();
-  powerBar.init();
+  if (!isAgyOnly()) powerBar.init();
   verInfo.init();
   if (typeof termSearch !== 'undefined') termSearch.init();
-  cronPanel.syncBadge();
-  loadAgentProjects();
-  // ==== 二开: cockpit ==== 15s 轮询让状态圆点跟得上（parse 有 size+mtime 缓存，没新写入时只是一圈 stat）
-  setInterval(loadAgentProjects, 15000);
-  setInterval(checkSessionTabsAlive, 20000); // claude 退出 → session 及时变灰（每 tab 一次 pty:proc IPC，很轻）
+  if (!isAgyOnly()) cronPanel.syncBadge();
+  loadAgentProjects().then(() => {
+    // 种子化权威状态表，避免首次加载误触发完成响铃
+    sessUI.projects.forEach((p) => p.sessions.forEach((s) => {
+      if ((s.agent === 'agy' || s.agent === 'codex') && s.open && s.status) agyAuthStatusMap.set(s.id, s.status);
+    }));
+  });
+  startAgySessionSse();
+  // SSE 健康时降频为 30s 兜底心跳；SSE 断开时自动走 15s 轮询保底
+  let _pollTick = 0;
+  setInterval(() => {
+    _pollTick++;
+    if (!agySseHealthy || _pollTick % 2 === 0) loadAgentProjects();
+  }, 15000);
+  setInterval(checkSessionTabsAlive, 20000);
   // 回到上次浏览的目录（目录已不存在则退回主目录）
   const lastDir = localStorage.getItem('fb_last_cwd');
   await navigate(lastDir || state.home, false);
@@ -9855,11 +11000,28 @@ async function init() {
   // 恢复上次终端开合与标签布局（几个标签、各在哪个目录、谁在前台；进程不复活）。
   // 首次安装没有任何记录 → 默认打开：侧栏 + 文件区 + 终端的三栏就是 FanBox 的本来形态
   // ==== 二开: cockpit ==== 驾驶舱模式下终端是主体，无视 fb_term_open=0 也要打开
-  if (term.available() && (cockpitOn() || localStorage.getItem('fb_term_open') !== '0')) {
-    let saved = null;
-    try { saved = JSON.parse(localStorage.getItem('fb_term_tabs') || 'null'); } catch { /* */ }
-    if (saved && Array.isArray(saved.tabs) && saved.tabs.length) await term.restore(saved);
-    else term.open();
+  try {
+    if (term.available() && (cockpitOn() || localStorage.getItem('fb_term_open') !== '0')) {
+      let saved = null;
+      try { saved = JSON.parse(localStorage.getItem('fb_term_tabs') || 'null'); } catch { /* */ }
+      if (saved && Array.isArray(saved.tabs) && saved.tabs.length) {
+        term._booting = false;
+        await term.restore(saved);
+      } else if (cockpitOn() && saved && Array.isArray(saved.tabs) && saved.tabs.length === 0) {
+        term._booting = false;
+        $('#terminal-panel').classList.remove('hidden');
+        $('#terminal-resizer').classList.remove('hidden');
+        term.applyDock();
+        $('#btn-terminal').classList.add('active');
+        cockpitPreview.sync(null);
+        term.renderTabs();
+      } else {
+        term._booting = false;
+        term.open();
+      }
+    }
+  } finally {
+    term._booting = false;
   }
   maybeShowGuide();
   bindUpdateNotice();
@@ -9952,6 +11114,9 @@ const cockpitPreview = {
       $('#preview').classList.add('hidden');
       $('#preview-resizer').classList.add('hidden');
       $('#preview-body').innerHTML = '';
+      $('#preview-title').textContent = '';
+      $('#preview-actions').innerHTML = '';
+      $('#preview-foot').innerHTML = '';
       state.selected = null;
       this._transientDocked = false;
       this._shownPath = '';

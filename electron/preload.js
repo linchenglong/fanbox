@@ -5,6 +5,16 @@
  */
 const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
+// ==== 二开: win-agy —— 通过同步 IPC 从主进程获取平台/BuildNumber/agyOnly（兼容 Electron 33 preload 沙箱）====
+const ENV_INFO = (() => {
+  try {
+    const r = ipcRenderer.sendSync('env:init');
+    if (r && typeof r === 'object') return r;
+  } catch { /* */ }
+  return { isDesktopApp: true, platform: process.platform, windowsBuild: 0, agyOnly: process.platform === 'win32' };
+})();
+// ==== /二开: win-agy ====
+
 contextBridge.exposeInMainWorld('fanboxPty', {
   spawn: (opts) => ipcRenderer.invoke('pty:spawn', opts),
   input: (id, data) => ipcRenderer.send('pty:input', { id, data }),
@@ -14,6 +24,15 @@ contextBridge.exposeInMainWorld('fanboxPty', {
   proc: (id) => ipcRenderer.invoke('pty:proc', { id }),
   onData: (cb) => { const h = (e, m) => cb(m); ipcRenderer.on('pty:data', h); return () => ipcRenderer.removeListener('pty:data', h); },
   onExit: (cb) => { const h = (e, m) => cb(m); ipcRenderer.on('pty:exit', h); return () => ipcRenderer.removeListener('pty:exit', h); },
+  // ==== 二开: win-agy —— 主进程权威代次表、原子占位防连点双开、OSC cwd 上报 ====
+  claimOpen: (sid, tabId) => ipcRenderer.invoke('session:claim-open', { sid, tabId }),
+  releaseOpen: (sid, tabId) => ipcRenderer.invoke('session:release-open', { sid, tabId }),
+  bindTab: (opts) => ipcRenderer.invoke('session:bind-tab', opts),
+  unbindTab: (tabId) => ipcRenderer.invoke('session:unbind-tab', { tabId }),
+  updateCwd: (tabId, cwd) => ipcRenderer.send('session:update-cwd', { tabId, cwd }),
+  registrySnapshot: () => ipcRenderer.invoke('session:registry-snapshot'),
+  onTabChanged: (cb) => { const h = (e, m) => cb(m); ipcRenderer.on('session:tab-changed', h); return () => ipcRenderer.removeListener('session:tab-changed', h); },
+  // ==== /二开: win-agy ====
 });
 
 contextBridge.exposeInMainWorld('fanboxRec', {
@@ -70,7 +89,19 @@ contextBridge.exposeInMainWorld('fanboxUpdate', {
 contextBridge.exposeInMainWorld('fanboxWin', {
   focus: () => ipcRenderer.invoke('win:focus'), // 点通知拉回前台
   trafficLights: (show) => ipcRenderer.invoke('win:traffic', { show }), // 全屏预览时藏/显左上角系统按钮
+  // ==== 二开: win-agy —— Windows 顶栏 Overlay 配色同步与统一优雅退出刷盘桥 ====
+  setTitleBarOverlay: (opts) => ipcRenderer.invoke('win:set-overlay-theme', opts),
+  onBeforeQuitFlush: (cb) => { const h = (e, m) => cb(m); ipcRenderer.on('app:before-quit-flush', h); return () => ipcRenderer.removeListener('app:before-quit-flush', h); },
+  sendFlushDone: (reqId) => ipcRenderer.send('app:flush-done', { reqId }),
+  // ==== /二开: win-agy ====
 });
+
+// ==== 二开: win-agy —— 主进程原生 Windows 系统通知（唯一通知出口，点击按 sid 切活 Tab）====
+contextBridge.exposeInMainWorld('fanboxNotify', {
+  show: (opts) => ipcRenderer.invoke('notify:show', opts),
+  onClicked: (cb) => { const h = (e, m) => cb(m); ipcRenderer.on('notify:clicked', h); return () => ipcRenderer.removeListener('notify:clicked', h); },
+});
+// ==== /二开: win-agy ====
 
 // Agent 控制接口（/api/agent/*）的渲染侧配合：main 请求开新终端 tab + 被控 tab 闪标记
 contextBridge.exposeInMainWorld('fanboxAgentCtl', {
@@ -81,7 +112,9 @@ contextBridge.exposeInMainWorld('fanboxAgentCtl', {
 
 contextBridge.exposeInMainWorld('fanboxEnv', {
   isDesktopApp: true,
-  platform: process.platform,
+  platform: ENV_INFO.platform || process.platform,
+  windowsBuild: Number(ENV_INFO.windowsBuild) || 0,
+  agyOnly: !!ENV_INFO.agyOnly,
 });
 
 // 电源守卫：侧栏「离开电脑」两个开关（合盖继续干活 / 微信遥控不断线），macOS 专属

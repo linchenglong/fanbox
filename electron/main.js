@@ -5,15 +5,81 @@
  * 复用零依赖后端 server.js（文件能力），叠加 node-pty 内嵌终端，
  * 让 TUI coding agent（Claude Code / Codex / Aider…）在界面里直接跑起来。
  */
-const { app, BrowserWindow, ipcMain, shell, nativeImage, Menu, clipboard, dialog, net, session } = require('electron');
+const { app, BrowserWindow, ipcMain, shell, nativeImage, Menu, clipboard, dialog, net, session, Notification } = require('electron');
 const path = require('path');
 const os = require('os');
 const fs = require('fs');
+const http = require('http');
+const crypto = require('crypto');
+const { execFile, execFileSync } = require('child_process');
+
+// ==== 二开: win-agy —— 单实例锁前置、AUMID、纯 agy 模式同步解析与原生壳桥 ====
+if (process.platform === 'win32') {
+  try { app.setAppUserModelId('com.fanbox.agy'); } catch { /* */ }
+}
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  app.quit();
+  return;
+}
+
+const FANBOX_CONFIG_FILE = path.join(os.homedir(), '.fanbox', 'config.json');
+const FANBOX_RUNTIME_FILE = path.join(os.homedir(), '.fanbox', 'runtime.json');
+const AGY_ONLY = (() => {
+  if (process.env.FANBOX_AGY_ONLY === '1') return true;
+  if (process.env.FANBOX_AGY_ONLY === '0') return false;
+  try {
+    const cfg = JSON.parse(fs.readFileSync(FANBOX_CONFIG_FILE, 'utf8'));
+    if (typeof cfg.agyOnly === 'boolean') return cfg.agyOnly;
+  } catch { /* */ }
+  return process.platform === 'win32';
+})();
+process.env.FANBOX_AGY_ONLY = AGY_ONLY ? '1' : '0';
+
+const WIN_BUILD = (() => {
+  if (process.platform !== 'win32') return 0;
+  try { return Number(String(os.release() || '').split('.')[2]) || 0; } catch { return 0; }
+})();
+
+// 供沙箱 preload 零依赖同步获取平台与构建号（Electron 33 preload 沙箱禁 require('os')）
+ipcMain.on('env:init', (e) => {
+  e.returnValue = {
+    isDesktopApp: true,
+    platform: process.platform,
+    windowsBuild: WIN_BUILD,
+    agyOnly: AGY_ONLY,
+  };
+});
+
+global.__fanboxShell = {
+  openPath: (target) => shell.openPath(target),
+  showItemInFolder: (target) => shell.showItemInFolder(target),
+  trashItem: (target) => shell.trashItem(target),
+};
+
+const SHUTDOWN_TOKEN = crypto.randomBytes(24).toString('hex');
+global.__fanboxShutdownToken = SHUTDOWN_TOKEN;
+// ==== /二开: win-agy ====
 
 // 复用现有后端：require 即 listen 127.0.0.1:PORT，不自动开浏览器
 process.env.FANBOX_NO_OPEN = '1';
 const PORT = Number(process.env.FANBOX_PORT) || 4567;
+const PREVIEW_PORT = PORT + 1;
 require('../server.js');
+
+// ==== 二开: win-agy —— 写入运行时实例信息（供 fanbox.ps1 stop 校验身份优雅退出）====
+try {
+  fs.mkdirSync(path.dirname(FANBOX_RUNTIME_FILE), { recursive: true });
+  fs.writeFileSync(FANBOX_RUNTIME_FILE, JSON.stringify({
+    pid: process.pid,
+    port: PORT,
+    previewPort: PREVIEW_PORT,
+    shutdownToken: SHUTDOWN_TOKEN,
+    agyOnly: AGY_ONLY,
+    startedAt: Date.now(),
+  }, null, 2));
+} catch { /* */ }
+// ==== /二开: win-agy ====
 
 // node-pty 是原生模块，需 electron-rebuild 编译过；未就绪时终端能力降级但 app 仍可用
 let pty = null;
@@ -24,11 +90,19 @@ const terminals = new Map();
 const termTails = new Map(); // id -> 最近输出尾巴（去 ANSI），给微信 agent 感知别的终端在跑啥/卡哪
 let win = null;
 
+// ==== 二开: win-agy —— 重复启动聚焦已有主窗 ====
+app.on('second-instance', () => {
+  if (!win || win.isDestroyed()) return;
+  if (win.isMinimized()) win.restore();
+  win.show();
+  win.focus();
+});
+// ==== /二开: win-agy ====
+
 // ---------- Agent 控制接口状态（/api/agent/*，见 docs/12）----------
 // token 每次启动随机生成、不落盘：只注入翻箱自己开的 pty 环境变量（FANBOX_CTL_TOKEN），
 // 能力边界 = FanBox 进程树——只有跑在翻箱终端里的 agent 拿得到门票，本机其他进程无从读取。
 // FANBOX_AGENT_TOKEN 环境变量可覆盖，供本地开发/自动化测试注入已知 token。
-const crypto = require('crypto');
 const AGENT_TOKEN = process.env.FANBOX_AGENT_TOKEN || crypto.randomBytes(24).toString('hex');
 const termBufs = new Map();    // id -> 去 ANSI 滚动缓冲（~200KB），/api/agent/read 的数据源
 const termLastOut = new Map(); // id -> 最近输出时间戳，wait 的 idle 判定
@@ -48,35 +122,74 @@ function saveBounds() {
   try { fs.writeFileSync(stateFile(), JSON.stringify(win.getBounds())); } catch { /* */ }
 }
 
+function probeHttpPort(port, reqPath = '/') {
+  return new Promise((resolve) => {
+    const req = http.get({ host: '127.0.0.1', port, path: reqPath, timeout: 600 }, (res) => {
+      res.resume();
+      resolve(true);
+    });
+    req.on('error', () => resolve(false));
+    req.on('timeout', () => { req.destroy(); resolve(false); });
+  });
+}
+
 function createWindow() {
   const b = loadBounds();
-  win = new BrowserWindow({
+  const isWin = process.platform === 'win32';
+  const iconIco = path.join(__dirname, '..', 'build', 'icon.ico');
+  const iconPng = path.join(__dirname, '..', 'build', 'icon.png');
+  const iconPath = (isWin && fs.existsSync(iconIco)) ? iconIco : iconPng;
+  const winOpts = {
     width: b.width, height: b.height, x: b.x, y: b.y,
     minWidth: 920, minHeight: 600,
-    titleBarStyle: 'hiddenInset',
     backgroundColor: '#0b0c0a',
-    vibrancy: 'sidebar',
-    visualEffectState: 'active',
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
     },
-  });
+  };
+  if (isWin) {
+    winOpts.titleBarStyle = 'hidden';
+    winOpts.titleBarOverlay = { color: '#00000000', symbolColor: '#c8c4bc', height: 38 };
+    if (fs.existsSync(iconPath)) winOpts.icon = iconPath;
+  } else {
+    winOpts.titleBarStyle = 'hiddenInset';
+    winOpts.vibrancy = 'sidebar';
+    winOpts.visualEffectState = 'active';
+  }
+  win = new BrowserWindow(winOpts);
   // 拖动/缩放后防抖记忆，关窗再存一次兜底
   let bt = null;
   const remember = () => { clearTimeout(bt); bt = setTimeout(saveBounds, 400); };
   win.on('resize', remember);
   win.on('move', remember);
-  // macOS：点左上角红叉只隐藏到 Dock（保活渲染进程，所有界面/终端状态原样保留），真正退出走 ⌘Q。
+  // macOS：点左上角红叉只隐藏到 Dock；Windows/Linux：走统一防误杀 + 刷盘退出流
   win.on('close', (e) => {
     saveBounds();
-    if (process.platform === 'darwin' && !isQuitting) { e.preventDefault(); win.hide(); }
+    if (process.platform === 'darwin') {
+      if (!isQuitting) { e.preventDefault(); win.hide(); }
+      return;
+    }
+    if (!isShuttingDown) {
+      e.preventDefault();
+      requestGracefulQuit({ source: 'close' });
+    }
   });
 
-  // 等后端起来再加载（首次 listen 有几十毫秒延迟）
-  const load = () => win.loadURL(`http://localhost:${PORT}`).catch(() => setTimeout(load, 150));
-  setTimeout(load, 250);
+  // 核验 4567 与 4568 双端口就绪后再加载界面（上限 5s 兜底）
+  let tries = 0;
+  const load = async () => {
+    if (!win || win.isDestroyed()) return;
+    const [p1, p2] = await Promise.all([probeHttpPort(PORT, '/api/health'), probeHttpPort(PREVIEW_PORT, '/fs/')]);
+    if ((p1 && p2) || tries >= 30) {
+      win.loadURL(`http://localhost:${PORT}`).catch(() => setTimeout(load, 150));
+      return;
+    }
+    tries++;
+    setTimeout(load, 150);
+  };
+  setTimeout(load, 120);
 
   // 外部链接走系统浏览器，不在 app 里开新窗口
   win.webContents.setWindowOpenHandler(({ url }) => {
@@ -119,16 +232,18 @@ app.whenReady().then(() => {
     console.log('[lid] 视图 子菜单 =', view ? JSON.stringify(view.submenu.items.map((x) => x.label || `<${x.type}>`)) : '没找到视图菜单');
   } catch (e) { console.log('[lid] dump menu 出错:', e.message); }
   createWindow();
-  // 临时调试：dev 实例强制抢到最前，避免和正式版搞混
-  setTimeout(() => { try { app.focus({ steal: true }); if (win && !win.isDestroyed()) { win.show(); win.focus(); win.setAlwaysOnTop(true); setTimeout(() => win.setAlwaysOnTop(false), 1500); } } catch { /* */ } }, 1200);
-  startShotWatch();
-  // 启动 6 秒后查一次新版本（不挡启动）；长开会话每 2 小时再查；
-  // 窗口重新聚焦也顺手查（30 分钟节流）——否则发版当天老 app 要等满周期才知道有新版
-  setTimeout(checkUpdate, 6000);
-  setInterval(checkUpdate, 2 * 3600 * 1000);
-  app.on('browser-window-focus', () => {
-    if (Date.now() - lastAutoCheck > 30 * 60 * 1000) checkUpdate();
-  });
+  if (process.platform === 'darwin') {
+    // 临时调试：dev 实例强制抢到最前，避免和正式版搞混
+    setTimeout(() => { try { app.focus({ steal: true }); if (win && !win.isDestroyed()) { win.show(); win.focus(); win.setAlwaysOnTop(true); setTimeout(() => win.setAlwaysOnTop(false), 1500); } } catch { /* */ } }, 1200);
+    startShotWatch();
+    // 启动 6 秒后查一次新版本（不挡启动）；长开会话每 2 小时再查；
+    // 窗口重新聚焦也顺手查（30 分钟节流）——否则发版当天老 app 要等满周期才知道有新版
+    setTimeout(checkUpdate, 6000);
+    setInterval(checkUpdate, 2 * 3600 * 1000);
+    app.on('browser-window-focus', () => {
+      if (Date.now() - lastAutoCheck > 30 * 60 * 1000) checkUpdate();
+    });
+  }
 });
 
 // ---------- 截图直通车：监听系统截屏落盘，新截图推给渲染层浮出直通卡 ----------
@@ -304,6 +419,48 @@ ipcMain.handle('win:traffic', (e, { show }) => {
   win.setWindowButtonVisibility(!!show);
 });
 
+// ==== 二开: win-agy —— Windows TitleBarOverlay 随皮肤变色 + 主进程原生系统通知 ====
+ipcMain.handle('win:set-overlay-theme', (e, { color, symbolColor, height } = {}) => {
+  if (process.platform !== 'win32' || !win || win.isDestroyed() || typeof win.setTitleBarOverlay !== 'function') return { ok: false };
+  try {
+    win.setTitleBarOverlay({
+      color: color || '#00000000',
+      symbolColor: symbolColor || '#c8c4bc',
+      height: Number(height) || 38,
+    });
+    return { ok: true };
+  } catch (err) { return { ok: false, error: err.message }; }
+});
+
+const activeNotifications = new Set();
+ipcMain.handle('notify:show', (e, { title, body, sid, tabId } = {}) => {
+  try {
+    if (!Notification.isSupported()) return { ok: false, error: 'unsupported' };
+    const iconPath = path.join(__dirname, '..', 'build', 'icon.png');
+    const n = new Notification({
+      title: String(title || 'FanBox'),
+      body: String(body || ''),
+      silent: true, // 提示音由渲染层统一播放，杜绝双响
+      ...(fs.existsSync(iconPath) ? { icon: iconPath } : {}),
+    });
+    activeNotifications.add(n);
+    n.on('click', () => {
+      if (win && !win.isDestroyed()) {
+        if (win.isMinimized()) win.restore();
+        win.show();
+        win.focus();
+        win.webContents.send('notify:clicked', { sid: sid || '', tabId: tabId || '' });
+      }
+    });
+    n.on('close', () => activeNotifications.delete(n));
+    n.show();
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: String((err && err.message) || err) };
+  }
+});
+// ==== /二开: win-agy ====
+
 // 界面语言：用户手动选过的存在 ~/.fanbox/config.json（渲染层切换时写入），没选过跟随系统
 function uiLang() {
   try {
@@ -331,10 +488,13 @@ let wechatStayAwake = false; // 「微信遥控不断线」开关，跨会话持
 let wechatConnected = false; // 微信 ClawBot 当前是否连着（bridge 回调更新）
 
 // ---- agent 工作状态检测：前台不是裸 shell = 终端里有东西在跑（和微信 termControl 同一判据）----
-const BARE_SHELL = /^-?(zsh|bash|sh|fish|login)$/i;
+const BARE_SHELL = /^-?(zsh|bash|sh|fish|login|pwsh(?:\.exe)?|powershell(?:\.exe)?|cmd(?:\.exe)?)$/i;
+function baseProcName(proc) {
+  return String(proc || '').split(/[\\/]/).pop().replace(/^-/, '');
+}
 function termBusyAny() {
   for (const p of terminals.values()) {
-    const proc = (p && p.process) || '';
+    const proc = baseProcName(p && p.process);
     if (proc && !BARE_SHELL.test(proc)) return true;
   }
   return false;
@@ -538,39 +698,110 @@ app.on('activate', () => {
   if (BrowserWindow.getAllWindows().length === 0) createWindow();
   else if (win && !win.isDestroyed()) { win.show(); win.focus(); } // 从 Dock 点回来：显示隐藏的窗口，状态原样还在
 });
-// ⌘Q 兜底：还有终端在跑时（agent 任务），退出前确认，避免手滑全灭
+// ==== 二开: win-agy —— 统一优雅退出流（防误杀 + 2s 刷盘落盘 + will-quit 必清全部 PTY/Helper）====
 let quitConfirmed = false;
-let isQuitting = false; // 真正退出（⌘Q / 菜单退出）才置真；点红叉只隐藏不退出，见 win.on('close')
-app.on('before-quit', (e) => {
-  if (quitConfirmed || terminals.size === 0) { isQuitting = true; return; }
-  e.preventDefault();
-  const choice = dialog.showMessageBoxSync(win && !win.isDestroyed() ? win : undefined, {
-    type: 'warning',
-    buttons: [M('取消', 'Cancel'), M('退出', 'Quit')],
-    defaultId: 0,
-    cancelId: 0,
-    message: M(`还有 ${terminals.size} 个终端会话在运行`, `${terminals.size} terminal session(s) still running`),
-    detail: M('退出会终止正在运行的 agent 任务，确定退出？', 'Quitting will terminate running agent tasks. Quit anyway?'),
-  });
-  if (choice === 1) { quitConfirmed = true; isQuitting = true; app.quit(); }
+let isQuitting = false; // 真正退出（⌘Q / 菜单退出 / Win 关窗）才置真；Mac 点红叉只隐藏不退出
+let isShuttingDown = false;
+let flushSeq = 0;
+const flushWaiters = new Map();
+
+ipcMain.on('app:flush-done', (e, { reqId } = {}) => {
+  const done = flushWaiters.get(reqId);
+  if (done) { flushWaiters.delete(reqId); done(); }
 });
-app.on('window-all-closed', () => {
-  terminals.forEach((p) => { try { p.kill(); } catch { /* */ } });
+
+function requestRendererFlush(timeoutMs = 2000) {
+  return new Promise((resolve) => {
+    if (!win || win.isDestroyed() || !win.webContents || win.webContents.isDestroyed()) return resolve();
+    const reqId = 'fl' + (++flushSeq);
+    const timer = setTimeout(() => { flushWaiters.delete(reqId); resolve(); }, timeoutMs);
+    flushWaiters.set(reqId, () => { clearTimeout(timer); resolve(); });
+    try { win.webContents.send('app:before-quit-flush', { reqId }); }
+    catch { clearTimeout(timer); flushWaiters.delete(reqId); resolve(); }
+  });
+}
+
+async function requestGracefulQuit({ force = false, source = 'close' } = {}) {
+  if (isShuttingDown) return;
+  if (!force && !quitConfirmed && terminals.size > 0) {
+    const choice = dialog.showMessageBoxSync(win && !win.isDestroyed() ? win : undefined, {
+      type: 'warning',
+      buttons: [M('取消', 'Cancel'), M('退出', 'Quit')],
+      defaultId: 0,
+      cancelId: 0,
+      message: M(`还有 ${terminals.size} 个终端会话在运行`, `${terminals.size} terminal session(s) still running`),
+      detail: M('退出会终止正在运行的 agent 任务，确定退出？', 'Quitting will terminate running agent tasks. Quit anyway?'),
+    });
+    if (choice !== 1) return;
+    quitConfirmed = true;
+  }
+  isShuttingDown = true;
+  isQuitting = true;
+  try { await requestRendererFlush(2000); } catch { /* 超时兜底不阻断退出 */ }
+  app.quit();
+}
+global.__fanboxShutdown = requestGracefulQuit;
+
+function killAllPtysAndResources() {
+  for (const [, p] of [...terminals]) {
+    const pid = p && p.pid;
+    if (process.platform === 'win32' && pid) {
+      // 同步清整个 PTY 进程树，杜绝退出后残留孤儿 agy.exe 占用锁文件
+      try { execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore', timeout: 1500 }); } catch { /* */ }
+    }
+    try { p.kill(); } catch { /* */ }
+  }
   terminals.clear();
+  if (typeof tabSessionRegistry !== 'undefined') tabSessionRegistry.clear();
+  if (typeof openingBySid !== 'undefined') openingBySid.clear();
   if (lidActive) { trySetDisableSleep(false); lidActive = false; } // 终端没了，别让 Mac 一直不睡
   recorders.forEach((r) => { try { r.stream.end(); } catch { /* */ } }); // 收尾刷盘，别丢最后几行
   recorders.clear();
+  if (typeof watchers !== 'undefined') {
+    for (const [, w] of watchers) { try { w.close(); } catch { /* */ } }
+    watchers.clear();
+  }
+  try { if (global.__fanboxCloseWatchers) global.__fanboxCloseWatchers(); } catch { /* */ }
+  try { if (global.__fanboxWinHelper) global.__fanboxWinHelper.kill(); } catch { /* */ }
+  // 清理本实例写入的 runtime.json
+  try {
+    if (fs.existsSync(FANBOX_RUNTIME_FILE)) {
+      const rt = JSON.parse(fs.readFileSync(FANBOX_RUNTIME_FILE, 'utf8'));
+      if (rt && rt.pid === process.pid) fs.unlinkSync(FANBOX_RUNTIME_FILE);
+    }
+  } catch { /* */ }
+}
+
+app.on('before-quit', (e) => {
+  if (isShuttingDown) return;
+  if (process.platform === 'darwin' && (quitConfirmed || terminals.size === 0)) {
+    isShuttingDown = true;
+    isQuitting = true;
+    return;
+  }
+  e.preventDefault();
+  requestGracefulQuit({ source: 'before-quit' });
+});
+app.on('window-all-closed', () => {
+  killAllPtysAndResources();
   if (process.platform !== 'darwin') app.quit();
 });
-// 退出兜底：无论怎么退（⌘Q、崩溃前的正常退出），都恢复系统休眠，绝不留禁休眠的烂摊子
-app.on('will-quit', () => { if (process.platform === 'darwin') trySetDisableSleep(false); });
+// 退出兜底：无论怎么退，都显式回收全部 PTY、Helper、Watcher，Mac 恢复系统休眠
+app.on('will-quit', () => {
+  killAllPtysAndResources();
+  if (process.platform === 'darwin') trySetDisableSleep(false);
+});
+// ==== /二开: win-agy ====
 
 // ---------- 终端录制（黑匣子）：把 PTY 字节流旁路成 asciinema v2 .cast ----------
 // 设计铁律：录制器是一根哑管子——只异步旁路字节，全程 try/catch，写失败就静默自废，
 // 绝不把异常抛回 PTY 数据通路。所有「聪明」（压缩/变速/导出）都推迟到回放层做。
 const recorders = new Map(); // id -> { stream, start, path }
 const REC_DIR = () => path.join(app.getPath('userData'), 'recordings');
-function recEnabled() { return process.env.FANBOX_NO_RECORD !== '1'; }
+function recEnabled() {
+  if (AGY_ONLY) return process.env.FANBOX_RECORD === '1';
+  return process.env.FANBOX_NO_RECORD !== '1';
+}
 // 常开录制不能让磁盘无限涨：保留最近 60 个 / 总量 800MB，超了从最旧删起（正在录的跳过）
 function recPrune() {
   try {
@@ -622,35 +853,287 @@ function recStop(id) {
   try { r.stream.end(); } catch { /* */ }
 }
 
+// ==== 二开: win-agy —— 主进程权威 Tab↔Session 进程代次表 + 原子占位 + Windows PowerShell 探测 ====
+const tabSessionRegistry = new Map(); // tabId -> { tabId, ptyPid, startCwd, liveCwd, sid, claimSource, agyPid, agyCreatedAt, boundAt }
+const openingBySid = new Map(); // sid -> { tabId, at }，15s 有效防连点双开
+const OPENING_TTL_MS = 15000;
+
+function pruneOpening() {
+  const now = Date.now();
+  for (const [sid, rec] of openingBySid) {
+    if (now - rec.at > OPENING_TTL_MS) openingBySid.delete(sid);
+  }
+}
+
+function findTabBySid(sid) {
+  if (!sid) return null;
+  for (const entry of tabSessionRegistry.values()) {
+    if (entry.sid === sid && terminals.has(entry.tabId)) return entry;
+  }
+  return null;
+}
+
+function findOpeningBySid(sid) {
+  pruneOpening();
+  if (!sid) return null;
+  const rec = openingBySid.get(sid);
+  if (!rec) return null;
+  if (rec.tabId && rec.tabId !== '__pending__' && !terminals.has(rec.tabId)) {
+    openingBySid.delete(sid);
+    return null;
+  }
+  return rec;
+}
+
+function findTabByPidAncestor(pid, parentsMap) {
+  if (!pid || !parentsMap) return null;
+  const pidToTab = new Map();
+  for (const [tabId, entry] of tabSessionRegistry) {
+    if (entry.ptyPid && terminals.has(tabId)) pidToTab.set(Number(entry.ptyPid), tabId);
+  }
+  if (!pidToTab.size) return null;
+  let cur = Number(pid);
+  const visited = new Set();
+  for (let depth = 0; depth < 16 && cur > 0; depth++) {
+    if (visited.has(cur)) break;
+    visited.add(cur);
+    const hit = pidToTab.get(cur);
+    if (hit) return hit;
+    const next = Number(parentsMap[String(cur)] || 0);
+    if (!next || next === cur) break;
+    cur = next;
+  }
+  return null;
+}
+
+function confirmTabSession(tabId, sid, agyPid, agyCreatedAt, source = 'lock', agent = 'agy') {
+  const entry = tabSessionRegistry.get(tabId);
+  if (!entry || !sid) return;
+  const ag = agent || entry.agent || 'agy';
+  const prevSid = entry.sid || '';
+  const changed = prevSid !== sid || entry.agent !== ag || entry.agyPid !== (Number(agyPid) || 0) || entry.agyCreatedAt !== String(agyCreatedAt || '');
+  entry.sid = sid;
+  entry.agent = ag;
+  entry.agyPid = Number(agyPid) || entry.agyPid || 0;
+  entry.agyCreatedAt = String(agyCreatedAt || entry.agyCreatedAt || '');
+  entry.claimSource = source;
+  entry.boundAt = Date.now();
+  openingBySid.delete(sid);
+  if (changed && win && !win.isDestroyed()) {
+    win.webContents.send('session:tab-changed', {
+      tabId, sid, prevSid, agent: ag, agyPid: entry.agyPid, agyCreatedAt: entry.agyCreatedAt,
+      action: prevSid && prevSid !== sid ? 'rebind' : 'bind',
+    });
+  }
+}
+
+function syncWinLiveAgent(agent, detailsMap, procSnap) {
+  if (process.platform !== 'win32' || !detailsMap || !procSnap) return;
+  const ag = agent || 'agy';
+  const parents = procSnap.parents || {};
+  const procList = ag === 'codex' ? (procSnap.codexs || []) : (procSnap.agys || []);
+  const aliveKey = new Set();
+  for (const a of procList) {
+    aliveKey.add(`${a.pid}:${a.startTime || ''}`);
+    aliveKey.add(`${a.pid}:`);
+  }
+  // 1. 建立 tabId -> 当前子树里该引擎的活锁会话
+  const liveByTab = new Map();
+  for (const [convId, info] of detailsMap) {
+    if (!info || !info.pid || info.pid <= 0) continue;
+    const tabId = findTabByPidAncestor(info.pid, parents);
+    if (tabId) {
+      liveByTab.set(tabId, { sid: convId, pid: info.pid, startTime: String(info.startTime || '') });
+    }
+  }
+  // 2. 逐 Tab 执行精确绑定、换代接力或核销同引擎旧 SID（跨引擎互不误伤）
+  const now = Date.now();
+  for (const [tabId, entry] of tabSessionRegistry) {
+    if (!terminals.has(tabId)) continue;
+    const hit = liveByTab.get(tabId);
+    if (hit) {
+      if (entry.sid !== hit.sid || entry.agent !== ag || entry.agyPid !== hit.pid || entry.agyCreatedAt !== hit.startTime) {
+        confirmTabSession(tabId, hit.sid, hit.pid, hit.startTime, 'lock', ag);
+      }
+      continue;
+    }
+    const entryAg = entry.agent || 'agy';
+    if (entry.sid && entryAg === ag) {
+      // 刚显式拉起 12s 宽限期内还没写好 .lock 文件不提前核销
+      if (entry.claimSource === 'explicit' && !entry.agyPid && now - (entry.boundAt || 0) < 12000) continue;
+      const key = `${entry.agyPid}:${entry.agyCreatedAt || ''}`;
+      const procAlive = entry.agyPid > 0 && (aliveKey.has(key) || (!entry.agyCreatedAt && aliveKey.has(`${entry.agyPid}:`)));
+      const lockAlive = detailsMap.has(entry.sid);
+      if (!procAlive && !lockAlive) {
+        const prevSid = entry.sid;
+        entry.sid = null;
+        entry.agyPid = 0;
+        entry.agyCreatedAt = '';
+        entry.claimSource = null;
+        if (win && !win.isDestroyed()) {
+          win.webContents.send('session:tab-changed', { tabId, sid: null, prevSid, agent: ag, agyPid: 0, agyCreatedAt: '', action: 'unbind' });
+        }
+      }
+    }
+  }
+}
+
+function syncWinLiveAgy(detailsMap, procSnap) {
+  return syncWinLiveAgent('agy', detailsMap, procSnap);
+}
+
+global.__fanboxPty = {
+  findTabBySid,
+  findOpeningBySid,
+  findTabByPidAncestor,
+  confirmTabSession,
+  syncWinLiveAgy,
+  syncWinLiveAgent,
+  getTabMeta: (tabId) => tabSessionRegistry.get(tabId) || null,
+};
+
+ipcMain.handle('session:claim-open', (e, { sid, tabId } = {}) => {
+  pruneOpening();
+  if (!sid) return { ok: true };
+  const existing = findTabBySid(sid);
+  if (existing) return { ok: false, existingTabId: existing.tabId, reason: 'already-open' };
+  const opening = findOpeningBySid(sid);
+  if (opening) return { ok: false, existingTabId: opening.tabId === '__pending__' ? '' : opening.tabId, reason: 'opening' };
+  openingBySid.set(sid, { tabId: tabId || '__pending__', at: Date.now() });
+  return { ok: true };
+});
+
+ipcMain.handle('session:release-open', (e, { sid, tabId } = {}) => {
+  if (sid) {
+    const rec = openingBySid.get(sid);
+    if (rec && (!tabId || rec.tabId === tabId || rec.tabId === '__pending__')) openingBySid.delete(sid);
+  }
+  return { ok: true };
+});
+
+ipcMain.handle('session:bind-tab', (e, { tabId, sid, agent, source, agyPid, agyCreatedAt } = {}) => {
+  if (!tabId) return { ok: false };
+  let entry = tabSessionRegistry.get(tabId);
+  if (!entry) {
+    const p = terminals.get(tabId);
+    entry = { tabId, ptyPid: (p && p.pid) || 0, startCwd: '', liveCwd: '', sid: null, agent: 'agy', claimSource: null, agyPid: 0, agyCreatedAt: '', boundAt: 0 };
+    tabSessionRegistry.set(tabId, entry);
+  }
+  entry.sid = sid || null;
+  if (agent) entry.agent = String(agent);
+  entry.claimSource = source || 'explicit';
+  if (agyPid) entry.agyPid = Number(agyPid);
+  if (agyCreatedAt) entry.agyCreatedAt = String(agyCreatedAt);
+  entry.boundAt = Date.now();
+  if (sid) openingBySid.set(sid, { tabId, at: Date.now() });
+  return { ok: true };
+});
+
+ipcMain.handle('session:unbind-tab', (e, { tabId } = {}) => {
+  const entry = tabSessionRegistry.get(tabId);
+  if (entry) {
+    if (entry.sid) openingBySid.delete(entry.sid);
+    entry.sid = null;
+    entry.agyPid = 0;
+    entry.agyCreatedAt = '';
+    entry.claimSource = null;
+  }
+  return { ok: true };
+});
+
+ipcMain.on('session:update-cwd', (e, { tabId, cwd } = {}) => {
+  const entry = tabSessionRegistry.get(tabId);
+  if (entry && cwd && typeof cwd === 'string') entry.liveCwd = cwd;
+});
+
+ipcMain.handle('session:registry-snapshot', () => {
+  const out = {};
+  for (const [tabId, entry] of tabSessionRegistry) {
+    out[tabId] = { ...entry };
+  }
+  return { ok: true, entries: out };
+});
+
+let _winShellCache = null;
+function resolveWinShell() {
+  if (_winShellCache) return _winShellCache;
+  const pf = process.env.ProgramFiles || 'C:\\Program Files';
+  const localApp = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+  const pwshCands = [
+    path.join(pf, 'PowerShell', '7', 'pwsh.exe'),
+    path.join(localApp, 'Microsoft', 'WindowsApps', 'pwsh.exe'),
+  ];
+  for (const c of pwshCands) {
+    if (fs.existsSync(c)) { _winShellCache = c; return c; }
+  }
+  try {
+    const out = execFileSync('where.exe', ['pwsh.exe'], { encoding: 'utf8', timeout: 2500, windowsHide: true });
+    const hit = String(out || '').split(/\r?\n/).map((s) => s.trim()).find((x) => x && fs.existsSync(x));
+    if (hit) { _winShellCache = hit; return hit; }
+  } catch { /* 回退 Windows PowerShell 5.1 */ }
+  _winShellCache = 'powershell.exe';
+  return _winShellCache;
+}
+
+function getWinInitScriptPath() {
+  const repoScript = path.join(__dirname, '..', 'scripts', 'win', 'agy-init.ps1');
+  if (fs.existsSync(repoScript)) return repoScript;
+  const userScript = path.join(os.homedir(), '.config', 'fanbox', 'agy-init.ps1');
+  if (fs.existsSync(userScript)) return userScript;
+  return '';
+}
+
+function prependWinEnvPath(env, dirToAdd) {
+  if (!dirToAdd || !fs.existsSync(dirToAdd)) return;
+  const pathKey = Object.keys(env).find((k) => k.toLowerCase() === 'path') || 'Path';
+  const cur = String(env[pathKey] || '');
+  const parts = cur.split(';').filter(Boolean);
+  const low = dirToAdd.toLowerCase();
+  if (!parts.some((x) => x.toLowerCase() === low)) {
+    env[pathKey] = dirToAdd + (cur ? ';' + cur : '');
+  }
+}
+// ==== /二开: win-agy ====
+
 // ---------- 终端 IPC（node-pty）----------
 ipcMain.handle('pty:spawn', (e, { id, cwd, cols, rows, theme }) => {
   if (!pty) return { ok: false, error: 'node-pty 未编译，跑：npm run rebuild' };
-  const shellPath = process.env.SHELL || (process.platform === 'win32' ? 'powershell.exe' : '/bin/zsh');
+  const isWin = process.platform === 'win32';
+  // Windows 绝不读 process.env.SHELL（防被 Git Bash 劫持），优先 pwsh.exe 回退 powershell.exe
+  const shellPath = isWin ? resolveWinShell() : (process.env.SHELL || '/bin/zsh');
   const startCwd = cwd && fs.existsSync(cwd) ? cwd : os.homedir();
-  // login shell（-l）：GUI 启动的进程只继承精简 PATH，不读 .zprofile/.zlogin，
-  // 用户在那里配的 Homebrew/nvm/npm 全局路径（claude 等）就丢了 → 「普通终端能找到、fanbox 找不到」。
-  // 走 login shell 把这些路径带进来。Windows 的 powershell 无此机制，保持空参数。
-  const shellArgs = process.platform === 'win32' ? [] : ['-l'];
-  // GUI 启动的 app 不继承 shell 的 locale，zsh 会把中文路径按字节转义成 \M-^@ 乱码 → 兜底 UTF-8
+  let shellArgs;
+  if (isWin) {
+    const initScript = getWinInitScriptPath();
+    if (initScript) {
+      const escaped = initScript.replace(/'/g, "''");
+      shellArgs = ['-NoLogo', '-NoExit', '-ExecutionPolicy', 'Bypass', '-Command', `. '${escaped}'`];
+    } else {
+      shellArgs = ['-NoLogo', '-NoExit'];
+    }
+  } else {
+    // login shell（-l）：GUI 启动的进程只继承精简 PATH，不读 .zprofile/.zlogin
+    shellArgs = ['-l'];
+  }
   const env = {
     ...process.env, TERM: 'xterm-256color', FANBOX: '1',
     // 终端里的 agent 天生知道自己是几号窗口、控制接口在哪、门票是啥——skill 零配置（见 docs/12）
     FANBOX_TERM_ID: id, FANBOX_CTL: `http://127.0.0.1:${PORT}/api/agent`, FANBOX_CTL_TOKEN: AGENT_TOKEN,
   };
   // ==== 二开: 清掉 Claude Code 的污染环境变量 ====
-  // FanBox 若本身跑在某个 claude 会话里（如 Agent 驱动开发），process.env 会带 CLAUDECODE/CLAUDE_CODE_SESSION_ID
-  // 等。终端 PTY 继承下去后，里面启动的 claude 会以为自己是父会话的子 agent，不往自己 session 的 jsonl
-  // 写任何对话（只写 mode/permission-mode 元信息）→ 对话内容丢失、claudex -r <id> 找不到会话。
-  // 证据见 warp自定义/CLAUDE.md「☠️ 启动 GUI 必须清环境变量」节。清掉后终端里的 claude 是独立进程，正常落盘。
   for (const k of ['CLAUDECODE', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_EXECPATH', 'CLAUDE_CODE_CHILD_SESSION', 'CLAUDE_CODE_SESSION_ATTENDED', 'CLAUDE_CODE_MESSAGING_SOCKET', 'CLAUDE_CODE_MESSAGING_TOKEN', 'CLAUDE_PID']) delete env[k];
   // ==== 二开: TERM_PROGRAM 归属改写为 fanbox ====
-  // FanBox 若从 Terminal.app 里启动（npm start），process.env 带 TERM_PROGRAM=Apple_Terminal，PTY 继承下去后
-  // 里面的 claude 会以为宿主是 Apple Terminal：每次发通知前 osascript 查询 Terminal 的响铃设置——
-  // 若 Terminal.app 没在运行，这条 Apple Event 会把它直接拉起 → 「空终端随机弹出」。
-  // 归属改写为 fanbox（这才是事实）：claude 识别不了宿主就不发响铃通知，也不再碰 Terminal.app。
   env.TERM_PROGRAM = 'fanbox';
   delete env.TERM_PROGRAM_VERSION;
-  if (!/UTF-8/i.test(env.LC_ALL || env.LC_CTYPE || env.LANG || '')) env.LANG = 'zh_CN.UTF-8';
+  if (isWin) {
+    // Windows 自动把 %LOCALAPPDATA%\agy\bin 前插进 PTY PATH，设 PYTHONUTF8=1，不强注 LANG=zh_CN.UTF-8
+    const agyBinDir = path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'agy', 'bin');
+    prependWinEnvPath(env, agyBinDir);
+    env.PYTHONUTF8 = '1';
+    env.PYTHONIOENCODING = 'utf-8';
+  } else if (!/UTF-8/i.test(env.LC_ALL || env.LC_CTYPE || env.LANG || '')) {
+    env.LANG = 'zh_CN.UTF-8';
+  }
   let p;
   try {
     p = pty.spawn(shellPath, shellArgs, {
@@ -662,6 +1145,10 @@ ipcMain.handle('pty:spawn', (e, { id, cwd, cols, rows, theme }) => {
     });
   } catch (err) { return { ok: false, error: err.message }; }
   terminals.set(id, p);
+  tabSessionRegistry.set(id, {
+    tabId: id, ptyPid: p.pid || 0, startCwd, liveCwd: startCwd,
+    sid: null, agent: null, claimSource: null, agyPid: 0, agyCreatedAt: '', boundAt: 0,
+  });
   refreshLidGuard(); // 开关开着时，第一个终端起来即生效
   recStart(id, { cols, rows, cwd: startCwd, theme });
   p.onData((data) => {
@@ -678,6 +1165,9 @@ ipcMain.handle('pty:spawn', (e, { id, cwd, cols, rows, theme }) => {
   });
   p.onExit(({ exitCode }) => {
     terminals.delete(id);
+    const reg = tabSessionRegistry.get(id);
+    if (reg && reg.sid) openingBySid.delete(reg.sid);
+    tabSessionRegistry.delete(id);
     termTails.delete(id);
     termBufs.delete(id);
     termLastOut.delete(id);
@@ -685,26 +1175,48 @@ ipcMain.handle('pty:spawn', (e, { id, cwd, cols, rows, theme }) => {
     recStop(id);
     if (win && !win.isDestroyed()) win.webContents.send('pty:exit', { id, exitCode });
   });
-  return { ok: true, cwd: startCwd };
+  return { ok: true, cwd: startCwd, pid: p.pid || 0 };
 });
 // ---------- 剪贴板：复制图片本体 / 复制文件（访达可粘贴）----------
 ipcMain.handle('clip:image', (e, { path: p }) => {
   try { const img = nativeImage.createFromPath(p); if (img.isEmpty()) return { ok: false, error: '不是可读图片' }; clipboard.writeImage(img); return { ok: true }; }
   catch (err) { return { ok: false, error: err.message }; }
 });
-// 终端粘贴：⌘V 时问一句剪贴板里到底是什么。
-// 文字照常回文字；网页/微信里复制的图片没有路径，落盘临时目录换一个路径回去——
-// 终端里的 agent 只认路径，图片本体塞不进 PTY。访达里 ⌘C 的文件同理，直接给真实路径。
-ipcMain.handle('clip:read', () => {
+// 终端粘贴：Ctrl/⌘V 时问一句剪贴板里到底是什么。
+// 文字照常回文字；资源管理器/访达复制的文件给真实路径（Windows 走常驻 Helper 原生 CF_HDROP 支持多文件）；图片落盘临时目录换路径。
+ipcMain.handle('clip:read', async () => {
   try {
     const text = clipboard.readText();
     if (text) return { kind: 'text', text }; // 文字优先：表格类应用同时放文字和位图，别把复制的表格粘成图片路径
-    const fileUrl = process.platform === 'darwin' ? clipboard.read('public.file-url') : '';
-    if (fileUrl) {
-      try {
-        const fp = decodeURIComponent(new URL(fileUrl).pathname);
-        if (fs.existsSync(fp)) return { kind: 'file', path: fp };
-      } catch { /* 不是合法 file:// 就当没有 */ }
+    if (process.platform === 'win32') {
+      // ==== 二开: win-agy —— 走常驻 Helper 原生 CF_HDROP (15) 1ms 读取单/多文件，回退 FileNameW ====
+      let files = [];
+      if (global.__fanboxWinHelper && typeof global.__fanboxWinHelper.call === 'function') {
+        try {
+          const got = await global.__fanboxWinHelper.call('clip_files', {}, 1500);
+          if (Array.isArray(got)) files = got.filter((f) => typeof f === 'string' && fs.existsSync(f));
+        } catch { /* 回退 FileNameW */ }
+      }
+      if (!files.length) {
+        try {
+          const buf = clipboard.readBuffer('FileNameW');
+          if (buf && buf.length >= 4) {
+            const raw = buf.toString('utf16le').split('\0')[0].trim();
+            if (raw && fs.existsSync(raw)) files = [raw];
+          }
+        } catch { /* */ }
+      }
+      if (files.length === 1) return { kind: 'file', path: files[0], paths: files };
+      if (files.length > 1) return { kind: 'files', path: files[0], paths: files };
+      // ==== /二开: win-agy ====
+    } else if (process.platform === 'darwin') {
+      const fileUrl = clipboard.read('public.file-url');
+      if (fileUrl) {
+        try {
+          const fp = decodeURIComponent(new URL(fileUrl).pathname);
+          if (fs.existsSync(fp)) return { kind: 'file', path: fp, paths: [fp] };
+        } catch { /* 不是合法 file:// 就当没有 */ }
+      }
     }
     const img = clipboard.readImage();
     if (!img.isEmpty()) {
@@ -720,7 +1232,12 @@ ipcMain.handle('clip:read', () => {
   } catch (err) { return { kind: 'error', error: err.message }; }
 });
 ipcMain.handle('clip:file', (e, { path: p }) => new Promise((resolve) => {
-  const { execFile } = require('child_process');
+  if (process.platform === 'win32') {
+    execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-STA', '-Command', 'Set-Clipboard -LiteralPath $args[0]', p], { windowsHide: true }, (err) => {
+      resolve({ ok: !err, error: err && err.message });
+    });
+    return;
+  }
   // argv 传路径，避免拼进 AppleScript 字面量被注入
   execFile('osascript', ['-e', 'on run argv', '-e', 'set the clipboard to (POSIX file (item 1 of argv))', '-e', 'end run', p], (err) => resolve({ ok: !err, error: err && err.message }));
 }));
@@ -768,11 +1285,25 @@ ipcMain.handle('drop:copy-into', (e, { srcPath, dir }) => {
 
 ipcMain.on('pty:input', (e, { id, data }) => { const p = terminals.get(id); if (p) { p.write(data); recEvent(id, 'i', data); } });
 ipcMain.on('pty:resize', (e, { id, cols, rows }) => { const p = terminals.get(id); if (p) { try { p.resize(cols, rows); } catch { /* */ } recEvent(id, 'r', `${cols}x${rows}`); } });
-ipcMain.on('pty:kill', (e, { id }) => { const p = terminals.get(id); if (p) { try { p.kill(); } catch { /* */ } terminals.delete(id); refreshLidGuard(); recStop(id); } });
+ipcMain.on('pty:kill', (e, { id }) => {
+  const p = terminals.get(id);
+  if (p) {
+    if (process.platform === 'win32' && p.pid) {
+      try { execFile('taskkill', ['/PID', String(p.pid), '/T', '/F'], { windowsHide: true }, () => {}); } catch { /* */ }
+    }
+    try { p.kill(); } catch { /* */ }
+    terminals.delete(id);
+    const reg = tabSessionRegistry.get(id);
+    if (reg && reg.sid) openingBySid.delete(reg.sid);
+    tabSessionRegistry.delete(id);
+    refreshLidGuard();
+    recStop(id);
+  }
+});
 
 // ---------- Agent 控制接口：把跨终端感知/控制能力开成本机 HTTP（server.js 的 /api/agent/* 调这里）----------
 // 让跑在翻箱终端里的 agent 指挥兄弟窗口：列表/读屏/输入/开窗/等待/关闭。安全模型与接口规范见 docs/12。
-const BARE_SHELL_RE = /^-?(zsh|bash|sh|fish|login)$/i;
+const BARE_SHELL_RE = /^-?(zsh|bash|sh|fish|login|pwsh(?:\.exe)?|powershell(?:\.exe)?|cmd(?:\.exe)?)$/i;
 let agentReqSeq = 0;
 const agentCreateWaiters = new Map(); // reqId -> resolve（渲染进程建 tab 的回执）
 
@@ -782,8 +1313,11 @@ function agentTouch(id, action) { // 被 agent 控制的 tab 在界面上闪 ⚡
 async function agentList() {
   const arr = [];
   for (const [id, p] of terminals) {
-    const proc = (p && p.process) || '';
-    const cwd = await termCwdByPid(p && p.pid);
+    const proc = baseProcName(p && p.process);
+    const reg = tabSessionRegistry.get(id);
+    const cwd = process.platform === 'win32'
+      ? ((reg && (reg.liveCwd || reg.startCwd)) || '')
+      : await termCwdByPid(p && p.pid);
     arr.push({
       id, cwd, name: cwd ? path.basename(cwd) : '', proc,
       busy: !!proc && !BARE_SHELL_RE.test(proc),
@@ -863,7 +1397,7 @@ function agentWait(id, opts = {}) {
       if (Date.now() - started >= timeoutMs) return finish({ ok: false, timeout: true });
       if (re) return; // until 模式只认正则
       if (Date.now() - (termLastOut.get(id) || started) < idleMs) return;
-      const proc = p.process || '';
+      const proc = baseProcName(p.process);
       if (quietMode || !proc || BARE_SHELL_RE.test(proc)) finish({ ok: true, idle: true });
     }, 200);
   });
@@ -1039,6 +1573,11 @@ function termCwdByPid(pid) {
 ipcMain.handle('pty:cwd', async (e, { id }) => {
   const p = terminals.get(id);
   if (!p || !p.pid) return { ok: false };
+  if (process.platform === 'win32') {
+    const reg = tabSessionRegistry.get(id);
+    const cwd = (reg && (reg.liveCwd || reg.startCwd)) || '';
+    return cwd ? { ok: true, cwd } : { ok: false };
+  }
   const cwd = await termCwdByPid(p.pid);
   return cwd ? { ok: true, cwd } : { ok: false };
 });
@@ -1149,6 +1688,10 @@ function startWatch(dir) {
         } catch { /* 已删除/无权限：当真变更转发 */ }
       }
       win.webContents.send('fs:changed', { dir, filename: name });
+    });
+    w.on('error', () => {
+      try { w.close(); } catch { /* */ }
+      if (watchers.get(dir) === w) watchers.delete(dir);
     });
     watchers.set(dir, w);
   } catch { /* 无权限等，跳过该目录 */ }

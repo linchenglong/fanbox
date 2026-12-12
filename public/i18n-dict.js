@@ -384,6 +384,8 @@ window.FANBOX_DICT = {
   '收起终端': 'Hide terminal',
   '提示音已关（点击开启）': 'Chime off (click to enable)',
   '提示音已开（点击静音）': 'Chime on (click to mute)',
+  '通知与提示音已关（点击开启）': 'Notifications & chime off (click to enable)',
+  '通知与提示音已开（点击免打扰）': 'Notifications & chime on (click to mute)',
   '提示：把左侧文件 / 文件夹拖进终端，即插入路径喂给 agent': 'Tip: drag files / folders into the terminal to insert their paths as agent context',
   '终端启动失败': 'Terminal failed to start',
   '已在终端启动': 'Started in terminal',

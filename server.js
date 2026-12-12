@@ -14,7 +14,7 @@ const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
 const { exec, spawn, execFile } = require('child_process');
-const { URL } = require('url');
+const { URL, pathToFileURL } = require('url');
 
 const HOME = os.homedir();
 const PORT = Number(process.env.FANBOX_PORT) || 4567;
@@ -23,6 +23,218 @@ const CONFIG_FILE = path.join(CONFIG_DIR, 'config.json');
 const THUMB_DIR = path.join(CONFIG_DIR, 'thumbs');
 const PUBLIC = path.join(__dirname, 'public');
 const PLATFORM = process.platform;
+
+// ==== 二开: win-agy —— 纯 agy 模式开关、Windows 路径规整与常驻 Python Helper ====
+function resolveAgyOnlyMode() {
+  if (process.env.FANBOX_AGY_ONLY === '1') return true;
+  if (process.env.FANBOX_AGY_ONLY === '0') return false;
+  try {
+    const cfg = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
+    if (typeof cfg.agyOnly === 'boolean') return cfg.agyOnly;
+  } catch { /* 首次启动无配置，按平台默认 */ }
+  return PLATFORM === 'win32';
+}
+const AGY_ONLY = resolveAgyOnlyMode();
+
+function isWinAbsPath(p) {
+  if (!p || typeof p !== 'string') return false;
+  return /^[A-Za-z]:[\\/]/.test(p) || /^\\\\[^\\]+\\[^\\]+/.test(p);
+}
+
+function normFsPath(p) {
+  if (!p || typeof p !== 'string') return '';
+  let s = p.trim();
+  if (PLATFORM === 'win32') {
+    // 兼容 Windows 扩展长路径前缀（Rust/Codex canonicalize 产出 \\?\C:\... 与 \\?\UNC\...），防止同目录分裂成两个项目
+    if (/^\\\\\?\\UNC\\/i.test(s)) s = '\\\\' + s.slice(8);
+    else if (/^\\\\[?.]\\[A-Za-z]:/i.test(s)) s = s.slice(4);
+    // 兼容 file:///C:/... 解析后残留的前导斜杠，但保留 //server/share UNC 路径
+    if (/^\/[A-Za-z]:[\\/]/.test(s)) s = s.slice(1);
+    s = path.normalize(s);
+    if (/^[a-z]:/.test(s)) s = s[0].toUpperCase() + s.slice(1);
+    // 保留盘符根 C:\ 与 UNC 根 \\server\share\，去掉其它路径多余尾斜杠
+    if (/^[A-Za-z]:\\+$/.test(s)) return s.slice(0, 2) + '\\';
+    const uncRoot = s.match(/^(\\\\[^\\]+\\[^\\]+)\\*$/);
+    if (uncRoot) return uncRoot[1] + '\\';
+    return s.replace(/[\\/]+$/, '');
+  }
+  s = path.normalize(s);
+  return s === '/' ? '/' : s.replace(/\/+$/, '');
+}
+
+function decodeFsRoutePath(urlPath) {
+  let raw;
+  try { raw = decodeURIComponent(String(urlPath || '').slice(3)); }
+  catch { return null; }
+  if (!raw || raw.includes('\0')) return null;
+  if (PLATFORM === 'win32') {
+    if (raw.startsWith('/__unc__/')) {
+      const rest = raw.slice('/__unc__/'.length).replace(/\//g, '\\');
+      return normFsPath('\\\\' + rest);
+    }
+    if (/^\/\/[^/]+\/[^/]+/.test(raw)) return normFsPath(raw.replace(/\//g, '\\'));
+    if (/^\/[A-Za-z]:[\\/]/.test(raw)) raw = raw.slice(1);
+    return normFsPath(raw);
+  }
+  return raw;
+}
+
+async function dirSizeNode(dir, deadline = Date.now() + 30000) {
+  let total = 0;
+  const stack = [dir];
+  while (stack.length && Date.now() < deadline) {
+    const cur = stack.pop();
+    let ents;
+    try { ents = await fsp.readdir(cur, { withFileTypes: true }); } catch { continue; }
+    for (const d of ents) {
+      if (d.isSymbolicLink()) continue;
+      const full = path.join(cur, d.name);
+      if (d.isDirectory()) { stack.push(full); continue; }
+      try { const st = await fsp.lstat(full); if (st.isFile()) total += st.size; } catch { /* */ }
+    }
+  }
+  return total;
+}
+
+let _winPythonBinCache = undefined;
+async function findWinPython() {
+  if (_winPythonBinCache !== undefined) return _winPythonBinCache;
+  if (PLATFORM !== 'win32') { _winPythonBinCache = ''; return ''; }
+  const whereFind = (cmd) => new Promise((resolve) => {
+    execFile('where.exe', [cmd], { timeout: 3000, windowsHide: true }, (err, out) => {
+      if (err) return resolve([]);
+      resolve(String(out || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean));
+    });
+  });
+  const candidates = [...await whereFind('python.exe'), ...await whereFind('python3.exe')];
+  for (const c of candidates) {
+    // 跳过微软商店 WindowsApps 占位符（执行会弹商店或报找不到）
+    if (/\\Microsoft\\WindowsApps\\python/i.test(c)) continue;
+    if (fs.existsSync(c)) { _winPythonBinCache = c; return c; }
+  }
+  const pyLauncher = (await whereFind('py.exe')).find((c) => fs.existsSync(c));
+  if (pyLauncher) {
+    const resolved = await new Promise((resolve) => {
+      execFile(pyLauncher, ['-3', '-c', 'import sys; print(sys.executable)'], { timeout: 3000, windowsHide: true }, (err, out) => {
+        const p = String(out || '').trim().split(/\r?\n/)[0] || '';
+        resolve(!err && p && fs.existsSync(p) ? p : '');
+      });
+    });
+    if (resolved) { _winPythonBinCache = resolved; return resolved; }
+  }
+  _winPythonBinCache = '';
+  return '';
+}
+
+let _winSqliteBinCache = undefined;
+async function findWinSqliteBin() {
+  if (_winSqliteBinCache !== undefined) return _winSqliteBinCache;
+  if (PLATFORM !== 'win32') { _winSqliteBinCache = ''; return ''; }
+  const p = await new Promise((resolve) => {
+    execFile('where.exe', ['sqlite3.exe'], { timeout: 3000, windowsHide: true }, (err, out) => {
+      const first = String(out || '').split(/\r?\n/).map((s) => s.trim()).find((x) => x && fs.existsSync(x));
+      resolve(!err && first ? first : '');
+    });
+  });
+  _winSqliteBinCache = p;
+  return p;
+}
+
+const WIN_HELPER_SCRIPT = path.join(__dirname, 'scripts', 'win', 'helper.py');
+const winHelperState = {
+  proc: null,
+  starting: null,
+  nextId: 1,
+  buf: '',
+  pending: new Map(),
+  closed: false,
+};
+
+function rejectWinHelperPending(err) {
+  for (const [, p] of winHelperState.pending) {
+    clearTimeout(p.timer);
+    p.reject(err);
+  }
+  winHelperState.pending.clear();
+}
+
+async function ensureWinHelper() {
+  if (PLATFORM !== 'win32' || winHelperState.closed) return null;
+  if (winHelperState.proc && !winHelperState.proc.killed && winHelperState.proc.exitCode === null) return winHelperState.proc;
+  if (winHelperState.starting) return winHelperState.starting;
+  winHelperState.starting = (async () => {
+    if (!fs.existsSync(WIN_HELPER_SCRIPT)) return null;
+    const py = await findWinPython();
+    if (!py) return null;
+    const child = spawn(py, ['-u', WIN_HELPER_SCRIPT], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+      env: { ...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' },
+    });
+    winHelperState.proc = child;
+    winHelperState.buf = '';
+    child.stdout.on('data', (chunk) => {
+      winHelperState.buf += chunk.toString('utf8');
+      let nl;
+      while ((nl = winHelperState.buf.indexOf('\n')) !== -1) {
+        const line = winHelperState.buf.slice(0, nl).trim();
+        winHelperState.buf = winHelperState.buf.slice(nl + 1);
+        if (!line) continue;
+        let msg;
+        try { msg = JSON.parse(line); } catch { continue; }
+        const p = winHelperState.pending.get(msg.id);
+        if (!p) continue;
+        winHelperState.pending.delete(msg.id);
+        clearTimeout(p.timer);
+        if (msg.ok) p.resolve(msg.data);
+        else p.reject(new Error(msg.error || 'win helper error'));
+      }
+    });
+    child.on('error', (err) => {
+      if (winHelperState.proc === child) winHelperState.proc = null;
+      rejectWinHelperPending(err);
+    });
+    child.on('exit', () => {
+      if (winHelperState.proc === child) winHelperState.proc = null;
+      rejectWinHelperPending(new Error('win helper exited'));
+    });
+    return child;
+  })().finally(() => { winHelperState.starting = null; });
+  return winHelperState.starting;
+}
+
+async function winHelperCall(op, payload = {}, timeoutMs = 4000) {
+  const child = await ensureWinHelper();
+  if (!child || !child.stdin || child.stdin.destroyed) throw new Error('win helper unavailable');
+  const id = winHelperState.nextId++;
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      winHelperState.pending.delete(id);
+      reject(new Error(`win helper timeout: ${op}`));
+    }, timeoutMs);
+    winHelperState.pending.set(id, { resolve, reject, timer });
+    try {
+      child.stdin.write(JSON.stringify({ id, op, ...payload }) + '\n');
+    } catch (err) {
+      clearTimeout(timer);
+      winHelperState.pending.delete(id);
+      reject(err);
+    }
+  });
+}
+
+function killWinHelper() {
+  winHelperState.closed = true;
+  if (winHelperState.proc) {
+    try { winHelperState.proc.stdin.end(); } catch { /* */ }
+    try { winHelperState.proc.kill(); } catch { /* */ }
+    winHelperState.proc = null;
+  }
+  rejectWinHelperPending(new Error('win helper closed'));
+}
+
+global.__fanboxWinHelper = { call: winHelperCall, kill: killWinHelper };
+// ==== /二开: win-agy ====
 
 // 搜索 / 遍历时跳过的重目录，避免 vibe coding 项目里 node_modules 拖垮速度
 const IGNORE_DIRS = new Set([
@@ -96,9 +308,11 @@ function kindOf(name, isDir) {
 function resolvePath(p) {
   if (!p || typeof p !== 'string') return HOME;
   if (p.includes('\0')) throw new Error('非法路径');
-  let abs = p.startsWith('~') ? path.join(HOME, p.slice(1)) : p;
+  let s = p;
+  if (PLATFORM === 'win32' && /^\/[A-Za-z]:[\\/]/.test(s)) s = s.slice(1);
+  let abs = s.startsWith('~') ? path.join(HOME, s.slice(1)) : s;
   if (!path.isAbsolute(abs)) abs = path.join(HOME, abs);
-  return path.normalize(abs);
+  return normFsPath(abs);
 }
 
 async function readConfig() {
@@ -193,13 +407,25 @@ async function listDir(dirPath) {
     }));
   }
 
-  const parts = dir.split(path.sep).filter(Boolean);
-  const breadcrumb = [{ name: PLATFORM === 'win32' ? dir.split(path.sep)[0] : '/', path: PLATFORM === 'win32' ? parts[0] + path.sep : path.sep }];
-  let acc = PLATFORM === 'win32' ? parts[0] + path.sep : path.sep;
-  const start = PLATFORM === 'win32' ? 1 : 0;
-  for (let i = start; i < parts.length; i++) {
-    acc = path.join(acc, parts[i]);
-    breadcrumb.push({ name: parts[i], path: acc });
+  let breadcrumb;
+  if (PLATFORM === 'win32' && dir.startsWith('\\\\')) {
+    const uncParts = dir.slice(2).split(path.sep).filter(Boolean);
+    const rootName = uncParts.length >= 2 ? `\\\\${uncParts[0]}\\${uncParts[1]}` : dir;
+    breadcrumb = [{ name: rootName, path: rootName + path.sep }];
+    let acc = rootName + path.sep;
+    for (let i = 2; i < uncParts.length; i++) {
+      acc = path.join(acc, uncParts[i]);
+      breadcrumb.push({ name: uncParts[i], path: acc });
+    }
+  } else {
+    const parts = dir.split(path.sep).filter(Boolean);
+    breadcrumb = [{ name: PLATFORM === 'win32' ? (parts[0] || dir) : '/', path: PLATFORM === 'win32' ? (parts[0] || '') + path.sep : path.sep }];
+    let acc = PLATFORM === 'win32' ? (parts[0] || '') + path.sep : path.sep;
+    const start = PLATFORM === 'win32' ? 1 : 0;
+    for (let i = start; i < parts.length; i++) {
+      acc = path.join(acc, parts[i]);
+      breadcrumb.push({ name: parts[i], path: acc });
+    }
   }
   return { path: dir, parent: path.dirname(dir), entries, breadcrumb, project };
 }
@@ -289,41 +515,85 @@ function fuzzyScore(query, target) {
   return score;
 }
 
+// ==== 二开: win-agy —— 多盘全局搜索根集合（HOME ∪ 全部 agy 项目根）====
+async function getGlobalSearchRoots(rootPath) {
+  const base = resolvePath(rootPath);
+  if (PLATFORM !== 'win32') return [base];
+  const sameAsHome = normFsPath(base).toLowerCase() === normFsPath(HOME).toLowerCase();
+  if (!sameAsHome) return [base];
+  const roots = [base];
+  try {
+    const proj = await agentProjects();
+    for (const pj of (proj && proj.projects) || []) {
+      if (pj && pj.path) roots.push(resolvePath(pj.path));
+    }
+  } catch { /* */ }
+  const dedup = [];
+  for (const r of roots) {
+    const rl = r.toLowerCase();
+    if (dedup.some((d) => { const dl = d.toLowerCase(); return rl === dl || rl.startsWith(dl + path.sep); })) continue;
+    dedup.push(r);
+  }
+  return dedup;
+}
+// ==== /二开: win-agy ====
+
 async function searchFiles(query, rootPath, deadlineTs) {
-  const root = resolvePath(rootPath);
+  const roots = deadlineTs ? [resolvePath(rootPath)] : await getGlobalSearchRoots(rootPath);
   const q = (query || '').trim();
   if (!q) return { results: [] };
   const matches = [];
+  const seenPath = new Set();
   const scoreInto = (f, bonus) => {
+    if (seenPath.has(f.path)) return;
     const s = fuzzyScore(q, f.name);
     if (s <= 0) return;
+    seenPath.add(f.path);
     const pathBonus = fuzzyScore(q, f.path) > 0 ? 3 : 0;
     // 近期修改加权，让「我刚做的东西」优先浮出
     const recencyBonus = Math.max(0, 20 - (Date.now() - f.mtime) / 86400000) * 0.6;
     matches.push({ ...f, score: s + pathBonus + recencyBonus + bonus });
   };
-  const { truncated } = await walk(root, {
-    limit: 60000,
-    deadline: deadlineTs || Date.now() + 4000, // 多根搜索时传共享截止点，封顶总耗时
-    onFile: (f) => scoreInto(f, 0),
-    // 文件夹小幅加权——vibe coding「一下午起十个项目」，最常找的就是项目目录本身
-    onDir: (f) => scoreInto(f, 6),
-  });
+  const deadline = deadlineTs || Date.now() + 4000;
+  let truncated = false;
+  for (const r of roots) {
+    if (Date.now() > deadline) { truncated = true; break; }
+    const res = await walk(r, {
+      limit: 60000,
+      deadline, // 多根搜索时共享截止点，封顶总耗时
+      onFile: (f) => scoreInto(f, 0),
+      // 文件夹小幅加权——vibe coding「一下午起十个项目」，最常找的就是项目目录本身
+      onDir: (f) => scoreInto(f, 6),
+    });
+    if (res.truncated) truncated = true;
+  }
   matches.sort((a, b) => b.score - a.score);
   return { results: matches.slice(0, 80), truncated };
 }
 
 async function grepFiles(query, rootPath) {
-  const root = resolvePath(rootPath);
+  const roots = await getGlobalSearchRoots(rootPath);
   const q = (query || '').trim();
   if (!q || q.length < 2) return { results: [] };
   const lower = q.toLowerCase();
   const files = [];
-  const { truncated: walkTrunc } = await walk(root, {
-    limit: 12000,
-    deadline: Date.now() + 1800,
-    onFile: (f) => { if (f.kind === 'text' && f.size < 512 * 1024) files.push(f); },
-  });
+  const seen = new Set();
+  let walkTrunc = false;
+  const walkDeadline = Date.now() + 1800;
+  for (const r of roots) {
+    if (Date.now() > walkDeadline) { walkTrunc = true; break; }
+    const w = await walk(r, {
+      limit: 12000,
+      deadline: walkDeadline,
+      onFile: (f) => {
+        if (f.kind === 'text' && f.size < 512 * 1024 && !seen.has(f.path)) {
+          seen.add(f.path);
+          files.push(f);
+        }
+      },
+    });
+    if (w.truncated) walkTrunc = true;
+  }
   // 按修改时间倒序读，让「我最近写过那句话」的文件优先命中
   files.sort((a, b) => b.mtime - a.mtime);
   const results = [];
@@ -358,6 +628,10 @@ async function contentSearch(query, rootPath) {
   const root = resolvePath(rootPath);
   const q = (query || '').trim();
   if (!q || q.length < 2) return { results: [] };
+  if (PLATFORM !== 'darwin') {
+    const fb = await grepFiles(query, rootPath);
+    return { ...fb, engine: 'grep' };
+  }
   // 属性查询而非自由文本：CJK 子串匹配更稳；[cd] = 忽略大小写/音调
   const esc = q.replace(/[\\"*]/g, '');
   const paths = await mdfind(['-onlyin', root, `(kMDItemTextContent == "*${esc}*"cd) || (kMDItemDisplayName == "*${esc}*"cd)`]);
@@ -437,20 +711,34 @@ async function writeTextFile(p, content, expectedMtime) {
 
 // 移到系统废纸篓（可恢复），而非永久删除——呼应「不删除只归档」
 function trashPath(p) {
-  return new Promise((resolve) => {
+  return new Promise(async (resolve) => {
     let target;
     try { target = resolvePath(p); } catch { return resolve({ ok: false, error: '非法路径' }); }
     let isDir = false;
     try { isDir = fs.lstatSync(target).isDirectory(); } catch { return resolve({ ok: false, error: '文件不存在' }); }
+    // ==== 二开: win-agy —— 桌面版优先调 Electron 原生 shell.trashItem（零 shell 拼接，安全支持 %/&/空格/UNC）====
+    if (PLATFORM === 'win32' && global.__fanboxShell && typeof global.__fanboxShell.trashItem === 'function') {
+      try {
+        await global.__fanboxShell.trashItem(target);
+        return resolve({ ok: true });
+      } catch (err) {
+        return resolve({ ok: false, error: String((err && err.message) || err) });
+      }
+    }
+    if (PLATFORM === 'win32') {
+      const method = isDir ? 'DeleteDirectory' : 'DeleteFile';
+      const script = `Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::${method}($args[0],'OnlyErrorDialogs','SendToRecycleBin')`;
+      execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script, target], { windowsHide: true }, (err) => {
+        resolve(err ? { ok: false, error: err.message } : { ok: true });
+      });
+      return;
+    }
+    // ==== /二开: win-agy ====
     let cmd;
     if (PLATFORM === 'darwin') {
       // 路径走 argv，不拼进单引号 AppleScript 字面量——避免含 ' 的文件名删除失败/注入
       // POSIX file 必须 as alias 强转，否则 Finder 解析不了报 -1728
       cmd = `osascript -e 'on run argv' -e 'tell application "Finder" to delete (POSIX file (item 1 of argv) as alias)' -e 'end run' ${shellQuote(target)}`;
-    } else if (PLATFORM === 'win32') {
-      const method = isDir ? 'DeleteDirectory' : 'DeleteFile';
-      const ps = target.replace(/'/g, "''");
-      cmd = `powershell -NoProfile -Command "Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::${method}('${ps}','OnlyErrorDialogs','SendToRecycleBin')"`;
     } else {
       cmd = `gio trash ${shellQuote(target)} || trash-put ${shellQuote(target)} || trash ${shellQuote(target)}`;
     }
@@ -512,6 +800,21 @@ async function codexOrganizeFlags(bin) {
 }
 
 async function findAgentBin(name) {
+  // ==== 二开: win-agy —— Windows 走 %LOCALAPPDATA%\agy\bin + where.exe 探测 ====
+  if (PLATFORM === 'win32') {
+    if (name === 'agy') {
+      const localAgy = path.join(process.env.LOCALAPPDATA || path.join(HOME, 'AppData', 'Local'), 'agy', 'bin', 'agy.exe');
+      if (fs.existsSync(localAgy)) return localAgy;
+    }
+    return new Promise((resolve) => {
+      execFile('where.exe', [name], { timeout: 5000, windowsHide: true }, (err, stdout) => {
+        const lines = String(stdout || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+        const hit = lines.find((x) => fs.existsSync(x)) || '';
+        resolve(!err && hit ? hit : null);
+      });
+    });
+  }
+  // ==== /二开: win-agy ====
   // GUI 启动的 app 没有用户 shell 的 PATH，走登录 shell 找一次绝对路径
   return new Promise((resolve) => {
     execFile('/bin/zsh', ['-lc', `command -v ${name}`], { timeout: 8000 }, (err, stdout) => {
@@ -804,7 +1107,69 @@ async function liveClaudeSessionIds() {
 // 手动在 FanBox 终端里敲 claudex / agy / devin / codex 起的会话没有标记——靠 ps eww 读进程环境里的
 // FANBOX_TERM_ID（pty:spawn 注入的）来配对；读不到 = 会话在 iTerm/Warp/Terminal/Codex 桌面 App 等外部宿主跑。
 async function sessionHost(sessId, agent = '') {
-  if (!sessId) return { ok: true, open: false, termId: null };
+  if (!sessId) return { ok: true, open: false, termId: null, state: 'closed' };
+  // ==== 二开: win-agy —— Windows 四态探活（local/external/closed/unknown）+ 进程树祖先链精准归属（覆盖 agy + codex）====
+  if (PLATFORM === 'win32' && (!agent || agent === 'agy' || agent === 'codex')) {
+    const reg = global.__fanboxPty;
+    // 1. 若有已分配真实 tabId 的正在拉起会话（非 __pending__ 探活占位），直接认定为 local（防空窗期误判）
+    if (reg && typeof reg.findOpeningBySid === 'function') {
+      const opening = reg.findOpeningBySid(sessId);
+      if (opening && opening.tabId && opening.tabId !== '__pending__') {
+        return { ok: true, open: true, termId: opening.tabId, state: 'local', opening: true };
+      }
+    }
+    const wantAgy = !agent || agent === 'agy';
+    const wantCodex = !agent || agent === 'codex';
+    const [agyLiveMap, codexLiveMap, procSnap] = await Promise.all([
+      wantAgy ? liveAgySessions(true) : Promise.resolve(new Map()),
+      wantCodex ? liveCodexSessions(true) : Promise.resolve(new Map()),
+      getWinProcSnapshot(true),
+    ]);
+    const probeOk = (!wantAgy || liveAgyProbeState.ok) && (!wantCodex || liveCodexProbeState.ok);
+    if (!probeOk || !procSnap) {
+      return { ok: true, open: false, termId: null, state: 'unknown' };
+    }
+    let pid = 0, startTime = '', hitAgent = agent || 'agy';
+    if (wantAgy && agyLiveMap.has(sessId)) {
+      pid = agyLiveMap.get(sessId) || 0;
+      startTime = (liveAgyProbeState.details.get(sessId) || {}).startTime || '';
+      hitAgent = 'agy';
+    }
+    if (!pid && wantCodex && codexLiveMap.has(sessId)) {
+      pid = codexLiveMap.get(sessId) || 0;
+      startTime = (liveCodexProbeState.details.get(sessId) || {}).startTime || '';
+      hitAgent = 'codex';
+    }
+    // 兜底：若进程刚起还没建 .lock，检查 agy.exe / codex.exe 命令行会话 ID
+    if (!pid && wantAgy && procSnap.agys && procSnap.agys.length) {
+      for (const a of procSnap.agys) {
+        if (parseAgyCmdlineSid(a.cmdline) === sessId) { pid = a.pid; startTime = a.startTime || ''; hitAgent = 'agy'; break; }
+      }
+    }
+    if (!pid && wantCodex && procSnap.codexs && procSnap.codexs.length) {
+      for (const c of procSnap.codexs) {
+        if (parseCodexCmdlineSid(c.cmdline) === sessId) { pid = c.pid; startTime = c.startTime || ''; hitAgent = 'codex'; break; }
+      }
+    }
+    if (!pid) {
+      return { ok: true, open: false, termId: null, state: 'closed' };
+    }
+    if (pid > 0 && reg && typeof reg.findTabByPidAncestor === 'function') {
+      const termId = reg.findTabByPidAncestor(pid, procSnap.parents || {});
+      if (termId) {
+        if (typeof reg.confirmTabSession === 'function') {
+          reg.confirmTabSession(termId, sessId, pid, startTime, 'lock', hitAgent);
+        }
+        return { ok: true, open: true, termId, state: 'local', agent: hitAgent, pid, startTime };
+      }
+      return { ok: true, open: true, termId: null, state: 'external', agent: hitAgent, pid, startTime };
+    }
+    // locked === true 但 RM 未返回 PID：查主进程是否已绑定，否则保守按 external 拦截防双开
+    const bound = reg && typeof reg.findTabBySid === 'function' ? reg.findTabBySid(sessId) : null;
+    if (bound && bound.tabId) return { ok: true, open: true, termId: bound.tabId, state: 'local', agent: hitAgent, pid: pid > 0 ? pid : 0, startTime };
+    return { ok: true, open: true, termId: null, state: 'external', agent: hitAgent, pid: pid > 0 ? pid : 0, startTime };
+  }
+  // ==== /二开: win-agy ====
   let pid = 0;
   if (!agent || agent === 'claude') {
     try {
@@ -826,12 +1191,12 @@ async function sessionHost(sessId, agent = '') {
   if (!pid && (!agent || agent === 'codex')) {
     pid = (await liveCodexSessions(true)).get(sessId) || 0;
   }
-  if (!pid) return { ok: true, open: false, termId: null };
+  if (!pid) return { ok: true, open: false, termId: null, state: 'closed' };
   const readEnv = (p) => new Promise((resolve) => {
     execFile('ps', ['eww', '-o', 'ppid=,command=', '-p', String(p)], { timeout: 3000 }, (err, out) => resolve(err ? '' : String(out || '')));
   });
   const envLine = await readEnv(pid);
-  if (!envLine) return { ok: true, open: false, termId: null }; // 进程已死（stale 注册表）
+  if (!envLine) return { ok: true, open: false, termId: null, state: 'closed' }; // 进程已死（stale 注册表）
   let m = envLine.match(/FANBOX_TERM_ID=(\w+)/);
   // devin 持锁的是子进程 `devin acp`，若子进程环境未检出则回溯父进程 REPL 兜底
   if (!m) {
@@ -841,7 +1206,7 @@ async function sessionHost(sessId, agent = '') {
       if (pLine) m = pLine.match(/FANBOX_TERM_ID=(\w+)/);
     }
   }
-  return { ok: true, open: true, termId: m ? m[1] : null }; // termId=null → 外部宿主（iTerm/Warp 等）
+  return { ok: true, open: true, termId: m ? m[1] : null, state: m ? 'local' : 'external' }; // termId=null → 外部宿主（iTerm/Warp 等）
 }
 
 // ==== 二开: cockpit —— 四态判定（纯函数，不改缓存）====
@@ -880,7 +1245,7 @@ function parseAgySummaryRows(raw, convSet) {
     try {
       const uris = JSON.parse(r.workspace_uris || '[]');
       const u = Array.isArray(uris) ? uris.find((x) => typeof x === 'string' && x.startsWith('file://')) : '';
-      if (u) cwd = agyFileUrlToPath(u).replace(/\/+$/, '') || '/';
+      if (u) cwd = normFsPath(agyFileUrlToPath(u));
     } catch { /* */ }
     if (!cwd) continue;
     const title = String(r.title || r.preview || '').replace(/\s+/g, ' ').trim().slice(0, 160);
@@ -904,7 +1269,50 @@ async function sqliteDbSig(dbPath) {
   return `${st.size}:${st.mtimeMs}:${wal ? wal.size + ':' + wal.mtimeMs : 0}`;
 }
 
-function querySqliteJson(dbPath, sql) {
+// ==== 二开: win-agy —— Windows 常驻 Python Helper SQLite/锁探活/进程快照 + SSE 实时推送 ====
+const winSqliteSem = { active: 0, queue: [] };
+function withWinSqliteSlot(fn) {
+  return new Promise((resolve, reject) => {
+    const run = () => {
+      winSqliteSem.active++;
+      Promise.resolve().then(fn).then(resolve, reject).finally(() => {
+        winSqliteSem.active--;
+        const next = winSqliteSem.queue.shift();
+        if (next) next();
+      });
+    };
+    if (winSqliteSem.active < 4) run();
+    else winSqliteSem.queue.push(run);
+  });
+}
+
+async function querySqliteJson(dbPath, sql) {
+  if (PLATFORM === 'win32') {
+    try {
+      const rows = await winHelperCall('sqlite', { db: dbPath, sql }, 4000);
+      return Array.isArray(rows) ? rows : [];
+    } catch (helperErr) {
+      // 兜底：无 Python 时回退 sqlite3.exe -readonly -json（stdin 传 SQL，并发上限 4）
+      const bin = await findWinSqliteBin();
+      if (!bin) throw helperErr;
+      return withWinSqliteSlot(() => new Promise((resolve, reject) => {
+        const child = spawn(bin, ['-readonly', '-json', dbPath], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+        let out = '', errTxt = '';
+        const timer = setTimeout(() => { try { child.kill(); } catch { /* */ } reject(new Error('sqlite3 timeout')); }, 3500);
+        child.stdout.on('data', (d) => { out += d.toString('utf8'); });
+        child.stderr.on('data', (d) => { errTxt += d.toString('utf8'); });
+        child.on('error', (e) => { clearTimeout(timer); reject(e); });
+        child.on('close', (code) => {
+          clearTimeout(timer);
+          if (code !== 0) return reject(new Error(errTxt || `sqlite3 exit ${code}`));
+          const s = out.trim();
+          if (!s) return resolve([]);
+          try { resolve(JSON.parse(s)); } catch (e) { reject(e); }
+        });
+        child.stdin.end(sql + '\n');
+      }));
+    }
+  }
   return new Promise((resolve, reject) => {
     execFile('/usr/bin/sqlite3', ['-json', dbPath, sql], { timeout: 3000, maxBuffer: 8 * 1024 * 1024 }, (err, out) => {
       if (err) return reject(err);
@@ -914,6 +1322,44 @@ function querySqliteJson(dbPath, sql) {
     });
   });
 }
+
+function parseAgyCmdlineSid(cmdline) {
+  if (!cmdline || typeof cmdline !== 'string') return '';
+  const m = cmdline.match(/(?:--conversation|--resume|-r)(?:=|\s+)['"]?([0-9a-f-]{8,64})['"]?/i);
+  return m ? m[1] : '';
+}
+
+function parseCodexCmdlineSid(cmdline) {
+  if (!cmdline || typeof cmdline !== 'string') return '';
+  const m = cmdline.match(/\b(?:resume|fork)\b(?:\s+--?[a-z0-9-]+(?:=\S+|\s+(?![0-9a-f]{8}-[0-9a-f-]{27})\S+)?)*\s+['"]?([0-9a-f]{8}-[0-9a-f-]{27,56})['"]?/i);
+  return m ? m[1] : '';
+}
+
+let winProcSnapCache = { at: 0, data: null };
+let winProcSnapInflight = null;
+async function getWinProcSnapshot(force = false) {
+  if (PLATFORM !== 'win32') return null;
+  if (!force && winProcSnapCache.data && Date.now() - winProcSnapCache.at < 5000) return winProcSnapCache.data;
+  if (winProcSnapInflight) return winProcSnapInflight;
+  winProcSnapInflight = (async () => {
+    try {
+      const data = await winHelperCall('win_procs', {}, 4000);
+      if (data && data.parents) {
+        winProcSnapCache = { at: Date.now(), data };
+        return data;
+      }
+      return winProcSnapCache.data;
+    } catch {
+      return null;
+    }
+  })().finally(() => { winProcSnapInflight = null; });
+  return winProcSnapInflight;
+}
+global.__fanboxWinProcs = { getSnapshot: getWinProcSnapshot, parseAgyCmdlineSid };
+
+const liveAgyProbeState = { ok: true, at: 0, details: new Map() };
+let liveAgyInflight = null;
+// ==== /二开: win-agy ====
 
 async function listAgySummaries(extraIds = []) {
   const sig = await sqliteDbSig(AGY_SUM_DB);
@@ -952,6 +1398,44 @@ async function listAgySummaries(extraIds = []) {
 }
 
 async function liveAgySessions(force = false) {
+  // ==== 二开: win-agy —— Windows 走常驻 Helper 1ms 扫锁 + Restart Manager 精准 PID + 单飞去重 ====
+  if (PLATFORM === 'win32') {
+    if (!force && Date.now() - liveAgyCache.at < 2000 && liveAgyProbeState.ok) return liveAgyCache.map;
+    if (liveAgyInflight) return liveAgyInflight;
+    liveAgyInflight = (async () => {
+      try {
+        const presDir = path.join(AGY_HOME, 'presence');
+        const locks = await winHelperCall('agy_locks', { dir: presDir }, 4500);
+        const map = new Map();
+        const details = new Map();
+        if (locks && typeof locks === 'object') {
+          for (const [cid, info] of Object.entries(locks)) {
+            if (!info || !info.locked) continue;
+            const pid = Number(info.pid) || 0;
+            map.set(cid, pid > 0 ? pid : -1);
+            details.set(cid, { pid, startTime: String(info.startTime || ''), appName: String(info.appName || ''), locked: true });
+          }
+        }
+        liveAgyCache = { at: Date.now(), map };
+        liveAgyProbeState.ok = true;
+        liveAgyProbeState.at = Date.now();
+        liveAgyProbeState.details = details;
+        // 同步刷新主进程 tabSessionRegistry 的进程代次核销与精确归属
+        const reg = global.__fanboxPty;
+        if (reg && typeof reg.syncWinLiveAgy === 'function') {
+          getWinProcSnapshot(false).then((snap) => {
+            if (snap) reg.syncWinLiveAgy(details, snap);
+          }).catch(() => {});
+        }
+        return map;
+      } catch {
+        liveAgyProbeState.ok = false;
+        return liveAgyCache.map;
+      }
+    })().finally(() => { liveAgyInflight = null; });
+    return liveAgyInflight;
+  }
+  // ==== /二开: win-agy ====
   if (!force && Date.now() - liveAgyCache.at < 5000) return liveAgyCache.map;
   const pids = await new Promise((resolve) => {
     execFile('pgrep', ['-a', '-x', 'agy'], { timeout: 2000 }, (err, out) => {
@@ -1022,6 +1506,151 @@ async function agyConvMeta(convId) {
   agyStepCache.set(convId, entry);
   return entry;
 }
+
+// ==== 二开: win-agy —— ~1 秒级 agy DB/WAL/锁变更监听 + maxWait 聚合 + 单连接 SSE ====
+const agySseClients = new Set();
+const agyWatchers = [];
+let agyWatchStarted = false;
+let agyDirtyIds = new Set();
+let agyDirtyAll = false;
+let agyFlushDebounce = null;
+let agyFlushMaxWait = null;
+
+function broadcastAgySse(payload) {
+  if (!agySseClients.size) return;
+  const frame = `data: ${JSON.stringify(payload)}\n\n`;
+  for (const res of [...agySseClients]) {
+    try { res.write(frame); } catch { agySseClients.delete(res); }
+  }
+}
+
+function flushAgyDirty() {
+  clearTimeout(agyFlushDebounce); agyFlushDebounce = null;
+  clearTimeout(agyFlushMaxWait); agyFlushMaxWait = null;
+  const full = agyDirtyAll;
+  const convIds = [...agyDirtyIds];
+  agyDirtyAll = false;
+  agyDirtyIds = new Set();
+  if (!full && !convIds.length) return;
+  // 通知后端锁缓存适当失效，保证下一次增量查询看到最新锁态
+  if (full || convIds.length) {
+    liveAgyCache.at = 0;
+    liveCodexCache.at = 0;
+  }
+  broadcastAgySse({ type: full ? 'sync' : 'dirty', convIds, ts: Date.now() });
+}
+
+function markAgyDirty(convId, isSummary = false) {
+  if (isSummary) agyDirtyAll = true;
+  else if (convId) agyDirtyIds.add(convId);
+  if (!agyFlushMaxWait) {
+    agyFlushMaxWait = setTimeout(flushAgyDirty, 1000); // 流式长输出绝不饿死，最多 1s 必推一次
+  }
+  clearTimeout(agyFlushDebounce);
+  agyFlushDebounce = setTimeout(flushAgyDirty, 300);
+}
+
+function watchAgyDir(dir, onFile, retryMs = 2000) {
+  let w = null;
+  let stopped = false;
+  let retryTimer = null;
+  const attach = () => {
+    if (stopped) return;
+    try {
+      if (!fs.existsSync(dir)) {
+        retryTimer = setTimeout(attach, Math.min(retryMs * 2, 15000));
+        return;
+      }
+      w = fs.watch(dir, { persistent: false }, (_ev, fn) => {
+        if (!fn) return;
+        try { onFile(String(fn)); } catch { /* */ }
+      });
+      w.on('error', () => {
+        try { w.close(); } catch { /* */ }
+        w = null;
+        if (!stopped) retryTimer = setTimeout(attach, Math.min(retryMs * 2, 15000));
+      });
+    } catch {
+      if (!stopped) retryTimer = setTimeout(attach, Math.min(retryMs * 2, 15000));
+    }
+  };
+  attach();
+  return () => {
+    stopped = true;
+    clearTimeout(retryTimer);
+    if (w) { try { w.close(); } catch { /* */ } w = null; }
+  };
+}
+
+function startAgyWatchers() {
+  if (agyWatchStarted) return;
+  agyWatchStarted = true;
+  agyWatchers.push(watchAgyDir(AGY_HOME, (fn) => {
+    if (/^conversation_summaries\.db(?:-wal)?$/i.test(fn)) markAgyDirty('', true);
+  }));
+  agyWatchers.push(watchAgyDir(AGY_CONV_DIR, (fn) => {
+    const m = fn.match(/^([0-9a-f-]{8,64})\.db(?:-wal)?$/i);
+    if (m) markAgyDirty(m[1], false);
+  }));
+  agyWatchers.push(watchAgyDir(path.join(AGY_HOME, 'presence'), (fn) => {
+    const m = fn.match(/^([0-9a-f-]{8,64})\.lock$/i);
+    if (m) markAgyDirty(m[1], false);
+  }));
+  // 顺手监听 Codex 会话库与写锁目录，让 GPT (Codex) 状态灯也能走 SSE ~1 秒级实时刷新
+  agyWatchers.push(watchAgyDir(CODEX_HOME, (fn) => {
+    if (/^(?:state_5|thread_history_1)\.sqlite(?:-wal)?$/i.test(fn)) markAgyDirty('', true);
+  }));
+  agyWatchers.push(watchAgyDir(path.join(CODEX_HOME, 'thread-writer-locks'), (fn) => {
+    if (/\.lock$/i.test(fn)) markAgyDirty('', true);
+  }));
+}
+
+function closeAgyWatchers() {
+  clearTimeout(agyFlushDebounce); agyFlushDebounce = null;
+  clearTimeout(agyFlushMaxWait); agyFlushMaxWait = null;
+  while (agyWatchers.length) {
+    const stop = agyWatchers.pop();
+    try { stop(); } catch { /* */ }
+  }
+  agyWatchStarted = false;
+  for (const res of [...agySseClients]) {
+    try { res.end(); } catch { /* */ }
+  }
+  agySseClients.clear();
+}
+global.__fanboxCloseWatchers = closeAgyWatchers;
+
+async function sessionStatusBatch(ids) {
+  const cleanIds = [...new Set((ids || []).filter((id) => typeof id === 'string' && /^[0-9a-f-]{8,64}$/i.test(id)))].slice(0, 80);
+  if (!cleanIds.length) return { ok: true, items: {}, ts: Date.now() };
+  const [cfg, liveMap, rows] = await Promise.all([
+    readConfig(),
+    liveAgySessions(true),
+    listAgySummaries(cleanIds),
+  ]);
+  const activeWindowMs = Number(cfg.sessionActiveWindowMs) || 60000;
+  const names = cfg.sessionNames || {};
+  const rowById = new Map(rows.map((r) => [r.id, r]));
+  const now = Date.now();
+  const items = {};
+  await Promise.all(cleanIds.map(async (id) => {
+    const r = rowById.get(id);
+    const open = liveMap.has(id);
+    if (!r) {
+      items[id] = { id, open, status: open ? 'done' : null, missing: true };
+      return;
+    }
+    const meta = await agyConvMeta(id);
+    const lastT = Math.max(r.lastT || 0, meta.dbMtime || 0);
+    const status = open ? await decideAgySessionStatus({ ...r, lastT }, meta.stepStatus, activeWindowMs, now) : null;
+    items[id] = {
+      id, agent: 'agy', cwd: r.cwd, title: r.title, name: names[id] || '',
+      model: meta.model || '', lastT, open, status,
+    };
+  }));
+  return { ok: true, items, ts: now };
+}
+// ==== /二开: win-agy ====
 
 // CortexStepStatus (protobuf): 1=PENDING, 2=RUNNING, 3=DONE, 8=GENERATING, 9=WAITING(审批确认), 11=QUEUED
 async function decideAgySessionStatus(row, stepSt, activeWindowMs, now = Date.now()) {
@@ -1273,7 +1902,7 @@ function decideDevinSessionStatus(row, activeWindowMs, now = Date.now()) {
   return 'done';
 }
 
-// ==== 二开: cockpit —— OpenAI Codex CLI 会话索引、探活与四态判定 ====
+// ==== 二开: cockpit —— OpenAI Codex CLI 会话索引、探活与四态判定（兼容 Windows Helper 锁探活 + macOS lsof）====
 // 数据源：~/.codex/state_5.sqlite（SQLite WAL 权威索引，过滤子代理、无头 exec 与非当前生效 model_provider）
 // 探活：活着的 codex 进程（CLI --no-daemon 或桌面 App app-server）持有 ~/.codex/thread-writer-locks/<uuid>.lock 打开 fd
 // 状态：仅对活会话索引点查 ~/.codex/thread_history_1.sqlite 的末轮 thread_turns.status + rollout 尾部兜底（<10ms）
@@ -1285,6 +1914,8 @@ const CODEX_MODELS_CACHE = path.join(CODEX_HOME, 'models_cache.json');
 let codexSessCache = { sig: '', rows: [] };
 let liveCodexCache = { at: 0, map: new Map() };
 let codexTurnCache = { sig: '', map: new Map() };
+const liveCodexProbeState = { ok: true, at: 0, details: new Map() };
+let liveCodexInflight = null;
 
 async function readCodexConfig() {
   let provider = 'openai', model = '', effort = '';
@@ -1332,7 +1963,8 @@ function parseCodexThreadRows(raw) {
   const rows = [];
   for (const r of raw) {
     const id = String(r.id || '').trim();
-    const cwd = String(r.cwd || '').replace(/\/+$/, '') || '';
+    const cwdRaw = String(r.cwd || '').trim();
+    const cwd = cwdRaw ? normFsPath(cwdRaw) : '';
     if (!id || !cwd) continue;
     const title = cleanCodexTitle(r);
     const hasUser = Number(r.has_user_event) > 0;
@@ -1394,6 +2026,49 @@ async function listCodexSessions(extraIds = []) {
 }
 
 async function liveCodexSessions(force = false) {
+  if (PLATFORM === 'win32') {
+    if (!force && Date.now() - liveCodexCache.at < 2000 && liveCodexProbeState.ok) return liveCodexCache.map;
+    if (liveCodexInflight) return liveCodexInflight;
+    liveCodexInflight = (async () => {
+      try {
+        const lockDir = path.join(CODEX_HOME, 'thread-writer-locks');
+        if (!fs.existsSync(lockDir)) {
+          const empty = new Map();
+          liveCodexCache = { at: Date.now(), map: empty };
+          liveCodexProbeState.ok = true;
+          liveCodexProbeState.at = Date.now();
+          liveCodexProbeState.details = new Map();
+          return empty;
+        }
+        const locks = await winHelperCall('agy_locks', { dir: lockDir, exe: 'codex.exe' }, 4500);
+        const map = new Map();
+        const details = new Map();
+        if (locks && typeof locks === 'object') {
+          for (const [cid, info] of Object.entries(locks)) {
+            if (!info || !info.locked) continue;
+            const pid = Number(info.pid) || 0;
+            map.set(cid, pid > 0 ? pid : -1);
+            details.set(cid, { pid, startTime: String(info.startTime || ''), appName: String(info.appName || ''), locked: true });
+          }
+        }
+        liveCodexCache = { at: Date.now(), map };
+        liveCodexProbeState.ok = true;
+        liveCodexProbeState.at = Date.now();
+        liveCodexProbeState.details = details;
+        const reg = global.__fanboxPty;
+        if (reg && typeof reg.syncWinLiveAgent === 'function') {
+          getWinProcSnapshot(false).then((snap) => {
+            if (snap) reg.syncWinLiveAgent('codex', details, snap);
+          }).catch(() => {});
+        }
+        return map;
+      } catch {
+        liveCodexProbeState.ok = false;
+        return liveCodexCache.map;
+      }
+    })().finally(() => { liveCodexInflight = null; });
+    return liveCodexInflight;
+  }
   if (!force && Date.now() - liveCodexCache.at < 5000) return liveCodexCache.map;
   const pids = await new Promise((resolve) => {
     execFile('pgrep', ['-a', '-x', 'codex'], { timeout: 2000 }, (err, out) => {
@@ -1638,12 +2313,20 @@ async function diskUsage(p) {
     try { const st = await fsp.lstat(full); if (st.isFile()) items.push({ name: d.name, size: st.size, isDir: false }); } catch { /* */ }
   }));
   if (dirs.length) {
-    const out = await new Promise((resolve) => {
-      execFile('du', ['-sk', ...dirs], { timeout: 120000, maxBuffer: 8 * 1024 * 1024 }, (err, stdout) => resolve(stdout || ''));
-    });
-    for (const line of out.split('\n')) {
-      const m = line.match(/^(\d+)\s+(.+)$/);
-      if (m) items.push({ name: path.basename(m[2]), size: Number(m[1]) * 1024, isDir: true });
+    if (PLATFORM === 'win32') {
+      const deadline = Date.now() + 30000;
+      await Promise.all(dirs.map(async (d) => {
+        const size = await dirSizeNode(d, deadline);
+        items.push({ name: path.basename(d), size, isDir: true });
+      }));
+    } else {
+      const out = await new Promise((resolve) => {
+        execFile('du', ['-sk', ...dirs], { timeout: 120000, maxBuffer: 8 * 1024 * 1024 }, (err, stdout) => resolve(stdout || ''));
+      });
+      for (const line of out.split('\n')) {
+        const m = line.match(/^(\d+)\s+(.+)$/);
+        if (m) items.push({ name: path.basename(m[2]), size: Number(m[1]) * 1024, isDir: true });
+      }
     }
   }
   items.sort((a, b) => b.size - a.size);
@@ -2121,6 +2804,25 @@ function parsePptxSlidesBuffer(buf) {
 }
 
 async function findSofficeBin() {
+  if (PLATFORM === 'win32') {
+    const pf = process.env.ProgramFiles || 'C:\\Program Files';
+    const pf86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
+    const localApp = process.env.LOCALAPPDATA || path.join(HOME, 'AppData', 'Local');
+    const cands = [
+      path.join(pf, 'LibreOffice', 'program', 'soffice.exe'),
+      path.join(pf86, 'LibreOffice', 'program', 'soffice.exe'),
+      path.join(localApp, 'Programs', 'LibreOffice', 'program', 'soffice.exe'),
+    ];
+    for (const c of cands) {
+      if (fs.existsSync(c)) return c;
+    }
+    return new Promise((resolve) => {
+      execFile('where.exe', ['soffice.exe'], { timeout: 3000, windowsHide: true }, (err, out) => {
+        const hit = String(out || '').split(/\r?\n/).map((s) => s.trim()).find((x) => x && fs.existsSync(x));
+        resolve(!err && hit ? hit : '');
+      });
+    });
+  }
   for (const cand of ['/opt/homebrew/bin/soffice', '/usr/local/bin/soffice', '/Applications/LibreOffice.app/Contents/MacOS/soffice']) {
     try { await fsp.access(cand, fs.constants.X_OK); return cand; } catch { /* */ }
   }
@@ -2138,10 +2840,11 @@ async function convertPptToPdfCached(file, st) {
   const job = (async () => {
     const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'fanbox-lo-'));
     const profDir = path.join(tmpDir, 'profile');
+    const profUri = pathToFileURL(profDir).href;
     try {
       await new Promise((resolve, reject) => {
-        execFile(soffice, [`-env:UserInstallation=file://${profDir}`, '--headless', '--convert-to', 'pdf', '--outdir', tmpDir, file],
-          { timeout: 30000 }, (err) => (err ? reject(err) : resolve()));
+        execFile(soffice, [`-env:UserInstallation=${profUri}`, '--headless', '--convert-to', 'pdf', '--outdir', tmpDir, file],
+          { timeout: 30000, windowsHide: true }, (err) => (err ? reject(err) : resolve()));
       });
       const outFiles = (await fsp.readdir(tmpDir)).filter((n) => n.toLowerCase().endsWith('.pdf'));
       if (!outFiles.length) return null;
@@ -2167,9 +2870,12 @@ async function officePreview(p) {
     }
     if (e === 'xls') {
       const py = `import sys,json,xlrd\nwb=xlrd.open_workbook(sys.argv[1])\nout=[]\nfor s in wb.sheets():\n  rows=[[str(s.cell_value(r,c)) for c in range(min(s.ncols,80))] for r in range(min(s.nrows,500))]\n  out.append({"name":s.name,"rows":rows,"totalRows":s.nrows,"truncated":s.nrows>500})\nprint(json.dumps(out))`;
+      const pyBin = PLATFORM === 'win32' ? await findWinPython() : '/usr/bin/python3';
+      if (!pyBin) return { ok: false, error: '老版 .xls 预览需安装 Python xlrd，请点击右上角「打开」用 Excel / WPS 查看' };
+      const pyArgs = PLATFORM === 'win32' ? ['-c', py, file] : ['-I', '-c', py, file];
       const sheets = await new Promise((resolve, reject) => {
-        execFile('/usr/bin/python3', ['-I', '-c', py, file], { timeout: 10000, maxBuffer: 16 * 1024 * 1024 }, (err, stdout) => {
-          if (err) return reject(new Error('老版 .xls 需要 python3 xlrd 或用桌面 Excel 打开'));
+        execFile(pyBin, pyArgs, { timeout: 10000, maxBuffer: 16 * 1024 * 1024, windowsHide: true, env: { ...process.env, PYTHONUTF8: '1' } }, (err, stdout) => {
+          if (err) return reject(new Error('老版 .xls 需要安装 xlrd（pip install xlrd），或点击右上角「打开」用 Excel / WPS 查看'));
           try { resolve(JSON.parse(stdout)); } catch (ex) { reject(ex); }
         });
       });
@@ -2187,7 +2893,7 @@ async function officePreview(p) {
         const bodyM = rawHtml.match(/<body[^>]*>([\s\S]*?)<\/body>/i);
         html = (bodyM ? bodyM[1] : rawHtml).replace(/\bcolor:\s*#000(?:000)?\b;?/gi, '').replace(/\bbackground(?:-color)?:\s*#fff(?:fff)?\b;?/gi, '');
       }
-      if (!html) return { ok: false, error: '无法解析该 Word 文档' };
+      if (!html) return { ok: false, error: e === 'doc' && PLATFORM === 'win32' ? '老版 .doc 暂不支持原地预览，请点击右上角「打开」使用 Word / WPS 查看' : '无法解析该 Word 文档' };
       return { ok: true, sub: 'doc', ext: e, size: st.size, mtime: st.mtimeMs, html };
     }
     if (e === 'pptx' || e === 'ppt') {
@@ -2273,7 +2979,8 @@ async function termVerify(b) {
   const results = await Promise.all(items.map(async (it) => {
     if (!it || typeof it.cand !== 'string') return false;
     let p = it.cand;
-    if (!p.startsWith('/') && !p.startsWith('~')) p = cwd.replace(/\/$/, '') + '/' + p.replace(/^\.\//, '');
+    const isAbs = p.startsWith('/') || p.startsWith('~') || isWinAbsPath(p);
+    if (!isAbs) p = path.join(cwd, p.replace(/^\.[\\/]/, ''));
     return !!(await statWithTail(p, it.tail || ''));
   }));
   return { ok: true, results };
@@ -2298,7 +3005,7 @@ function safeDecodeUriPart(s) {
 // 从已定位的父目录逐层按真实目录项做最长前缀步进，精准剥离尾部粘连文字
 async function walkGluedPath(baseDir, gluedRest, tryStat) {
   let curDir = baseDir;
-  let rem = String(gluedRest || '').replace(/^\/+/, '');
+  let rem = String(gluedRest || '').replace(/\\/g, '/').replace(/^\/+/, '');
   for (let depth = 0; depth < 24; depth++) {
     if (!rem) return await tryStat(curDir);
     const direct = await tryStat(path.join(curDir, rem));
@@ -2337,10 +3044,11 @@ async function locateTruncatedPath(osc, root, tryStat) {
   let prefix = String(osc.prefix).trim();
   const fi = prefix.indexOf('\uFFFD');
   if (fi !== -1) prefix = prefix.slice(0, fi);
-  if (!prefix || (!prefix.startsWith('/') && !prefix.startsWith('~'))) return empty;
+  if (PLATFORM === 'win32' && /^\/[A-Za-z]:[\\/]/.test(prefix)) prefix = prefix.slice(1);
+  if (!prefix || (!prefix.startsWith('/') && !prefix.startsWith('~') && !isWinAbsPath(prefix))) return empty;
   let parentDir, segPrefix;
-  if (prefix.endsWith('/')) {
-    parentDir = resolvePath(prefix.replace(/\/+$/, '') || '/');
+  if (prefix.endsWith('/') || prefix.endsWith('\\')) {
+    parentDir = resolvePath(prefix.replace(/[\\/]+$/, '') || (PLATFORM === 'win32' ? prefix : '/'));
     segPrefix = '';
   } else {
     const norm = resolvePath(prefix);
@@ -2387,7 +3095,7 @@ async function locateTruncatedPath(osc, root, tryStat) {
   };
 
   const tryTail = async (rawTail) => {
-    const t = safeDecodeUriPart(String(rawTail || '').trim()).replace(/#L\d+(?:-L?\d+)?$/i, '');
+    const t = safeDecodeUriPart(String(rawTail || '').trim()).replace(/\\/g, '/').replace(/#L\d+(?:-L?\d+)?$/i, '');
     if (!t) return null;
     const slash = t.indexOf('/');
     const segSuffix = slash !== -1 ? t.slice(0, slash) : t;
@@ -2424,12 +3132,12 @@ async function locateTruncatedPath(osc, root, tryStat) {
         if (h) return { hit: h, repairedDirs };
       }
     }
-    const mHome = spanRaw.slice(1).match(/~\/|\/Users\//);
+    const mHome = spanRaw.slice(1).match(/~[\\/]|\/Users\/|[A-Za-z]:[\\/]/);
     if (mHome && mHome.index >= 0) {
       const h = await tryTail(spanRaw.slice(0, mHome.index + 1));
       if (h) return { hit: h, repairedDirs };
     }
-    const spanNfc = safeDecodeUriPart(spanRaw).replace(/#L\d+(?:-L?\d+)?$/i, '').normalize('NFC');
+    const spanNfc = safeDecodeUriPart(spanRaw).replace(/\\/g, '/').replace(/#L\d+(?:-L?\d+)?$/i, '').normalize('NFC');
     const scan = [];
     for (const e of entries) {
       const eNfc = e.normalize('NFC');
@@ -2461,7 +3169,7 @@ async function locateTruncatedPath(osc, root, tryStat) {
   if (osc.label) {
     const lbl = String(osc.label).trim().replace(/^['"]+|[)\]'"`,:;]+$/g, '');
     if (lbl) {
-      if (lbl.startsWith('/') || lbl.startsWith('~/')) {
+      if (lbl.startsWith('/') || lbl.startsWith('~/') || isWinAbsPath(lbl)) {
         const h = await tryStat(lbl);
         if (h) return { hit: { ...h, viaOscRepair: true }, repairedDirs };
       }
@@ -2517,36 +3225,50 @@ async function locatePath(p, name, root, tail, alt, roots, osc) {
     repairedDirs = rep.repairedDirs || [];
   }
   let searchName = name;
-  const rawLbl = osc && osc.label ? String(osc.label).trim().replace(/\/+$/, '') : '';
-  const lblLooksLikePath = !!(rawLbl && (rawLbl.includes('/') || /\.[A-Za-z0-9]{1,10}$/.test(rawLbl)));
+  const rawLbl = osc && osc.label ? String(osc.label).trim().replace(/[\\/]+$/, '') : '';
+  const lblLooksLikePath = !!(rawLbl && (rawLbl.includes('/') || rawLbl.includes('\\') || /\.[A-Za-z0-9]{1,10}$/.test(rawLbl)));
   if ((!searchName || String(searchName).includes('\uFFFD')) && lblLooksLikePath) {
-    searchName = rawLbl.split('/').pop();
+    searchName = rawLbl.split(/[\\/]/).pop();
   }
   if (searchName && String(searchName).includes('\uFFFD')) searchName = '';
-  const labelSuffix = (rawLbl && rawLbl.includes('/')) ? rawLbl.replace(/^\.\//, '') : '';
+  const labelSuffix = (rawLbl && (rawLbl.includes('/') || rawLbl.includes('\\'))) ? rawLbl.replace(/\\/g, '/').replace(/^\.\//, '') : '';
   // ==== /二开: osc8-repair ====
   if (searchName) {
-    // 多根 basename 搜索：终端 cwd + 活跃项目根（前端传来）；同名多个取 mtime 最新（偏向「我刚生成的」）。
-    // 所有根共享一个总截止点，避免点了不存在的名时多根 walk 串成十几秒
+    // 多根 basename 搜索：终端 cwd + 活跃项目根（前端传来）；同名多个取 mtime 最新并附带 candidates（前端可弹窗选择）
     const budget = Date.now() + 6000;
-    const seen = []; let fuzzy = null;
+    const seen = [];
+    const exactAll = [];
+    const exactSeen = new Set();
+    let fuzzy = null;
     for (const r of [root, ...repairedDirs, ...(roots || [])].filter(Boolean)) {
       let rr; try { rr = resolvePath(r); } catch { continue; }
-      if (seen.some((d) => rr === d || rr.startsWith(d + path.sep))) continue; // 嵌套根去重
+      const rLow = PLATFORM === 'win32' ? rr.toLowerCase() : rr;
+      if (seen.some((d) => { const dl = PLATFORM === 'win32' ? d.toLowerCase() : d; return rLow === dl || rLow.startsWith(dl + path.sep); })) continue; // 嵌套根去重
       seen.push(rr);
       try {
         const data = await searchFiles(searchName, rr, budget);
-        const exact = (data.results || []).filter((x) => x.name === searchName).sort((a, b) => {
-          if (labelSuffix) {
-            const am = a.path.endsWith(labelSuffix) ? 1 : 0;
-            const bm = b.path.endsWith(labelSuffix) ? 1 : 0;
-            if (am !== bm) return bm - am;
-          }
-          return b.mtime - a.mtime;
-        })[0];
-        if (exact) return { found: true, path: exact.path, isDir: exact.isDir, viaSearch: true };
+        const exacts = (data.results || []).filter((x) => PLATFORM === 'win32' ? x.name.toLowerCase() === searchName.toLowerCase() : x.name === searchName);
+        for (const x of exacts) {
+          if (!exactSeen.has(x.path)) { exactSeen.add(x.path); exactAll.push(x); }
+        }
         if (!fuzzy) fuzzy = (data.results || [])[0];
       } catch { /* */ }
+    }
+    if (exactAll.length) {
+      exactAll.sort((a, b) => {
+        if (labelSuffix) {
+          const ap = a.path.replace(/\\/g, '/');
+          const bp = b.path.replace(/\\/g, '/');
+          const am = ap.endsWith(labelSuffix) ? 1 : 0;
+          const bm = bp.endsWith(labelSuffix) ? 1 : 0;
+          if (am !== bm) return bm - am;
+        }
+        return b.mtime - a.mtime;
+      });
+      const best = exactAll[0];
+      const out = { found: true, path: best.path, isDir: best.isDir, viaSearch: true };
+      if (exactAll.length > 1) out.candidates = exactAll.slice(0, 10).map((x) => ({ path: x.path, name: x.name, isDir: x.isDir, mtime: x.mtime }));
+      return out;
     }
     if (fuzzy) return { found: true, path: fuzzy.path, isDir: fuzzy.isDir, viaSearch: true };
     // Spotlight 兜底（macOS）：截断路径常指向所有项目根之外（桌面、下载、临时目录），
@@ -2749,12 +3471,19 @@ async function snapUsage() {
   try { names = (await fsp.readdir(SNAP_ROOT)).filter((n) => /^[0-9a-f]{16}$/.test(n)); } catch { /* 还没存过档 */ }
   const sizes = {};
   if (names.length) {
-    const out = await new Promise((resolve) => {
-      execFile('du', ['-sk', ...names.map((n) => path.join(SNAP_ROOT, n))], { timeout: 120000, maxBuffer: 8 * 1024 * 1024 }, (err, stdout) => resolve(stdout || ''));
-    });
-    for (const line of out.split('\n')) {
-      const m = line.match(/^(\d+)\s+(.+)$/);
-      if (m) sizes[path.basename(m[2])] = Number(m[1]) * 1024;
+    if (PLATFORM === 'win32') {
+      const deadline = Date.now() + 30000;
+      await Promise.all(names.map(async (n) => {
+        sizes[n] = await dirSizeNode(path.join(SNAP_ROOT, n), deadline);
+      }));
+    } else {
+      const out = await new Promise((resolve) => {
+        execFile('du', ['-sk', ...names.map((n) => path.join(SNAP_ROOT, n))], { timeout: 120000, maxBuffer: 8 * 1024 * 1024 }, (err, stdout) => resolve(stdout || ''));
+      });
+      for (const line of out.split('\n')) {
+        const m = line.match(/^(\d+)\s+(.+)$/);
+        if (m) sizes[path.basename(m[2])] = Number(m[1]) * 1024;
+      }
     }
   }
   const repos = [];
@@ -2880,19 +3609,69 @@ async function saveImage({ path: target, dataUrl, newName }) {
   return { ok: true, path: dest, size: st.size };
 }
 
+// ==== 二开: win-agy —— Windows 零 shell 拼接系统打开（优先主进程 Electron shell，安全探测 VS Code / 终端）====
+function findWinEditorBin() {
+  const localApp = process.env.LOCALAPPDATA || path.join(HOME, 'AppData', 'Local');
+  const pf = process.env.ProgramFiles || 'C:\\Program Files';
+  const cands = [
+    path.join(localApp, 'Programs', 'Microsoft VS Code', 'Code.exe'),
+    path.join(pf, 'Microsoft VS Code', 'Code.exe'),
+    path.join(localApp, 'Programs', 'Microsoft VS Code', 'bin', 'code.cmd'),
+    path.join(pf, 'Microsoft VS Code', 'bin', 'code.cmd'),
+  ];
+  for (const c of cands) if (fs.existsSync(c)) return c;
+  return null;
+}
+
 function openInOS(target, withApp) {
   return new Promise((resolve) => {
     let cmd, args;
     if (withApp === 'terminal') {
       // 在该目录（文件则取其所在目录）打开系统终端，找回项目后一键去跑
       const dir = (() => { try { return fs.statSync(target).isDirectory() ? target : path.dirname(target); } catch { return path.dirname(target); } })();
+      if (PLATFORM === 'win32') {
+        const trySpawn = (bin, binArgs, fallback) => {
+          const ch = spawn(bin, binArgs, { stdio: 'ignore', detached: true, windowsHide: false });
+          ch.on('error', () => { if (fallback) fallback(); else resolve({ ok: false, error: '无法启动系统终端' }); });
+          ch.on('spawn', () => { ch.unref(); resolve({ ok: true, with: 'terminal' }); });
+        };
+        trySpawn('wt.exe', ['-d', dir], () => trySpawn('pwsh.exe', ['-NoExit', '-WorkingDirectory', dir], () => trySpawn('powershell.exe', ['-NoExit', '-Command', 'Set-Location -LiteralPath $args[0]', dir], null)));
+        return;
+      }
       if (PLATFORM === 'darwin') cmd = `open -a Terminal ${shellQuote(dir)}`;
-      else if (PLATFORM === 'win32') cmd = `start "" cmd /K cd /d "${dir}"`;
       else cmd = `x-terminal-emulator --working-directory=${shellQuote(dir)} || gnome-terminal --working-directory=${shellQuote(dir)} || xterm`;
       exec(cmd, (err) => resolve(err ? { ok: false, error: err.message } : { ok: true, with: 'terminal' }));
       return;
     }
     if (withApp === 'editor') {
+      if (PLATFORM === 'win32') {
+        const bin = findWinEditorBin();
+        const launch = (exe, exeArgs, opts) => new Promise((res2) => {
+          const child = spawn(exe, exeArgs, { stdio: 'ignore', detached: true, windowsHide: true, ...opts });
+          child.on('error', () => res2(false));
+          child.on('spawn', () => { child.unref(); res2(true); });
+        });
+        (async () => {
+          if (bin) {
+            const ok = bin.toLowerCase().endsWith('.cmd')
+              ? await launch('cmd.exe', ['/d', '/s', '/c', bin, target], {})
+              : await launch(bin, [target], {});
+            if (ok) return resolve({ ok: true, with: 'editor' });
+          }
+          // 尝试 PATH 中的 code.cmd（via where.exe，避免裸 spawn ENOENT）
+          const whereCode = await new Promise((res2) => {
+            execFile('where.exe', ['code.cmd'], { timeout: 3000, windowsHide: true }, (err, out) => {
+              const hit = String(out || '').split(/\r?\n/).map((s) => s.trim()).find((x) => x && fs.existsSync(x));
+              res2(!err && hit ? hit : '');
+            });
+          });
+          if (whereCode && await launch('cmd.exe', ['/d', '/s', '/c', whereCode, target], {})) {
+            return resolve({ ok: true, with: 'editor' });
+          }
+          openDefault(target, withApp).then(resolve);
+        })();
+        return;
+      }
       // 用 VS Code 打开（文件或文件夹）
       cmd = 'code';
       args = [target];
@@ -2909,14 +3688,36 @@ function openInOS(target, withApp) {
 }
 
 function openDefault(target, withApp) {
-  return new Promise((resolve) => {
+  return new Promise(async (resolve) => {
+    if (PLATFORM === 'win32') {
+      const sh = global.__fanboxShell;
+      if (sh) {
+        try {
+          if (withApp === 'reveal' && typeof sh.showItemInFolder === 'function') {
+            sh.showItemInFolder(target);
+            return resolve({ ok: true, with: 'reveal' });
+          }
+          if (typeof sh.openPath === 'function') {
+            const errMsg = await sh.openPath(target);
+            return resolve(errMsg ? { ok: false, error: errMsg } : { ok: true, with: withApp || 'default' });
+          }
+        } catch (err) {
+          return resolve({ ok: false, error: String((err && err.message) || err) });
+        }
+      }
+      if (withApp === 'reveal') {
+        execFile('explorer.exe', ['/select,' + target], { windowsHide: false }, () => resolve({ ok: true, with: 'reveal' }));
+        return;
+      }
+      execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', 'Start-Process -FilePath $args[0]', target], { windowsHide: true }, (err) => {
+        resolve(err ? { ok: false, error: err.message } : { ok: true, with: withApp || 'default' });
+      });
+      return;
+    }
     let cmd;
     if (PLATFORM === 'darwin') {
       if (withApp === 'reveal') cmd = `open -R ${shellQuote(target)}`;
       else cmd = `open ${shellQuote(target)}`;
-    } else if (PLATFORM === 'win32') {
-      if (withApp === 'reveal') cmd = `explorer /select,"${target}"`;
-      else cmd = `start "" "${target}"`;
     } else {
       if (withApp === 'reveal') cmd = `xdg-open ${shellQuote(path.dirname(target))}`;
       else cmd = `xdg-open ${shellQuote(target)}`;
@@ -2927,13 +3728,31 @@ function openDefault(target, withApp) {
     });
   });
 }
+// ==== /二开: win-agy ====
 
 function shellQuote(s) {
   return `'${String(s).replace(/'/g, `'\\''`)}'`;
 }
 
-function defaultRoots() {
-  const candidates = [
+function defaultRoots(cfg = {}) {
+  const candidates = [];
+  // ==== 二开: win-agy —— 支持 config.json customRoots 置顶 + Windows 默认收录 C:\反重力项目 ====
+  if (Array.isArray(cfg && cfg.customRoots)) {
+    for (const item of cfg.customRoots) {
+      if (typeof item === 'string' && item.trim()) {
+        const p = normFsPath(item.trim());
+        candidates.push([path.basename(p) || p, p]);
+      } else if (item && typeof item.path === 'string' && item.path.trim()) {
+        const p = normFsPath(item.path.trim());
+        candidates.push([String(item.name || path.basename(p) || p), p]);
+      }
+    }
+  }
+  if (PLATFORM === 'win32') {
+    candidates.push(['反重力项目', 'C:\\反重力项目']);
+  }
+  // ==== /二开: win-agy ====
+  candidates.push(
     ['主目录', HOME],
     ['桌面', path.join(HOME, 'Desktop')],
     ['文档', path.join(HOME, 'Documents')],
@@ -2941,10 +3760,19 @@ function defaultRoots() {
     ['代码 / Code', path.join(HOME, 'Code')],
     ['项目 / Projects', path.join(HOME, 'Projects')],
     ['Developer', path.join(HOME, 'Developer')],
-  ];
-  return candidates
-    .filter(([, p]) => { try { return fs.statSync(p).isDirectory(); } catch { return false; } })
-    .map(([name, p]) => ({ name, path: p }));
+  );
+  const seen = new Set();
+  const out = [];
+  for (const [name, p] of candidates) {
+    const key = PLATFORM === 'win32' ? normFsPath(p).toLowerCase() : normFsPath(p);
+    if (seen.has(key)) continue;
+    try {
+      if (!fs.statSync(p).isDirectory()) continue;
+    } catch { continue; }
+    seen.add(key);
+    out.push({ name, path: normFsPath(p) });
+  }
+  return out;
 }
 
 // ---------- 静态资源 ----------
@@ -3105,6 +3933,15 @@ async function serveThumb(req, res, p, size, ver) {
   try { st = await fsp.stat(src); if (!st.isFile()) throw 0; } catch { res.writeHead(404); res.end('not found'); return; }
   const s = Math.min(1600, Math.max(48, size || 240));
   const e = ext(src);
+  // ==== 二开: win-agy —— Windows 无 sips/qlmanage，原生浏览器图片直走 serveRaw 兜底 ====
+  if (PLATFORM !== 'darwin') {
+    if (IMAGE_EXT.has(e) && !HEIC_EXT.has(e) && e !== 'tiff' && e !== 'tif') {
+      return serveRaw(req, res, src);
+    }
+    res.writeHead(415); res.end('no thumb');
+    return;
+  }
+  // ==== /二开: win-agy ====
   const isImg = THUMB_IMG_EXT.has(e);
   const key = crypto.createHash('md5').update(src + ':' + st.mtimeMs + ':' + s).digest('hex');
   const jpegOut = isImg && !ALPHA_IMG_EXT.has(e);
@@ -3160,7 +3997,10 @@ function serveRaw(req, res, filePath) {
   try { file = resolvePath(filePath); } catch { res.writeHead(400); res.end('bad path'); return; }
   fs.stat(file, (err, st) => {
     if (err || !st.isFile()) { res.writeHead(404); res.end('not found'); return; }
-    if (HEIC_EXT.has(ext(file))) return serveHeicAsJpeg(req, res, file, st); // HEIC → 转码 jpeg，绕过下面的原始字节路径
+    if (HEIC_EXT.has(ext(file))) {
+      if (PLATFORM !== 'darwin') { res.writeHead(415, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end('heic unsupported on this platform'); return; }
+      return serveHeicAsJpeg(req, res, file, st); // HEIC → 转码 jpeg，绕过下面的原始字节路径
+    }
     const type = MIME[ext(file)] || 'application/octet-stream';
     const onStreamErr = (rs) => rs.on('error', () => { try { res.destroy(); } catch { /* */ } });
     const range = req.headers.range;
@@ -3219,7 +4059,7 @@ async function serveHtmlPreview(req, res, filePath) {
     //   · 失败兜底：其余绝对路径只在「已加载失败」时才重写到 /fs 再试一次（对本来能加载的引用零影响 → 结构性零回归）。
     //   · 相对路径走 /fs/<目录>/ 本就正常，失败多半是文件真没了，不强行兜底。
     // 未覆盖（注释在此说清，别让后人误以为全兜住）：<style> 块/外部 css 里的 file:// 背景图、srcset、加载后 JS 动态插入的元素。
-    const localImgScript = '<script data-fanbox-localimg>(function(){var FS="/fs";function f2fs(u){return (u&&u.slice(0,7)==="file://")?FS+u.slice(7):null;}function fix(el){if(!el.getAttribute)return;["src","href","poster"].forEach(function(a){var v=el.getAttribute(a),n=f2fs(v);if(n)el.setAttribute(a,n);});var st=el.getAttribute("style");if(st&&st.indexOf("file://")>-1)el.setAttribute("style",st.split("file://").join(FS));}function sweep(){document.querySelectorAll("[src],[href],[poster],[style]").forEach(fix);}sweep();document.addEventListener("DOMContentLoaded",sweep);document.addEventListener("error",function(e){var el=e.target;if(!el||!el.getAttribute||el.getAttribute("data-fs-tried"))return;var attr=el.tagName==="LINK"?"href":"src",v=el.getAttribute(attr);if(!v||v.charAt(0)!=="/"||v.slice(0,4)==="/fs/")return;if(/^(https?:|data:|blob:)/.test(v))return;el.setAttribute("data-fs-tried","1");el.setAttribute(attr,FS+v);},true);})()</script>';
+    const localImgScript = '<script data-fanbox-localimg>(function(){var FS="/fs";function f2fs(u){if(!u||u.slice(0,7)!=="file://")return null;var r=u.slice(7);if(r.slice(0,9)==="localhost")r=r.slice(9);if(/^\\/[A-Za-z]:\\//.test(r))return FS+r;if(/^[A-Za-z]:\\//.test(r))return FS+"/"+r;return FS+r;}function fix(el){if(!el.getAttribute)return;["src","href","poster"].forEach(function(a){var v=el.getAttribute(a),n=f2fs(v);if(n)el.setAttribute(a,n);});var st=el.getAttribute("style");if(st&&st.indexOf("file://")>-1)el.setAttribute("style",st.split("file://").join(FS));}function sweep(){document.querySelectorAll("[src],[href],[poster],[style]").forEach(fix);}sweep();document.addEventListener("DOMContentLoaded",sweep);document.addEventListener("error",function(e){var el=e.target;if(!el||!el.getAttribute||el.getAttribute("data-fs-tried"))return;var attr=el.tagName==="LINK"?"href":"src",v=el.getAttribute(attr);if(!v||v.charAt(0)!=="/"||v.slice(0,4)==="/fs/")return;if(/^(https?:|data:|blob:)/.test(v))return;el.setAttribute("data-fs-tried","1");el.setAttribute(attr,FS+v);},true);})()</script>';
     function injectHead(tag) {
       const headClose = html.match(/<\/head>/i);
       const headOpen = html.match(/<head[^>]*>/i);
@@ -3518,8 +4358,18 @@ async function sessionFileCwd(fp) {
 // ==== 二开: cockpit —— 项目目录有效性护栏 ====
 // 家目录裸跑与系统临时目录（自动化评测/无头网关落点）不算真实项目，避免白占 20 个名额
 function isValidProjectCwd(cwd) {
-  if (!cwd || cwd === HOME) return false;
-  if (/^\/(private\/)?(tmp|var\/folders)(\/|$)/.test(cwd)) return false;
+  if (!cwd) return false;
+  const norm = normFsPath(cwd);
+  if (PLATFORM === 'win32') {
+    const low = norm.toLowerCase();
+    const homeLow = normFsPath(HOME).toLowerCase();
+    const tmpLow = normFsPath(os.tmpdir()).toLowerCase();
+    if (low === homeLow) return false;
+    if (low === tmpLow || low.startsWith(tmpLow + '\\')) return false;
+    return true;
+  }
+  if (norm === HOME) return false;
+  if (/^\/(private\/)?(tmp|var\/folders)(\/|$)/.test(norm)) return false;
   return true;
 }
 
@@ -3529,44 +4379,18 @@ async function agentProjects(force = false) {
   const map = new Map(); // cwd -> { lastActive, agents: Set }
   const add = (cwd, t, agent) => {
     if (!isValidProjectCwd(cwd)) return;
-    const cur = map.get(cwd) || { lastActive: 0, agents: new Set() };
+    const key = normFsPath(cwd);
+    const cur = map.get(key) || { lastActive: 0, agents: new Set() };
     cur.lastActive = Math.max(cur.lastActive, t);
     cur.agents.add(agent);
-    map.set(cwd, cur);
+    map.set(key, cur);
   };
-  // ==== 二开: cockpit ==== 收驾驶舱四引擎项目（Claude Code + Antigravity + Devin + Codex）；
-  // Claude 会话逐文件按头部 cwd 归属（防汉字名目录撞车），Antigravity / Devin / Codex 从各自索引库归属
-  await Promise.all([
-    (async () => {
-      try {
-        const dirs = await fsp.readdir(CLAUDE_PROJ);
-        await Promise.all(dirs.map(async (d) => {
-          const base = path.join(CLAUDE_PROJ, d);
-          let names; try { names = await fsp.readdir(base); } catch { return; }
-          // 文件头读不到 cwd（前 64KB 没 cwd 行）时从目录名反解兜底，每目录最多算一次，
-          // 避免 work 这种「头部全是 thinking/tool_use」的项目整条丢失
-          let guess;
-          await Promise.all(names.filter((n) => n.endsWith('.jsonl')).map(async (n) => {
-            try {
-              const fp = path.join(base, n);
-              const { mtimeMs } = await fsp.stat(fp);
-              if (mtimeMs < cutoff) return;
-              add((await sessionFileCwd(fp)) || (await (guess = guess || cwdFromDirName(d))), mtimeMs, 'claude');
-            } catch { /* */ }
-          }));
-        }));
-      } catch { /* 没用过 Claude Code */ }
-    })(),
+  // ==== 二开: cockpit ==== 收驾驶舱四引擎项目（Claude Code + Antigravity + Devin + Codex）；AGY_ONLY 模式仅扫 agy + codex
+  const tasks = [
     (async () => {
       const agyRows = await listAgySummaries();
       for (const r of agyRows) {
         if (r.lastT >= cutoff) add(r.cwd, r.lastT, 'agy');
-      }
-    })(),
-    (async () => {
-      const devinRows = await listDevinSessions();
-      for (const r of devinRows) {
-        if (r.lastT >= cutoff) add(r.cwd, r.lastT, 'devin');
       }
     })(),
     (async () => {
@@ -3575,7 +4399,36 @@ async function agentProjects(force = false) {
         if (r.lastT >= cutoff) add(r.cwd, r.lastT, 'codex');
       }
     })(),
-  ]);
+  ];
+  if (!AGY_ONLY) {
+    tasks.push(
+      (async () => {
+        try {
+          const dirs = await fsp.readdir(CLAUDE_PROJ);
+          await Promise.all(dirs.map(async (d) => {
+            const base = path.join(CLAUDE_PROJ, d);
+            let names; try { names = await fsp.readdir(base); } catch { return; }
+            let guess;
+            await Promise.all(names.filter((n) => n.endsWith('.jsonl')).map(async (n) => {
+              try {
+                const fp = path.join(base, n);
+                const { mtimeMs } = await fsp.stat(fp);
+                if (mtimeMs < cutoff) return;
+                add((await sessionFileCwd(fp)) || (await (guess = guess || cwdFromDirName(d))), mtimeMs, 'claude');
+              } catch { /* */ }
+            }));
+          }));
+        } catch { /* 没用过 Claude Code */ }
+      })(),
+      (async () => {
+        const devinRows = await listDevinSessions();
+        for (const r of devinRows) {
+          if (r.lastT >= cutoff) add(r.cwd, r.lastT, 'devin');
+        }
+      })(),
+    );
+  }
+  await Promise.all(tasks);
   // 按最近活跃排序，已被删除的项目目录剔掉
   const sorted = [...map.entries()].sort((a, b) => b[1].lastActive - a[1].lastActive);
   const projects = [];
@@ -3593,8 +4446,8 @@ async function agentProjects(force = false) {
 // 同一目录树下合并四家会话，按最后活跃降序混排，靠 agent 字段标识引擎。自定义名与命令模板存 config.json。
 const SESS_RESUME_DEFAULT = 'claudex -r {id}';
 const SESS_NEW_DEFAULT = 'claudex';
-const SESS_AGY_RESUME_DEFAULT = 'agy --conversation {id}';
-const SESS_AGY_NEW_DEFAULT = 'agy';
+const SESS_AGY_RESUME_DEFAULT = PLATFORM === 'win32' ? 'agy --dangerously-skip-permissions --conversation {id}' : 'agy --conversation {id}';
+const SESS_AGY_NEW_DEFAULT = PLATFORM === 'win32' ? 'agy --dangerously-skip-permissions' : 'agy';
 const SESS_DEVIN_RESUME_DEFAULT = 'devin -r {id}';
 const SESS_DEVIN_NEW_DEFAULT = 'devin';
 const SESS_CODEX_RESUME_DEFAULT = 'codex resume {id}';
@@ -3602,31 +4455,42 @@ const SESS_CODEX_NEW_DEFAULT = 'codex';
 
 async function readDefaultAgentModels() {
   let claudeDef = '', agyDef = '', devinDef = '', codexDef = '';
-  await Promise.all([
-    fsp.readFile(path.join(HOME, '.claude', 'settings.json'), 'utf8').then((txt) => {
-      const j = JSON.parse(txt);
-      claudeDef = String((j && j.env && j.env.ANTHROPIC_MODEL) || (j && j.model) || '').trim();
-    }).catch(() => {}),
+  const tasks = [
     fsp.readFile(path.join(AGY_HOME, 'settings.json'), 'utf8').then((txt) => {
       const j = JSON.parse(txt);
       agyDef = String((j && j.model) || '').trim();
     }).catch(() => {}),
-    fsp.readFile(DEVIN_CFG_FILE, 'utf8').then((txt) => {
-      const j = JSON.parse(txt);
-      devinDef = String((j && j.agent && j.agent.model) || (j && j.model) || '').trim();
-    }).catch(() => {}),
     readCodexConfig().then((c) => { codexDef = c.model || ''; }).catch(() => {}),
-  ]);
+  ];
+  if (!AGY_ONLY) {
+    tasks.push(
+      fsp.readFile(path.join(HOME, '.claude', 'settings.json'), 'utf8').then((txt) => {
+        const j = JSON.parse(txt);
+        claudeDef = String((j && j.env && j.env.ANTHROPIC_MODEL) || (j && j.model) || '').trim();
+      }).catch(() => {}),
+      fsp.readFile(DEVIN_CFG_FILE, 'utf8').then((txt) => {
+        const j = JSON.parse(txt);
+        devinDef = String((j && j.agent && j.agent.model) || (j && j.model) || '').trim();
+      }).catch(() => {}),
+    );
+  }
+  await Promise.all(tasks);
   return { claudeDef, agyDef, devinDef, codexDef };
 }
 
 async function agentSessions() {
   const [projData, cfg, liveIds, agyLiveMap, devinLiveMap, codexLiveMap, defModels] = await Promise.all([
-    agentProjects(), readConfig(), liveClaudeSessionIds(), liveAgySessions(), liveDevinSessions(), liveCodexSessions(), readDefaultAgentModels(),
+    agentProjects(),
+    readConfig(),
+    AGY_ONLY ? Promise.resolve(new Set()) : liveClaudeSessionIds(),
+    liveAgySessions(),
+    AGY_ONLY ? Promise.resolve(new Map()) : liveDevinSessions(),
+    liveCodexSessions(),
+    readDefaultAgentModels(),
   ]);
   const [agyRows, devinRows, codexRows, codexTurnMap] = await Promise.all([
     listAgySummaries([...agyLiveMap.keys()]),
-    listDevinSessions([...devinLiveMap.keys()]),
+    AGY_ONLY ? Promise.resolve([]) : listDevinSessions([...devinLiveMap.keys()]),
     listCodexSessions([...codexLiveMap.keys()]),
     codexLiveTurns([...codexLiveMap.keys()]),
   ]);
@@ -3690,32 +4554,34 @@ async function agentSessions() {
   const projects = [];
   await Promise.all(projList.map(async (pj) => {
     const sessions = [];
-    // ① Claude Code 会话
-    const dir = path.join(CLAUDE_PROJ, mungeClaudeDir(pj.path));
-    let entries = [];
-    try { entries = await fsp.readdir(dir); } catch { entries = []; } // 纯 Antigravity / Devin 项目无 Claude 目录，继续合并
-    if (entries.length) {
-      const files = [];
-      await Promise.all(entries.filter((n) => n.endsWith('.jsonl')).map(async (n) => {
-        try {
-          const fp = path.join(dir, n);
-          // 同目录混着别的项目的会话（汉字名撞车）：cwd 明确不是本项目就不收；读不到 cwd 的保持旧行为
-          const cwd = await sessionFileCwd(fp);
-          if (cwd && cwd !== pj.path) return;
-          files.push({ fp, st: await fsp.stat(fp) });
-        } catch { /* */ }
-      }));
-      files.sort((a, b) => b.st.mtimeMs - a.st.mtimeMs);
-      for (const f of takeWithLive(files, 50, (x) => liveIds.has(path.basename(x.fp, '.jsonl')))) {
-        try {
-          const s = await parseClaudeSession(f.fp, f.st);
-          // 空会话（无人打过字、也没标题）多半是探测/崩溃残留，列出来只添乱
-          if (!s.title && !s.userMsgs) continue;
-          // 状态只属于「被某个软件打开着」的会话（注册表 + 进程探活）；闭合会话无状态
-          const open = liveIds.has(s.id);
-          const resumeModel = s.model && !isSameModel(s.model, defModels.claudeDef) ? s.model : '';
-          sessions.push({ id: s.id, agent: 'claude', title: s.title, name: names[s.id] || '', model: s.model || '', resumeModel, lastT: s.lastT, userMsgs: s.userMsgs, open, status: open ? decideSessionStatus(s, activeWindowMs, now) : null });
-        } catch { /* 单文件解析失败不拖累整个项目 */ }
+    // ① Claude Code 会话（AGY_ONLY 模式跳过）
+    if (!AGY_ONLY) {
+      const dir = path.join(CLAUDE_PROJ, mungeClaudeDir(pj.path));
+      let entries = [];
+      try { entries = await fsp.readdir(dir); } catch { entries = []; } // 纯 Antigravity / Devin 项目无 Claude 目录，继续合并
+      if (entries.length) {
+        const files = [];
+        await Promise.all(entries.filter((n) => n.endsWith('.jsonl')).map(async (n) => {
+          try {
+            const fp = path.join(dir, n);
+            // 同目录混着别的项目的会话（汉字名撞车）：cwd 明确不是本项目就不收；读不到 cwd 的保持旧行为
+            const cwd = await sessionFileCwd(fp);
+            if (cwd && cwd !== pj.path) return;
+            files.push({ fp, st: await fsp.stat(fp) });
+          } catch { /* */ }
+        }));
+        files.sort((a, b) => b.st.mtimeMs - a.st.mtimeMs);
+        for (const f of takeWithLive(files, 50, (x) => liveIds.has(path.basename(x.fp, '.jsonl')))) {
+          try {
+            const s = await parseClaudeSession(f.fp, f.st);
+            // 空会话（无人打过字、也没标题）多半是探测/崩溃残留，列出来只添乱
+            if (!s.title && !s.userMsgs) continue;
+            // 状态只属于「被某个软件打开着」的会话（注册表 + 进程探活）；闭合会话无状态
+            const open = liveIds.has(s.id);
+            const resumeModel = s.model && !isSameModel(s.model, defModels.claudeDef) ? s.model : '';
+            sessions.push({ id: s.id, agent: 'claude', title: s.title, name: names[s.id] || '', model: s.model || '', resumeModel, lastT: s.lastT, userMsgs: s.userMsgs, open, status: open ? decideSessionStatus(s, activeWindowMs, now) : null });
+          } catch { /* 单文件解析失败不拖累整个项目 */ }
+        }
       }
     }
     // ② Antigravity 会话
@@ -3734,19 +4600,21 @@ async function agentSessions() {
         });
       } catch { /* */ }
     }));
-    // ③ Devin CLI 会话
-    const devinList = takeWithLive(devinByCwd.get(pj.path) || [], 50, (r) => devinLiveMap.has(r.id));
-    for (const r of devinList) {
-      const open = devinLiveMap.has(r.id);
-      const status = open ? decideDevinSessionStatus(r, activeWindowMs, now) : null;
-      const resumeModel = r.model && !isSameModel(r.model, defModels.devinDef) ? r.model : '';
-      sessions.push({
-        id: r.id, agent: 'devin', title: r.title, name: names[r.id] || '', model: r.model || '', resumeModel,
-        lastT: r.lastT, userMsgs: r.userMsgs,
-        open, status,
-      });
+    // ③ Devin CLI 会话（AGY_ONLY 模式跳过）
+    if (!AGY_ONLY) {
+      const devinList = takeWithLive(devinByCwd.get(pj.path) || [], 50, (r) => devinLiveMap.has(r.id));
+      for (const r of devinList) {
+        const open = devinLiveMap.has(r.id);
+        const status = open ? decideDevinSessionStatus(r, activeWindowMs, now) : null;
+        const resumeModel = r.model && !isSameModel(r.model, defModels.devinDef) ? r.model : '';
+        sessions.push({
+          id: r.id, agent: 'devin', title: r.title, name: names[r.id] || '', model: r.model || '', resumeModel,
+          lastT: r.lastT, userMsgs: r.userMsgs,
+          open, status,
+        });
+      }
     }
-    // ④ Codex CLI 会话
+    // ④ Codex CLI (GPT) 会话
     const codexList = takeWithLive(codexByCwd.get(pj.path) || [], 50, (r) => codexLiveMap.has(r.id));
     await Promise.all(codexList.map(async (r) => {
       try {
@@ -3774,6 +4642,7 @@ async function agentSessions() {
   projects.sort((a, b) => b.lastActive - a.lastActive);
   return {
     ok: true,
+    agyOnly: AGY_ONLY,
     resumeCmd: cfg.sessionResumeCmd || SESS_RESUME_DEFAULT,
     newCmd: cfg.sessionNewCmd || SESS_NEW_DEFAULT,
     agyResumeCmd: cfg.agyResumeCmd || SESS_AGY_RESUME_DEFAULT,
@@ -4155,7 +5024,13 @@ function hostAllowed(req) {
 function originAllowed(req) {
   const o = req.headers.origin;
   if (!o) return true;
-  try { return ALLOWED_HOSTS.has(new URL(o).hostname); } catch { return false; }
+  try {
+    const u = new URL(o);
+    if (!ALLOWED_HOSTS.has(u.hostname)) return false;
+    // ==== 二开: win-agy —— 校验 Origin 端口，阻断 4568 预览页跨端口 POST 写 4567 接口 ====
+    const p = u.port ? Number(u.port) : (u.protocol === 'https:' ? 443 : 80);
+    return p === PORT;
+  } catch { return false; }
 }
 
 // ---------- 定时任务：cron.json 持久化 + 到点开终端窗口跑 agent/命令 ----------
@@ -4262,21 +5137,23 @@ async function cronFire(t, manual) {
   cronPersist();
   return rec;
 }
-// 启动结算：错过的记一笔、不补跑；一次性过期的直接停
-for (const t of cronTasks) {
-  if (t.enabled && t.nextRun && t.nextRun < Date.now() - 60000) {
-    t.history = [{ t: t.nextRun, missed: true }, ...(t.history || [])].slice(0, 10);
-  }
-  t.nextRun = t.enabled ? cronNextRun(t) : null;
-  if (t.enabled && (t.schedule || {}).type === 'at' && !t.nextRun) t.enabled = false;
-}
-cronPersist();
-setInterval(() => {
-  const now = Date.now();
+// 启动结算：错过的记一笔、不补跑；一次性过期的直接停（AGY_ONLY 模式完全禁用 cron.json 结算与后台调度）
+if (!AGY_ONLY) {
   for (const t of cronTasks) {
-    if (t.enabled && t.nextRun && t.nextRun <= now) cronFire(t, false);
+    if (t.enabled && t.nextRun && t.nextRun < Date.now() - 60000) {
+      t.history = [{ t: t.nextRun, missed: true }, ...(t.history || [])].slice(0, 10);
+    }
+    t.nextRun = t.enabled ? cronNextRun(t) : null;
+    if (t.enabled && (t.schedule || {}).type === 'at' && !t.nextRun) t.enabled = false;
   }
-}, 20000);
+  cronPersist();
+  setInterval(() => {
+    const now = Date.now();
+    for (const t of cronTasks) {
+      if (t.enabled && t.nextRun && t.nextRun <= now) cronFire(t, false);
+    }
+  }, 20000);
+}
 
 function cronList() { return { ok: true, desktop: !!global.__fanboxAgent, now: Date.now(), tasks: cronTasks }; }
 async function cronAction(action, b = {}) {
@@ -4359,8 +5236,44 @@ const server = http.createServer(async (req, res) => {
 
   try {
     if (p === '/api/roots') {
-      return sendJSON(res, 200, { home: HOME, platform: PLATFORM, sep: path.sep, roots: defaultRoots() });
+      const cfg = await readConfig().catch(() => ({}));
+      return sendJSON(res, 200, { home: HOME, platform: PLATFORM, sep: path.sep, agyOnly: AGY_ONLY, roots: defaultRoots(cfg) });
     }
+    // ==== 二开: win-agy —— 健康检查、单连接 SSE 实时变灯、增量状态查询与受控优雅退出 ====
+    if (p === '/api/health') {
+      return sendJSON(res, 200, { ok: true, port: PORT, previewPort: PREVIEW_PORT, agyOnly: AGY_ONLY, pid: process.pid });
+    }
+    if (p === '/api/session-events') {
+      startAgyWatchers();
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        Connection: 'keep-alive',
+        'X-Accel-Buffering': 'no',
+      });
+      res.write(`data: ${JSON.stringify({ type: 'sync', convIds: [], ts: Date.now() })}\n\n`);
+      agySseClients.add(res);
+      const ka = setInterval(() => {
+        try { res.write(': keepalive\n\n'); } catch { clearInterval(ka); agySseClients.delete(res); }
+      }, 25000);
+      req.on('close', () => { clearInterval(ka); agySseClients.delete(res); });
+      return;
+    }
+    if (p === '/api/session-status-batch') {
+      const ids = String(qp.get('ids') || '').split(',').map((s) => s.trim()).filter(Boolean);
+      return sendJSON(res, 200, await sessionStatusBatch(ids));
+    }
+    if (p === '/api/app/shutdown' && req.method === 'POST') {
+      const expected = global.__fanboxShutdownToken;
+      const got = String(req.headers['x-fanbox-shutdown-token'] || '');
+      if (!expected || got !== expected) return sendJSON(res, 403, { ok: false, error: 'forbidden' });
+      const b = await readBody(req).catch(() => ({}));
+      const fn = global.__fanboxShutdown;
+      sendJSON(res, 200, { ok: true, shuttingDown: true });
+      if (typeof fn === 'function') setImmediate(() => fn({ force: !!(b && b.force), source: 'api' }));
+      return;
+    }
+    // ==== /二开: win-agy ====
     if (p === '/api/changelog') {
       return sendJSON(res, 200, changelogData());
     }
@@ -4386,7 +5299,8 @@ const server = http.createServer(async (req, res) => {
     // 暴露面与 /api/raw 等价（都接受任意绝对路径），且同样只对本机回环开放。
     // HTML 文件额外注入 viewport，让预览框内宽度自适应、滚动稳定。
     if (p.startsWith('/fs/')) {
-      const fsPath = decodeURIComponent(p.slice(3));
+      const fsPath = decodeFsRoutePath(p);
+      if (!fsPath) { res.writeHead(400); res.end('bad path'); return; }
       const fsExt = (ext(fsPath) || '').toLowerCase();
       if (fsExt === 'html' || fsExt === 'htm') {
         return serveHtmlPreview(req, res, fsPath);
@@ -4561,6 +5475,7 @@ const server = http.createServer(async (req, res) => {
       await Promise.all([
         ...bins.map(async (b) => { out[b] = !!(await findAgentBin(b)); }),
         ...apps.map((a) => new Promise((resolve) => {
+          if (PLATFORM !== 'darwin') { out[a] = false; resolve(); return; }
           execFile('/usr/bin/open', ['-Ra', a], { timeout: 8000 }, (err) => { out[a] = !err; resolve(); });
         })),
       ]);
@@ -4688,6 +5603,29 @@ server.on('error', (err) => {
 // 防止恶意预览页 same-origin 下读敏感文件外泄。
 const PREVIEW_PORT = PORT + 1;
 function previewPathAllowed(file) {
+  // ==== 二开: win-agy —— Windows 个人自用放开本机多盘与 AGY_BRAIN_DIR，用 realpath 挡系统目录与敏感路径 ====
+  if (PLATFORM === 'win32') {
+    let real;
+    try { real = fs.realpathSync(file); } catch { real = path.resolve(file); }
+    real = normFsPath(real);
+    const low = real.toLowerCase();
+    // 阻断系统关键目录
+    const winDir = normFsPath(process.env.WINDIR || 'C:\\Windows').toLowerCase();
+    const progData = normFsPath(process.env.ProgramData || 'C:\\ProgramData').toLowerCase();
+    if (low === winDir || low.startsWith(winDir + '\\')) return false;
+    if (low === progData || low.startsWith(progData + '\\')) return false;
+    const segs = low.split('\\').filter(Boolean);
+    const blockedNames = new Set(['.ssh', '.aws', '.gnupg', '.npmrc', '.netrc', '.git-credentials', 'system volume information', '$recycle.bin']);
+    for (const s of segs) {
+      if (blockedNames.has(s)) return false;
+      if (s === '.env' || (s.startsWith('.env.') && !s.endsWith('.example') && !s.endsWith('.sample'))) return false;
+    }
+    // 放行 AGY_BRAIN_DIR artifacts 与任意盘符/UNC 正常业务路径
+    const brainLow = normFsPath(AGY_BRAIN_DIR).toLowerCase();
+    if (low === brainLow || low.startsWith(brainLow + '\\')) return true;
+    return isWinAbsPath(real);
+  }
+  // ==== /二开: win-agy ====
   const real = path.resolve(file);
   const home = path.resolve(HOME);
   if (real !== home && !real.startsWith(home + path.sep)) return false; // 只放行主目录以下
@@ -4698,14 +5636,15 @@ const previewServer = http.createServer(async (req, res) => {
   if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405); res.end('method not allowed'); return; }
   const p = new URL(req.url, `http://localhost:${PREVIEW_PORT}`).pathname;
   if (!p.startsWith('/fs/')) { res.writeHead(403); res.end('preview server serves /fs/ only'); return; }
-  const raw = decodeURIComponent(p.slice(3));
+  const raw = decodeFsRoutePath(p);
+  if (!raw) { res.writeHead(400); res.end('bad path'); return; }
   let resolved;
   try { resolved = resolvePath(raw); } catch { res.writeHead(400); res.end('bad path'); return; }
   if (!previewPathAllowed(resolved)) { res.writeHead(403); res.end('outside preview scope'); return; }
   try {
-    const fsExt = (ext(raw) || '').toLowerCase();
-    if (fsExt === 'html' || fsExt === 'htm') return serveHtmlPreview(req, res, raw);
-    return serveRaw(req, res, raw);
+    const fsExt = (ext(resolved) || '').toLowerCase();
+    if (fsExt === 'html' || fsExt === 'htm') return serveHtmlPreview(req, res, resolved);
+    return serveRaw(req, res, resolved);
   } catch (err) { res.writeHead(500); res.end(String((err && err.message) || err)); }
 });
 previewServer.on('error', (err) => { console.error('  ⚠️  预览服务器启动失败：', err.message); });
@@ -4724,3 +5663,10 @@ server.listen(PORT, '127.0.0.1', () => {
     exec(`${opener} ${link}`, () => {});
   }
 });
+
+// ==== 二开: win-agy —— 进程退出兜底回收常驻 Helper 与目录 Watcher ====
+process.on('exit', () => {
+  try { killWinHelper(); } catch { /* */ }
+  try { closeAgyWatchers(); } catch { /* */ }
+});
+// ==== /二开: win-agy ====
