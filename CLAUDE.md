@@ -26,17 +26,17 @@ grep -an "==== 二开" server.js public/app.js public/style.css electron/main.js
 | cockpit 布局（隐藏文件区） | — | `applyCockpit`/`fbCockpit`，style.css `#app.cockpit` |
 | 按 tab 隔离的终端右侧文件预览 | `/api/locate`（附单文件 `entry`） | `cockpitPreview`、`openFromPreview`（本机打开自动收起）、`mdHtml`+`preprocessXmlMd`（DOMPurify 禁 `<style>`/`<link>` + `.xml-block`）、`.pv-overlay`+`cockpitPreviewDocked`（默认悬浮、单次并排）、`openTermPath` |
 | Office 三件套原地预览 | `/api/office`（OOXML `zlib` / LibreOffice PDF / `textutil`/`xlrd`） | `renderOfficePreview`（Excel 多 Sheet / Word 富文本含图 / PPT PDF·卡片） |
-| 原模型记忆续接 / 重启恢复 tab & 定时任务 | `parseClaudeSession`、`agyConvMeta`、`listDevinSessions`、`readDefaultAgentModels`、`/api/session-schedules`（`readAgyActiveSchedules`） | `buildSessionResumeCmd`、`persistTabs`/`restore`（50 tab 上限 + 后台延迟 WebGL）、`syncSessionSchedules` + `#sched-restore-bar`（顶部悬浮确认条、错峰 2.5s + 幂等重挂） |
-| 侧栏三引擎 session 列表 | `/api/agent-sessions`（近 30 天 50 项目 × 50 会话；`agent_name=''` 滤子代理、`takeWithLive` 保活）、`/api/session-name` | `loadAgentProjects`/`sessLi`/`openSession`（默认收起 `sessUI.expanded`）、`.sess-agent-ic` |
-| 四态状态圆点（侧栏+tab 同源） | `decideSessionStatus` / `decideAgySessionStatus` / `decideDevinSessionStatus` | `SESS_STATUS`、`.sess-dot.st-*`、`.tab-dot.st-*` |
-| open 探活 / 防双开 | `liveClaudeSessionIds`、`liveAgySessions`、`liveDevinSessions`、`/api/session-host` | `refreshSessionOpenState`、`openSession` 三级判定 |
+| 原模型记忆续接 / 重启恢复 tab & 定时任务 | `parseClaudeSession`、`agyConvMeta`、`listDevinSessions`、`listCodexSessions`、`readDefaultAgentModels`、`/api/session-schedules`（`readAgyActiveSchedules`） | `buildSessionResumeCmd`、`persistTabs`/`restore`（50 tab 上限 + 后台延迟 WebGL）、`syncSessionSchedules` + `#sched-restore-bar`（顶部悬浮确认条、错峰 2.5s + 幂等重挂） |
+| 侧栏四引擎 session 列表 | `/api/agent-sessions`（近 30 天 50 项目 × 50 会话；滤子代理、`exec` 与非当前 `model_provider`、`takeWithLive` 保活）、`/api/session-name` | `loadAgentProjects`/`sessLi`/`openSession`（默认收起 `sessUI.expanded`）、`.sess-agent-ic` |
+| 四态状态圆点（侧栏+tab 同源） | `decideSessionStatus` / `decideAgySessionStatus` / `decideDevinSessionStatus` / `decideCodexSessionStatus` | `SESS_STATUS`、`.sess-dot.st-*`、`.tab-dot.st-*` |
+| open 探活 / 防双开 | `liveClaudeSessionIds`、`liveAgySessions`、`liveDevinSessions`、`liveCodexSessions`、`/api/session-host` | `refreshSessionOpenState`、`openSession` 三级判定 |
 | tab 会话名标题 / 引擎标 / 置顶 | — | `syncSessTabTitles`、`.tab-agent-ic`、`adoptLiveSessions` / `adoptByHost` / `checkSessionTabsAlive`、`togglePinSession` |
 | 终端 OSC 8 超链接、右键保护 & `0x9C` 断链兜底 | electron `did-create-window`、`locateTruncatedPath`/`walkGluedPath` | `oscLinkHandler` / `inspectOscFileLink` / `resolveOscHoverLink` / `registerLinkProvider`（仅左键打开、右键复制路径） |
-| 输入框 ↑/↓ 边界移动 & 点击落光标 | — | `locateInputBox` / `arrowBoundary` / `bindInputClick`（三引擎 `❯`/`❭`/`>`） |
+| 输入框 ↑/↓ 边界移动 & 点击落光标 | — | `locateInputBox` / `arrowBoundary` / `bindInputClick`（四引擎 `❯`/`❭`/`>`/`›`） |
 | Devin 鼠标点击/划词保护 | — | `isDevinMouseGuard` / `bindDevinMouseGuard` + `.is-devin` |
-| 终端光标、中文输入法与 `agy` 多行防吞行 | — | `bindCursorImeGuard`（禁 stray `ESC H`/`0x88` 制表位 + DEC 2026 锁 IME 锚点）、`bindAgyInlineScrollbackGuard`（`agy` 多行输入撑高覆写顶行自动补存 scrollback + 缩回/提交精准去重） |
+| 终端光标、中文输入法与 `agy` 多行防吞行 | — | `bindCursorImeGuard`（禁 stray `ESC H`/`0x88` 制表位 + DEC 2026 锁 IME 锚点）、`bindAgyInlineScrollbackGuard`（`agy` 多行输入撑高覆写顶行自动补存 scrollback + 缩回/提交精准去重，显式排除 `claude`/`devin`/`codex`） |
 | 蓝莓皮肤 Adeberry | — | `[data-theme="adeberry"]`（Warp 官方色板） |
-| 终端样式 / WebGL 零泄漏与 LRU | `liveAgySessions`/`liveDevinSessions` 超时保缓存 | `term.setFont`/`setBg`、滚轮接管、`applyAgentStyle`+`.is-agy`、`disposeWebgl`/`mountWebgl`（`MAX_WEBGL=12` LRU）/`recoverWebgl` |
+| 终端样式 / WebGL 零泄漏与 LRU | `liveAgySessions`/`liveDevinSessions`/`liveCodexSessions` 超时保缓存 | `term.setFont`/`setBg`、滚轮接管、`applyAgentStyle`+`.is-agy`/`.is-codex`、`disposeWebgl`/`mountWebgl`（`MAX_WEBGL=12` LRU）/`recoverWebgl` |
 | tab 拖拽排序与分组 | — | HTML5 drag（`x-fanbox-tab`/`x-fanbox-tab-group`）、`openTabMenu`、`.term-group-tab`、`#tab-group-pop`、`loadGroups`/`saveGroups` |
 | 单 Tab / 跨全部 Tab 终端检索与 20k 缓冲 | — | `termSearch`（`⌘F`/`⌘⇧F`/`⌘G` + `#term-search-btn`，五元组快照缓存 + 10ms 分帧扫描 + CJK cell 精准高亮 + `_suppressAutoCopy` 防覆盖剪贴板）、`scrollback: 20000` |
 | 终端复制空格与折行自动清理 | — | `getCleanedSelection`/`cleanBufferRange`（四路复制全接管 + `agy` 2/4 格壳剥离与公共缩进顶格 + 屏宽溢出证明硬折行还原 + 右键「复制原文」+ ⚙ 开关） |
@@ -44,9 +44,9 @@ grep -an "==== 二开" server.js public/app.js public/style.css electron/main.js
 
 ## 配置键速查
 
-- `~/.fanbox/config.json`：`sessionResumeCmd`（默认 `claudex -r {id}`）、`sessionNewCmd`（默认 `claudex`）、`agyResumeCmd`（默认 `agy --conversation {id}`）、`agyNewCmd`（默认 `agy`）、`devinResumeCmd`（默认 `devin -r {id}`）、`devinNewCmd`（默认 `devin`）、`sessionNames`（改名 map）、`sessionActiveWindowMs`（running 活跃窗，默认 60000）
+- `~/.fanbox/config.json`：`sessionResumeCmd`（默认 `claudex -r {id}`）、`sessionNewCmd`（默认 `claudex`）、`agyResumeCmd`（默认 `agy --conversation {id}`）、`agyNewCmd`（默认 `agy`）、`devinResumeCmd`（默认 `devin -r {id}`）、`devinNewCmd`（默认 `devin`）、`codexResumeCmd`（默认 `codex resume {id}`）、`codexNewCmd`（默认 `codex`）、`sessionNames`（改名 map）、`sessionActiveWindowMs`（running 活跃窗，默认 60000）
 - localStorage：`fb_cockpit`、`fb_cockpit_pvw`（终端右侧预览宽）、`fb_term_tabs`（含会话 ID/引擎/非默认模型/右侧文件/分组归属/活跃 `agy` 定时任务快照的恢复记录）、`fb_term_groups`（自定义 Tab 分组定义）、`fb_term_font`（默认 PT Mono）、`fb_term_fontsize`（默认 18）、`fb_term_fontweight`（默认 500）、`fb_term_scroll`（滚速 1-15，默认 3）、`fb_term_clean_copy`（终端复制清理空格与折行，默认开启）、`fb_term_bgimg`/`fb_term_bgmask`（垫图）、`fb_sess_pinned`（置顶）
-- 仓库外配套脚本（`~/bin/`）：`fanbox`（启停器，见下踩坑警示）、`claudex`、`agy`（美区代理 `10.71.96.37:8080` Fail-Closed 封装 + 默认 `--dangerously-skip-permissions`）、`devin`（自适应内网代理 + 登录态兜底 + 默认 `--permission-mode dangerous --respect-workspace-trust false` + 交互会话外包 `tmux -L devin` 渲染 `~/.config/devin/statusline/tmux.conf` 状态栏）
+- 仓库外配套脚本（`~/bin/`）：`fanbox`（启停器，见下踩坑警示）、`claudex`、`agy`（美区代理 `10.71.96.37:8080` Fail-Closed 封装 + 默认 `--dangerously-skip-permissions`）、`devin`（自适应内网代理 + 登录态兜底 + 默认 `--permission-mode dangerous --respect-workspace-trust false` + 交互会话外包 `tmux -L devin` 渲染 `~/.config/devin/statusline/tmux.conf` 状态栏）、`codex`（直指 ChatGPT.app 官方 Codex CLI 二进制，交互会话默认 `--no-daemon --no-alt-screen --dangerously-bypass-approvals-and-sandbox`，非交互子命令如 `exec`/`doctor`/`app-server` 100% 透传）
 
 ## 踩坑警示（违反必翻车）
 
@@ -67,6 +67,7 @@ grep -an "==== 二开" server.js public/app.js public/style.css electron/main.js
 - **程序化终端选区与 20k 缓冲检索红线**：代码里调用 `xterm.select()`（如搜索跳转高亮）必须先置 `term._suppressAutoCopy = true`，否则会触发 `onSelectionChange` 选中即复制、静默覆盖剪贴板；`scrollback: 20000` 下禁止同步裸扫全部 Tab，检索须走 `termSearch` 五元组快照缓存 + 10ms 分帧扫描，关闭即清缓存防常驻内存膨胀
 - **`agy` 内联防吞行守卫红线（`bindAgyInlineScrollbackGuard`）**：仅可作用于 `agy` 会话普通缓冲 DEC 2026 帧且严禁绕过 `box.height` 增高/缩回判定（防 `/clear` 或 `Ctrl+O` 误触发）；任何向 `normalBuf.lines` 补插/弹出操作必须保持 `ybase + rows === lines.length`、`onTrim` 同步 `stashBase`、校验暂存行原文完整后再去重，并同步递增 `sess._outSeq` 使 `termSearch` 缓存即时失效
 - **终端复制净化红线（`getCleanedSelection` / `cleanBufferRange`）**：`⌘C`、右键「复制」、`onSelectionChange` 与 `host` capture `copy` 四路出口必须保持同源调用；识别 `agy` 2/4 格排版外壳严禁写死具体 RGB 皮肤色（须按 `isFgDefault`/`isFgRGB`/`isFgPalette` 模式结构判断）；`agy`（ultraviolet diff 渲染）不会把每行尾都铺满至 `cols - 3`，严禁拿 `padEnd >= cols - 8` 作为 `agy` 折行判定的必要前提；矩形列选（`_activeSelectionMode === 3`）仅清尾随空白与 NBSP，禁做 Dedent/Unwrap
+- **Codex CLI 接入红线（`~/bin/codex` + `listCodexSessions` + `liveCodexSessions`）**：交互会话必须带 `--no-daemon`（否则后台 `managed-daemon` 脱离 `FANBOX_TERM_ID` 进程树且 CLI 退出后持续握住 `thread-writer-locks/<id>.lock` 不放，导致假在线与桌面 App 死锁）与 `--no-alt-screen`（避免全屏 alt-screen + 鼠标劫持废掉 20k scrollback 与 `⌘F` 检索）；`listCodexSessions` 按 `~/.codex/config.toml` 当前生效 `model_provider` 过滤（缓存签名必须含 `provider`）并剔除子代理与无头 `exec`；`thread_history_1.sqlite`（400MB+）严禁全表扫，仅对活会话索引点查 `thread_turns`；勿改动上游 `public/assets/agents/codex.svg`（暗色皮肤独立使用 `codex-badge.svg`）
 
 ## 验证习惯
 
