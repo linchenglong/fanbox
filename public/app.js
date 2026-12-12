@@ -301,7 +301,7 @@ const CODE_BADGES = {
 const ARCHIVE_EXT = new Set(['zip', 'rar', '7z', 'gz', 'tar', 'tgz', 'bz2', 'xz']);
 // 终端裸文件名识别的扩展名白名单：没有它 e.g/node.js/v1.2 这类词全是误报下划线
 // 首尾边界都含全角胶水标点：「生成了 a.png、b.png」顿号列举的两个名字才都识别得到
-const TERM_LINK_RE_BARE = /(?<=^|[\s'"`(\[（【>：:=；，。、？！])[\p{L}\p{N}_@][\p{L}\p{N}_.\-@/]*\.(?:md|markdown|txt|pdf|png|jpe?g|gif|webp|svg|avif|heic|icns|ico|mp4|mov|webm|mkv|mp3|wav|m4a|flac|json|jsonl|js|mjs|cjs|ts|tsx|jsx|css|scss|sass|less|html?|xml|ya?ml|toml|ini|conf|lock|log|sh|zsh|bash|py|rb|go|rs|java|kt|swift|c|h|cpp|hpp|cs|php|sql|csv|tsv|xlsx?|docx?|pptx?|key|numbers|pages|zip|tar|gz|tgz|dmg|app|plist|epub|srt|vtt|command)(?=$|[.\s'"`)\],:;。，）】、？！；：])/gu;
+const TERM_LINK_RE_BARE = /(?<=^|[\s'"`(\[（【>：:=；，。、？！])[\p{L}\p{N}_@][\p{L}\p{N}_.\-@/\\]*\.(?:md|markdown|txt|pdf|png|jpe?g|gif|webp|svg|avif|heic|icns|ico|mp4|mov|webm|mkv|mp3|wav|m4a|flac|json|jsonl|js|mjs|cjs|ts|tsx|jsx|css|scss|sass|less|html?|xml|ya?ml|toml|ini|conf|lock|log|sh|zsh|bash|ps1|bat|cmd|py|rb|go|rs|java|kt|swift|c|h|cpp|hpp|cs|php|sql|csv|tsv|xlsx?|docx?|pptx?|key|numbers|pages|zip|tar|gz|tgz|dmg|app|plist|epub|srt|vtt|command)(?=$|[.\s'"`)\],:;。，）】、？！；：])/gu;
 // 文件夹：干净扁平的单色实心文件夹（强色 + 简洁几何，不做作）
 function gFolder(size, color) {
   return `<svg class="rich-glyph" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none">`
@@ -379,10 +379,68 @@ function fmtTime(ms) {
   if (diff < 604800000) return `${Math.floor(diff / 86400000)} 天前`;
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
-// 跨平台路径处理：用服务端返回的分隔符
-function dirOf(p) { const i = p.lastIndexOf(state.sep); return i > 0 ? p.slice(0, i) : p; }
-function baseOf(p) { const parts = p.split(state.sep).filter(Boolean); return parts[parts.length - 1] || p; }
-function tilde(p) { return state.home && p.startsWith(state.home) ? '~' + p.slice(state.home.length) : p; }
+// ==== 二开: win-agy —— 平台判断与统一三套路径编解码（盘符根/UNC/POSIX 全兼容）====
+function isWinPlatform() {
+  return state.platform === 'win32' || (window.fanboxEnv && window.fanboxEnv.platform === 'win32');
+}
+function isAgyOnly() {
+  if (typeof state.agyOnly === 'boolean') return state.agyOnly;
+  if (window.fanboxEnv && typeof window.fanboxEnv.agyOnly === 'boolean') return window.fanboxEnv.agyOnly;
+  return isWinPlatform();
+}
+function isAbsPath(p) {
+  if (!p || typeof p !== 'string') return false;
+  return p.startsWith('/') || p.startsWith('~') || /^[A-Za-z]:[\\/]/.test(p) || /^\\\\[^\\]+\\[^\\]+/.test(p);
+}
+function toFsUrlPath(abs) {
+  let s = String(abs || '').trim();
+  if (!s) return '/fs/';
+  if (s.startsWith('\\\\')) {
+    const parts = s.slice(2).split(/[\\/]+/).filter(Boolean).map(encodeURIComponent);
+    return '/fs/__unc__/' + parts.join('/');
+  }
+  if (/^\/[A-Za-z]:[\\/]/.test(s)) s = s.slice(1);
+  if (/^[A-Za-z]:/.test(s)) {
+    const drive = s.slice(0, 2).toUpperCase();
+    const rest = s.slice(2).replace(/\\/g, '/').split('/').filter(Boolean).map(encodeURIComponent);
+    return '/fs/' + drive + (rest.length ? '/' + rest.join('/') : '/');
+  }
+  const segs = s.replace(/\\/g, '/').split('/').filter(Boolean).map(encodeURIComponent);
+  return '/fs/' + segs.join('/');
+}
+function dirOf(p) {
+  const s = String(p || '');
+  if (!s) return s;
+  if (/^[A-Za-z]:[\\/]/.test(s) || s.startsWith('\\\\')) {
+    const norm = s.replace(/\//g, '\\');
+    const uncRoot = norm.match(/^(\\\\[^\\]+\\[^\\]+)\\*$/);
+    if (uncRoot) return uncRoot[1] + '\\';
+    if (/^[A-Za-z]:\\*$/.test(norm)) return norm.slice(0, 2) + '\\';
+    const trimmed = norm.replace(/\\+$/, '');
+    const i = trimmed.lastIndexOf('\\');
+    if (i <= 2 && /^[A-Za-z]:/.test(trimmed)) return trimmed.slice(0, 2) + '\\';
+    const uncParent = trimmed.slice(0, i);
+    if (/^\\\\[^\\]+\\[^\\]+$/.test(uncParent)) return uncParent + '\\';
+    return i > 0 ? uncParent : trimmed;
+  }
+  const trimmed = s === '/' ? '/' : s.replace(/\/+$/, '');
+  const i = trimmed.lastIndexOf('/');
+  return i > 0 ? trimmed.slice(0, i) : (i === 0 ? '/' : trimmed);
+}
+function baseOf(p) {
+  const s = String(p || '');
+  if (!s) return '';
+  const parts = s.split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] || s;
+}
+function tilde(p) {
+  if (!state.home || !p) return p;
+  if (isWinPlatform()) {
+    return p.toLowerCase().startsWith(state.home.toLowerCase()) ? '~' + p.slice(state.home.length) : p;
+  }
+  return p.startsWith(state.home) ? '~' + p.slice(state.home.length) : p;
+}
+// ==== /二开: win-agy ====
 function isFav(path) { return state.favorites.some((f) => f.path === path); }
 function toast(msg, isErr) {
   const t = $('#toast');
@@ -454,8 +512,12 @@ function updateWatches() {
   if (window.fanboxFs.watchSet) window.fanboxFs.watchSet([...dirs]);
   else window.fanboxFs.watch(state.cwd); // 旧版主进程兜底
 }
-// shell 单引号转义（用于把路径塞进终端 cd 命令）
-function shQuote(s) { return `'${String(s).replace(/'/g, `'\\''`)}'`; }
+// shell 单引号转义（PowerShell 用 ''，POSIX 用 '\''）
+function shQuote(s) {
+  const str = String(s);
+  if (isWinPlatform()) return `'${str.replace(/'/g, "''")}'`;
+  return `'${str.replace(/'/g, `'\\''`)}'`;
+}
 function goBack() { if (state.history.length) navigate(state.history.pop(), false); }
 function goUp() { if (state.parent && state.parent !== state.cwd) navigate(state.parent); }
 
@@ -784,12 +846,18 @@ async function openPreview(e) {
   renderPreviewFoot(e);
   const k = e.kind;
   if (k === 'image') {
-    // 预览用中等缩略图（秒开）。heic/heif/tiff 浏览器无法直接渲染原图，统一走 sips 缩略图端点
+    // 预览用中等缩略图（秒开）。heic/heif/tiff 浏览器无法直接渲染原图；Windows 明确提示并用本机应用打开
     const exi = (e.name.split('.').pop() || '').toLowerCase();
-    const nativeImg = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp', 'ico', 'avif'].includes(exi);
-    const fallback = nativeImg ? `/api/raw?path=${encodeURIComponent(e.path)}&v=${e.mtime || 0}` : `/api/thumb?path=${encodeURIComponent(e.path)}&w=1600&v=${e.mtime || 0}`;
-    body.innerHTML = `<img class="pv-img" src="/api/thumb?path=${encodeURIComponent(e.path)}&w=1000&v=${e.mtime || 0}" title="点击放大" onerror="this.onerror=null;this.src='${fallback}'">`;
-    body.querySelector('.pv-img').onclick = () => lightbox(e.path, nativeImg, e.mtime);
+    if (isWinPlatform() && (exi === 'heic' || exi === 'heif')) {
+      body.innerHTML = `<div class="empty-state"><div class="big">${iconSvg(e, 48)}</div>Windows 暂不支持原地预览 HEIC 图片<br><br><button class="ghost-btn" id="heic-open-btn">用本机应用打开</button></div>`;
+      const btn = body.querySelector('#heic-open-btn');
+      if (btn) btn.onclick = () => openFromPreview(e.path);
+    } else {
+      const nativeImg = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp', 'ico', 'avif'].includes(exi);
+      const fallback = nativeImg ? `/api/raw?path=${encodeURIComponent(e.path)}&v=${e.mtime || 0}` : `/api/thumb?path=${encodeURIComponent(e.path)}&w=1600&v=${e.mtime || 0}`;
+      body.innerHTML = `<img class="pv-img" src="/api/thumb?path=${encodeURIComponent(e.path)}&w=1000&v=${e.mtime || 0}" title="点击放大" onerror="this.onerror=null;this.src='${fallback}'">`;
+      body.querySelector('.pv-img').onclick = () => lightbox(e.path, nativeImg, e.mtime);
+    }
   } else if (k === 'video') {
     body.innerHTML = `<video controls src="/api/raw?path=${encodeURIComponent(e.path)}"></video>`;
   } else if (k === 'audio') {
@@ -863,14 +931,38 @@ function fixLocalImages(root, srcPath, dispW) {
     if (!raw || /^(https?:|data:|blob:|\/api\/|\/fs\/)/i.test(raw)) return;
     let rel = raw.split('#')[0].split('?')[0];
     try { rel = decodeURIComponent(rel); } catch { /* 本来就没编码 */ }
-    const abs = rel.startsWith('/') ? rel : normPath(base + '/' + rel);
+    const abs = isAbsPath(rel) ? normPath(rel) : normPath(base + '/' + rel);
     im.setAttribute('src', dispW && canThumb(abs) ? thumbUrl(abs, dispW) : '/api/raw?path=' + encodeURIComponent(abs));
   });
 }
-// 折掉路径里的 ./ 和 ../，让相对图片路径能拼成真实绝对路径
+// 折掉路径里的 ./ 和 ../，让相对图片路径能拼成真实绝对路径（兼容 Windows 盘符与 UNC）
 function normPath(p) {
+  let s = String(p || '');
+  if (!s) return '';
+  if (s.startsWith('\\\\') || s.startsWith('//')) {
+    const parts = s.replace(/^(\\\\|\/\/)/, '').split(/[\\/]+/);
+    const host = parts.shift() || '', share = parts.shift() || '';
+    const out = [];
+    for (const seg of parts) {
+      if (!seg || seg === '.') continue;
+      if (seg === '..') out.pop();
+      else out.push(seg);
+    }
+    return '\\\\' + host + '\\' + share + (out.length ? '\\' + out.join('\\') : '\\');
+  }
+  if (/^\/[A-Za-z]:[\\/]/.test(s)) s = s.slice(1);
+  if (/^[A-Za-z]:/.test(s)) {
+    const drive = s.slice(0, 2).toUpperCase();
+    const out = [];
+    for (const seg of s.slice(2).split(/[\\/]+/)) {
+      if (!seg || seg === '.') continue;
+      if (seg === '..') out.pop();
+      else out.push(seg);
+    }
+    return drive + '\\' + out.join('\\');
+  }
   const out = [];
-  for (const seg of p.split('/')) {
+  for (const seg of s.split('/')) {
     if (!seg || seg === '.') continue;
     if (seg === '..') out.pop();
     else out.push(seg);
@@ -895,7 +987,7 @@ function csvTable(text, delim) {
 // 指向「预览专用端口」(主端口+1)：那个源只出文件、不含 /api，且与 App 跨源——
 // 配合 iframe 的 allow-same-origin，页面能完整交互又碰不到 App 本体（防接管/删文件）。
 function fsUrl(p, mtime) {
-  const segs = '/fs/' + p.split('/').filter(Boolean).map(encodeURIComponent).join('/') + '?v=' + (mtime || 0);
+  const segs = toFsUrlPath(p) + '?v=' + (mtime || 0);
   const base = (location.protocol === 'http:' && location.port)
     ? `${location.protocol}//${location.hostname}:${Number(location.port) + 1}` : '';
   return base + segs;
@@ -1606,7 +1698,14 @@ async function mdEditor(e, data, mode = 'rich') {
     .replace(/(?:https?:\/\/localhost:\d+)?\/api\/(?:thumb|raw)\?path=([^)\s"'&]+)(?:&[^)\s"']*)?/g,
       (m, p) => { try { return decodeURIComponent(p); } catch { return m; } })
     .replace(/(?:https?:\/\/localhost:\d+)?\/fs\/([^)\s"']+)/g,
-      (m, s) => { try { return '/' + s.split('?')[0].split('/').filter(Boolean).map(decodeURIComponent).join('/'); } catch { return m; } });
+      (m, s) => {
+        try {
+          const segs = s.split('?')[0].split('/').filter(Boolean).map(decodeURIComponent);
+          if (segs[0] === '__unc__' && segs.length >= 3) return '\\\\' + segs.slice(1).join('\\');
+          if (segs[0] && /^[A-Za-z]:$/.test(segs[0])) return segs[0] + '\\' + segs.slice(1).join('\\');
+          return '/' + segs.join('/');
+        } catch { return m; }
+      });
   let baseMtime = data.mtime;
   let content0 = cleanImgUrls(data.content || ''); // canonical：磁盘原始 markdown（顺手还原历史遗留的内部预览 URL）；唯一事实源，编辑器只从它初始化
   let getValue = null, baseline = '';
@@ -2256,6 +2355,8 @@ async function loadRoots() {
   state.home = data.home;
   state.platform = data.platform;
   state.sep = data.sep || '/';
+  if (typeof data.agyOnly === 'boolean') state.agyOnly = data.agyOnly;
+  applyPlatformClasses();
   const ul = $('#roots-list');
   ul.innerHTML = '';
   data.roots.forEach((r) => ul.appendChild(navDirLi(r.name, r.path)));
@@ -2338,7 +2439,8 @@ function buildSessionResumeCmd(agent, sid, model) {
   const tpl = agent === 'agy' ? sessUI.agyResumeCmd : (agent === 'devin' ? sessUI.devinResumeCmd : sessUI.resumeCmd);
   let cmd = tpl.replace('{id}', sid);
   if (model && !/(?:^|\s)--model(?:\s|=)/.test(cmd)) {
-    cmd += ` --model '${String(model).replace(/'/g, `'\\''`)}'`;
+    const qm = isWinPlatform() ? `'${String(model).replace(/'/g, "''")}'` : `'${String(model).replace(/'/g, `'\\''`)}'`;
+    cmd += ` --model ${qm}`;
   }
   return cmd;
 }
@@ -2392,6 +2494,16 @@ async function loadAgentProjects() {
   sessUI.projects = data.projects || [];
   // 置顶的排到各自项目最前（组内仍按 lastT 降序——服务端已排好，stable sort 保序）
   sessUI.projects.forEach((p) => p.sessions.sort((a, b) => (sessUI.pinned.has(b.id) ? 1 : 0) - (sessUI.pinned.has(a.id) ? 1 : 0)));
+  if (loadAgentProjects._seeded) {
+    sessUI.projects.forEach((p) => p.sessions.forEach((s) => {
+      if (s.agent === 'agy') handleAgyAuthoritativeStatus(s.id, s.open ? s.status : null, s);
+    }));
+  } else {
+    loadAgentProjects._seeded = true;
+    sessUI.projects.forEach((p) => p.sessions.forEach((s) => {
+      if (s.agent === 'agy' && s.open && s.status) agyAuthStatusMap.set(s.id, s.status);
+    }));
+  }
   adoptLiveSessions();
   adoptByHost(); // 异步不 await：手动/还原 tab 靠注册表反查补标记，认上后自己刷标题
   checkSessionTabsAlive(); // 异步不 await：结果出来自己补高亮
@@ -2409,7 +2521,7 @@ async function loadAgentProjects() {
 function renderSessionNav() {
   const ul = $('#agent-projects-list');
   ul.innerHTML = '';
-  if (!sessUI.projects.length) { ul.innerHTML = '<div class="nav-empty">用 Claude Code、Antigravity 或 Devin 跑过的项目会出现在这里</div>'; return; }
+  if (!sessUI.projects.length) { ul.innerHTML = isAgyOnly() ? '<div class="nav-empty">用 Antigravity (agy) 跑过的项目会出现在这里</div>' : '<div class="nav-empty">用 Claude Code、Antigravity 或 Devin 跑过的项目会出现在这里</div>'; return; }
   sessUI.projects.forEach((pj) => {
     const li = document.createElement('li');
     li.className = 'proj-li';
@@ -2439,9 +2551,10 @@ function renderSessionNav() {
     const add = document.createElement('span');
     add.className = 'proj-add';
     add.textContent = '＋';
-    add.title = `在 ${pj.name} 新建会话（Claude Code / Antigravity / Devin）`;
+    add.title = isAgyOnly() ? `在 ${pj.name} 新建 Antigravity 会话` : `在 ${pj.name} 新建会话（Claude Code / Antigravity / Devin）`;
     add.onclick = (ev) => {
       ev.stopPropagation();
+      if (isAgyOnly()) { launchNewSession(pj.path, 'agy'); return; }
       popupMenu(ev, [
         { label: '新建 Claude Code 会话', fn: () => launchNewSession(pj.path, 'claude') },
         { label: '新建 Antigravity 会话', fn: () => launchNewSession(pj.path, 'agy') },
@@ -2540,9 +2653,9 @@ function togglePinSession(sessId) {
 
 // 点击 session：已有活 tab → 切换；否则在项目目录开 tab、按会话所属引擎（claude / agy）自动跑续接命令。
 // 不真的敲 `cd`——pty spawn 时 cwd 就是项目目录，效果等价且不脏 shell 历史。
+// ==== 二开: win-agy —— 主进程原子占位防连点双开 + 探活四态拦截 ====
 async function openSession(projPath, sessId, agent = 'claude', model = '') {
   if (!term.available()) { toast('内嵌终端不可用（网页版）——请用桌面 App 打开会话', true); return; }
-  // 若调用处未传 model，兜底从 sessUI 最新缓存里按 id 查找非默认 resumeModel（默认模型时为空，走原旧方式不拼 --model）
   if (!model) {
     const hit = sessUI.projects.flatMap((p) => p.sessions).find((x) => x.id === sessId);
     if (hit && hit.resumeModel) model = hit.resumeModel;
@@ -2555,46 +2668,92 @@ async function openSession(projPath, sessId, agent = 'claude', model = '') {
     live.xterm.focus();
     return;
   }
-  // ② 前端没标记但会话确实开着（手动在 FanBox 终端敲 claudex/agy 起的 / 外部宿主跑的）：
-  //    问服务端它跑在哪——FANBOX_TERM_ID 配对到本地 tab 就切过去并补标记；外部宿主则提示，
-  //    绝不再开一个 tab 双开（claude -r 双开写坏 jsonl，agy 双开抢 presence 锁）
-  try {
-    const h = await api('/api/session-host?id=' + encodeURIComponent(sessId) + '&agent=' + encodeURIComponent(agent));
-    if (h && h.open) {
-      if (h.termId) {
-        const s = term.sessions.find((x) => !x.dead && x.id === h.termId);
+  // ② 主进程原子占位（在首个 await 前防连点双击并发双开）
+  let claimed = false;
+  if (window.fanboxPty && typeof window.fanboxPty.claimOpen === 'function') {
+    const c = await window.fanboxPty.claimOpen(sessId);
+    if (c && !c.ok) {
+      if (c.existingTabId) {
+        const s = term.sessions.find((x) => !x.dead && x.id === c.existingTabId);
         if (s) {
-          s.claudeSessionId = sessId; // 补标记，下次点击走 ① 不再询问
-          s.sessionAgent = agent;
-          if (model) s.sessionModel = model;
-          s.claudeProj = projPath;
           if ($('#terminal-panel').classList.contains('hidden')) term.open();
           term.activate(s.id);
           s.xterm.focus();
-          syncSessTabTitles(); // tab 标题换成会话名
-          term.renderTabs(); // 同步 tab 引擎图标与状态圆点
+          return;
+        }
+      }
+      toast('该会话正在打开中，请稍候…');
+      return;
+    }
+    claimed = true;
+  }
+  const releaseClaim = () => {
+    if (claimed && window.fanboxPty && typeof window.fanboxPty.releaseOpen === 'function') {
+      window.fanboxPty.releaseOpen(sessId).catch(() => {});
+      claimed = false;
+    }
+  };
+  try {
+    const h = await api('/api/session-host?id=' + encodeURIComponent(sessId) + '&agent=' + encodeURIComponent(agent));
+    if (h && h.state === 'unknown') {
+      releaseClaim();
+      toast('会话存活状态探测失败，为防冲突暂不重复打开，请稍后重试', true);
+      return;
+    }
+    if (h && (h.open || h.state === 'local' || h.state === 'external')) {
+      if (h.termId) {
+        const s = term.sessions.find((x) => !x.dead && x.id === h.termId);
+        if (s) {
+          s.claudeSessionId = sessId;
+          s.sessionAgent = agent;
+          if (model) s.sessionModel = model;
+          s.claudeProj = projPath;
+          if (h.pid) s.agyPid = h.pid;
+          if (h.startTime) s.agyCreatedAt = h.startTime;
+          if (window.fanboxPty && typeof window.fanboxPty.bindTab === 'function') {
+            window.fanboxPty.bindTab({ tabId: s.id, sid: sessId, source: 'lock', agyPid: h.pid || 0, agyCreatedAt: h.startTime || '' }).catch(() => {});
+          }
+          claimed = false;
+          if ($('#terminal-panel').classList.contains('hidden')) term.open();
+          term.activate(s.id);
+          s.xterm.focus();
+          syncSessTabTitles();
+          term.renderTabs();
           refreshSessionOpenState();
           return;
         }
       }
-      toast(`这个 ${sessAgentMeta(agent).short} 会话正在别的终端（iTerm/Warp/Terminal 等）里运行——别双开，会冲突或写坏会话记录`, true);
+      releaseClaim();
+      const extHint = isWinPlatform() ? '外部终端（Windows Terminal / PowerShell 等）' : '别的终端（iTerm/Warp/Terminal 等）';
+      toast(`这个 ${sessAgentMeta(agent).short} 会话正在${extHint}里运行——别双开，会冲突或写坏会话记录`, true);
       return;
     }
-  } catch { /* 服务端查不到就按未打开走，最多是旧行为 */ }
+  } catch {
+    if (isWinPlatform()) {
+      releaseClaim();
+      toast('无法确认会话是否已在外部打开，请稍后重试', true);
+      return;
+    }
+  }
   const sess = await term.openInDir(projPath, agent);
-  if (!sess || sess.dead) return;
+  if (!sess || sess.dead) { releaseClaim(); return; }
   sess.claudeSessionId = sessId;
   sess.sessionAgent = agent;
   sess.sessionModel = model || '';
   sess.claudeProj = projPath;
   sess.sessSpawnT = Date.now();
+  if (window.fanboxPty && typeof window.fanboxPty.bindTab === 'function') {
+    window.fanboxPty.bindTab({ tabId: sess.id, sid: sessId, source: 'explicit' }).catch(() => {});
+    claimed = false;
+  }
   term.input(sess.id, buildSessionResumeCmd(agent, sessId, model) + '\r');
   sess.xterm.focus();
-  syncSessTabTitles(); // tab 标题立即换成会话名
-  term.renderTabs(); // 立即更新 tab 引擎图标与持久化快照
+  syncSessTabTitles();
+  term.renderTabs();
   refreshSessionOpenState();
   scheduleSessRefresh();
 }
+// ==== /二开: win-agy ====
 
 async function launchNewSession(projPath, agent = 'claude') {
   if (!term.available()) { toast('内嵌终端不可用（网页版）——请用桌面 App 开新会话', true); return; }
@@ -2639,8 +2798,14 @@ function adoptLiveSessions() {
     if (!list) return;
     const cur = t.claudeSessionId ? byId.get(t.claudeSessionId) : null;
     if (t.claudeSessionId && (!cur || cur.open)) return; // 旧会话仍存活或不在当前列表时绝不盲目覆盖
-    const cand = list.find((x) => x.id !== t.claudeSessionId && x.open && (!t.sessionAgent || x.agent === t.sessionAgent) && !claimed.has(x.id) && x.lastT > (t.sessSpawnT || 0));
-    if (!cand) return;
+    const cands = list.filter((x) => x.id !== t.claudeSessionId && x.open && (!t.sessionAgent || x.agent === t.sessionAgent) && !claimed.has(x.id) && x.lastT > (t.sessSpawnT || 0));
+    if (!cands.length) return;
+    if (isWinPlatform()) {
+      // Windows 已有主进程锁+进程树精确绑定，仅在同项目单未绑 Tab 唯一命中时兜底，有歧义严禁猜绑
+      const sameProjUnbound = term.sessions.filter((x) => !x.dead && x.claudeProj === t.claudeProj && !x.claudeSessionId);
+      if (sameProjUnbound.length > 1 || cands.length > 1) return;
+    }
+    const cand = cands[0];
     if (!t.claudeSessionId || (cand.lastT > cur.lastT && cur.lastT < (t.sessSpawnT || 0) + 15000)) {
       t.claudeSessionId = cand.id;
       t.sessionAgent = cand.agent || t.sessionAgent || 'claude';
@@ -2708,6 +2873,7 @@ async function checkSessionTabsAlive() {
       if (Date.now() - (t.sessSpawnT || 0) < 15000) continue; // 刚开的 tab 给 15s 宽限（agent 可能还没起来）
       try {
         const h = await api('/api/session-host?id=' + encodeURIComponent(t.claudeSessionId) + '&agent=' + encodeURIComponent(t.sessionAgent || ''));
+        if (h && h.state === 'unknown') continue; // 探活异常绝不当作关闭，防误摘标
         if (h && h.ok && h.open) { t._aliveMiss = 0; continue; }
         if (h && h.ok && !h.open) {
           // 连续两次探测均未存活才摘标，防止偶发 lsof/ps 抖动误清 sessionAgent 反复拆装 WebGL
@@ -3321,23 +3487,33 @@ const agentsPop = {
     const on = new Set(agentState.enabled || AGENT_DEFAULTS);
     const pop = document.createElement('div');
     pop.className = 'agents-pop';
-    pop.innerHTML = `<div class="ap-head">一键启动的 coding agent</div>
+    const agyOnly = isAgyOnly();
+    const defFontName = isWinPlatform() ? 'Cascadia Mono' : 'PT Mono';
+    const curFontVal = localStorage.getItem('fb_term_font') === null ? defFontName : localStorage.getItem('fb_term_font');
+    const curWeight = String(term.fontWeight());
+    pop.innerHTML = `${agyOnly ? '' : `<div class="ap-head">一键启动的 coding agent</div>
       <div class="ap-list">${AGENT_REGISTRY.map((a) => `
         <label class="ap-row" data-id="${a.id}">
           <input type="checkbox" ${on.has(a.id) ? 'checked' : ''}>
           <span class="ap-ic" data-ic="${a.id}"></span>
           <span class="ap-name">${escapeHtml(a.label)}</span>
           <span class="ap-flag" data-flag="${a.id}"></span>
-        </label>`).join('')}</div>
-      <div class="ap-head ap-sub">终端渲染</div>
-      <label class="ap-row" data-webgl title="长时间中文输出偶发乱码时可关掉：改用兼容渲染（DOM），立即生效，稍慢但稳">
+        </label>`).join('')}</div>`}
+      <div class="ap-head${agyOnly ? '' : ' ap-sub'}">终端渲染</div>
+      <label class="ap-row" data-webgl title="核显异常或长中文输出偶发乱码时可关掉：改用兼容渲染（DOM），立即生效">
         <input type="checkbox" ${(() => { try { return localStorage.getItem('fanbox.noWebgl') === '1' ? '' : 'checked'; } catch { return 'checked'; } })()}>
         <span class="ap-name">WebGL 加速渲染</span>
       </label>
-      <div class="ap-row ap-font" title="字体名要和「字体册」里显示的一致（如 PT Mono / JetBrainsMono Nerd Font）；留空回到皮肤默认。改完立即对所有终端标签生效">
+      <div class="ap-row ap-font" title="系统已安装的等宽字体名（如 ${defFontName} / Consolas / JetBrainsMono Nerd Font）；留空回到皮肤默认。改完立即对所有终端标签生效">
         <span class="ap-name">字体</span>
-        <input type="text" class="ap-font-family" placeholder="皮肤默认" value="${escapeHtml(localStorage.getItem('fb_term_font') === null ? 'PT Mono' : localStorage.getItem('fb_term_font'))}" spellcheck="false">
+        <input type="text" class="ap-font-family" placeholder="皮肤默认" value="${escapeHtml(curFontVal)}" spellcheck="false">
         <input type="number" class="ap-font-size" min="9" max="32" step="1" value="${term.fontSize()}"> px
+      </div>
+      <div class="ap-row ap-font" title="调节终端字重（默认 500；低 DPI 屏 500 更清晰，高分屏可改 400）">
+        <span class="ap-name">字重</span>
+        <select class="ap-font-weight">
+          ${['300', '400', '500', '600', '700'].map((w) => `<option value="${w}"${curWeight === w ? ' selected' : ''}>${w}</option>`).join('')}
+        </select>
       </div>
       <div class="ap-row ap-font ap-bg" title="终端垫一张背景图，上面盖半透明黑蒙版——文字看得清，皮肤也在。选图后拖滑杆调蒙版深浅；「清除」回纯色背景">
         <span class="ap-name">皮肤</span>
@@ -3345,7 +3521,7 @@ const agentsPop = {
         <input type="range" class="ap-bg-mask" min="0" max="95" step="5" value="${term.bgMask()}" title="蒙版深浅">
         <button class="ghost-btn ap-bg-clear"${term.bgImage() ? '' : ' disabled'}>清除</button>
       </div>
-      <div class="ap-row ap-font ap-scroll" title="滚轮一格滚多少行的倍率（基准 2 行/格）：3 倍≈6 行，10 倍≈20 行。改完对所有终端标签立即生效；按住 Alt 滚再快 5 倍">
+      <div class="ap-row ap-font ap-scroll" title="滚轮一格滚多少行的倍率（1–15x）。改完对所有终端标签立即生效；按住 Alt 滚再快 5 倍">
         <span class="ap-name">滚速</span>
         <input type="range" class="ap-scroll-sens" min="1" max="15" step="1" value="${Number(localStorage.getItem('fb_term_scroll')) || 3}">
         <span class="ap-scroll-val">${Number(localStorage.getItem('fb_term_scroll')) || 3}x</span>
@@ -3354,24 +3530,30 @@ const agentsPop = {
         <input type="checkbox" ${term.cleanCopyEnabled() ? 'checked' : ''}>
         <span class="ap-name">复制清理空格与折行</span>
       </label>
-      <div class="ap-head ap-sub">Agent 互控</div>
-      <div class="ap-row" title="装进 ~/.claude/skills 后，翻箱终端里的 claude 就能指挥兄弟窗口：新开窗口 / 读输出 / 发指令 / 等结果">
+      <label class="ap-row" data-sb-guard title="agy 多行输入撑高覆写顶行时自动保护回滚历史，缩回/提交精准去重">
+        <input type="checkbox" ${term.scrollbackGuardEnabled() ? 'checked' : ''}>
+        <span class="ap-name">agy 多行防吞行守卫</span>
+      </label>
+      <div class="ap-head ap-sub">${agyOnly ? '维护与存档' : 'Agent 互控'}</div>
+      ${agyOnly ? '' : `<div class="ap-row" title="装进 ~/.claude/skills 后，翻箱终端里的 claude 就能指挥兄弟窗口：新开窗口 / 读输出 / 发指令 / 等结果">
         <span class="ap-name">fanbox-agent skill</span>
         <span class="ap-flag" data-skill-flag="fanbox-agent"></span>
-      </div>
+      </div>`}
       <div class="ap-row" data-snap-entry title="查看与清理 ~/.fanbox/snapshots 回合存档磁盘占用，或将当前项目回滚到之前某轮">
         <span class="ap-name">回合存档与空间清理</span>
         <span class="ap-flag" style="cursor:pointer">打开</span>
       </div>
-      <div class="ap-foot">勾选即生效 · 点「未装」复制安装命令<br>高级：~/.fanbox/config.json 的 agents 数组可自定义命令 / 加新 agent</div>`;
+      <div class="ap-foot">${agyOnly ? '纯 Antigravity (agy) 极简驾驶舱 · 设置即改即生效' : '勾选即生效 · 点「未装」复制安装命令<br>高级：~/.fanbox/config.json 的 agents 数组可自定义命令 / 加新 agent'}</div>`;
     document.body.appendChild(pop);
     const r = $('#agent-config').getBoundingClientRect();
     pop.style.top = Math.round(r.bottom + 6) + 'px';
     pop.style.right = Math.max(8, Math.round(window.innerWidth - r.right - 8)) + 'px';
     this.el = pop;
-    AGENT_REGISTRY.forEach(async (a) => { const el = pop.querySelector(`[data-ic="${a.id}"]`); const ic = await agentIconHtml(a.id); if (el) el.innerHTML = ic || `<span class="agent-abbr">${escapeHtml(a.label.slice(0, 2))}</span>`; });
-    this.markInstalled(pop);
-    this.markSkill(pop);
+    if (!agyOnly) {
+      AGENT_REGISTRY.forEach(async (a) => { const el = pop.querySelector(`[data-ic="${a.id}"]`); const ic = await agentIconHtml(a.id); if (el) el.innerHTML = ic || `<span class="agent-abbr">${escapeHtml(a.label.slice(0, 2))}</span>`; });
+      this.markInstalled(pop);
+      this.markSkill(pop);
+    }
     // ==== 二开: cockpit ==== 驾驶舱藏了文件状态栏，在设置面板留一个回合存档清理入口
     const snapRow = pop.querySelector('[data-snap-entry]');
     if (snapRow) snapRow.onclick = () => {
@@ -3413,10 +3595,22 @@ const agentsPop = {
       };
     }
     // ==== 二开: 终端复制净化开关（默认开启，右键留「复制原文」逃生口）====
+    const fwSel = pop.querySelector('.ap-font-weight');
+    if (fwSel) {
+      fwSel.onchange = () => {
+        term.setFont(undefined, undefined, fwSel.value);
+        toast('字重已切换为 ' + fwSel.value);
+      };
+    }
     const ccCb = pop.querySelector('[data-clean-copy] input');
     if (ccCb) ccCb.onchange = () => {
       term.setCleanCopy(ccCb.checked);
       toast(ccCb.checked ? '已开启终端复制空格与折行清理' : '已关闭终端复制清理（恢复原样复制）');
+    };
+    const sbCb = pop.querySelector('[data-sb-guard] input');
+    if (sbCb) sbCb.onchange = () => {
+      term.setScrollbackGuard(sbCb.checked);
+      toast(sbCb.checked ? '已开启 agy 内联多行防吞行守卫' : '已关闭 agy 防吞行守卫');
     };
     // ==== 二开 end ====
     pop.querySelectorAll('.ap-list .ap-row input').forEach((cb) => {
@@ -3635,15 +3829,18 @@ function bindEvents() {
   }, true);
   document.addEventListener('keydown', (e) => {
     if (!$('#replay-overlay').classList.contains('hidden')) return; // 录像回放开着时，交给它自己的快捷键
+    // ==== 二开: win-agy —— 全局前置 IME 组合输入门禁，严禁抢占中文输入法组合态 ====
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Escape' && $('#context-menu')) { closeContextMenu(); return; }
-    // ==== 二开: term-search 快捷键（⌘F 当前 Tab / ⌘⇧F 全部 Tab / ⌘G 翻跳 / Esc 关闭）====
+    const activeInTerm = !!document.activeElement?.closest('.xterm');
+    const activeInPreview = !!document.activeElement?.closest('#preview');
+    // ==== 二开: term-search 快捷键（Ctrl/⌘+F 当前 Tab / Shift+F 全部 Tab / Ctrl/⌘+G 与 F3 翻跳 / Esc 关闭）====
     if (typeof termSearch !== 'undefined') {
       const isMac = /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || '');
       const primary = isMac ? (e.metaKey && !e.ctrlKey) : (e.ctrlKey && !e.metaKey);
       if (primary && !e.altKey && (e.key === 'f' || e.key === 'F')) {
-        const inPreview = !!document.activeElement?.closest('#preview');
-        // 焦点在右侧预览/Monaco 时，⌘F 留给编辑器文件内查找；⌘⇧F 始终唤起跨 Tab 终端检索
-        if (e.shiftKey || !inPreview) {
+        // 焦点在右侧预览/Monaco 时放行给编辑器查找；Shift+F 始终唤起跨 Tab 终端检索
+        if (e.shiftKey || !activeInPreview) {
           if (term.available() && term.sessions.length) {
             e.preventDefault();
             termSearch.open(e.shiftKey ? 'all' : 'current');
@@ -3651,7 +3848,7 @@ function bindEvents() {
           }
         }
       }
-      if (primary && !e.altKey && (e.key === 'g' || e.key === 'G') && termSearch.isOpen()) {
+      if (((primary && !e.altKey && (e.key === 'g' || e.key === 'G')) || (!e.ctrlKey && !e.metaKey && !e.altKey && e.key === 'F3')) && termSearch.isOpen()) {
         e.preventDefault();
         termSearch.step(e.shiftKey ? -1 : 1);
         return;
@@ -3665,7 +3862,19 @@ function bindEvents() {
     // ==== /二开: term-search ====
     const cmdkOpen = !$('#cmdk').classList.contains('hidden');
     const lbOpen = !!document.querySelector('.lightbox');
-    if ((e.metaKey || e.ctrlKey) && e.key === 'k') { e.preventDefault(); cmdkOpen ? cmdk.close() : cmdk.open(); return; }
+    // Ctrl+Shift+P 任意焦点唤起全局文件搜；Ctrl+K 在 Windows 上仅非终端焦点唤起（避免抢终端内删至行尾）
+    if ((e.metaKey || e.ctrlKey) && e.shiftKey && !e.altKey && (e.key === 'p' || e.key === 'P')) {
+      e.preventDefault();
+      cmdkOpen ? cmdk.close() : cmdk.open();
+      return;
+    }
+    if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && (e.key === 'k' || e.key === 'K')) {
+      if (!isWinPlatform() || !activeInTerm) {
+        e.preventDefault();
+        cmdkOpen ? cmdk.close() : cmdk.open();
+        return;
+      }
+    }
     if (cmdkOpen) {
       if (e.key === 'Escape') cmdk.close();
       else if (e.key === 'ArrowDown') { e.preventDefault(); cmdk.move(1); }
@@ -3684,7 +3893,7 @@ function bindEvents() {
     if (e.key === 'Escape' && inInput) { document.activeElement.blur(); return; }
     if (e.key === 'Escape' && !$('#preview').classList.contains('hidden')) { closePreview(); return; }
     if ((e.metaKey || e.ctrlKey) && e.key === '[') { e.preventDefault(); goBack(); return; }
-    if ((e.metaKey || e.ctrlKey) && (e.key === 'b' || e.key === 'B') && !inInput) { e.preventDefault(); toggleSidebar(); return; }
+    if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && (e.key === 'b' || e.key === 'B') && (!inInput || (isAgyOnly() && inTerm))) { e.preventDefault(); toggleSidebar(); return; }
     if (inInput) return;
     // 主区键盘导航
     if (e.key === 'ArrowDown') { e.preventDefault(); moveCursor(state.cols); }
@@ -3713,6 +3922,14 @@ function applyTheme(skin, rerender = true) {
   document.querySelectorAll('#theme-switch .theme-seg button').forEach((b) => b.classList.toggle('active', b.dataset.skin === skin));
   if (typeof term !== 'undefined' && term.sessions.length) term.retheme();
   if (typeof mona !== 'undefined') mona.retheme();
+  if (isWinPlatform() && window.fanboxWin && typeof window.fanboxWin.setTitleBarOverlay === 'function') {
+    const isLight = skin === 'warm' || skin === 'editorial';
+    window.fanboxWin.setTitleBarOverlay({
+      color: '#00000000',
+      symbolColor: isLight ? '#1a1a18' : '#e4eef5',
+      height: 38,
+    }).catch(() => {});
+  }
   if (rerender && state.entries.length) {
     renderFiles();
     // 预览里的代码高亮配色随皮肤切换，重渲染当前选中项
@@ -4105,7 +4322,8 @@ const term = {
     const img = this.bgImage();
     if (img) {
       const m = (this.bgMask() / 100).toFixed(2);
-      host.style.backgroundImage = `linear-gradient(rgba(0,0,0,${m}), rgba(0,0,0,${m})), url("/fs${encodeURI(img)}")`;
+      const bgUrl = isWinPlatform() ? `/api/raw?path=${encodeURIComponent(img)}` : toFsUrlPath(img);
+      host.style.backgroundImage = `linear-gradient(rgba(0,0,0,${m}), rgba(0,0,0,${m})), url("${bgUrl}")`;
       host.style.backgroundSize = 'cover';
       host.style.backgroundPosition = 'center';
     } else {
@@ -4124,7 +4342,8 @@ const term = {
   fontFamily() {
     const fallback = getComputedStyle(document.documentElement).getPropertyValue('--font-term').trim() || 'monospace';
     const saved = localStorage.getItem('fb_term_font');
-    const user = (saved === null ? 'PT Mono' : saved).trim();
+    const defFont = isWinPlatform() ? 'Cascadia Mono' : 'PT Mono';
+    const user = (saved === null ? defFont : saved).trim();
     return user ? `"${user}", ${fallback}` : fallback;
   },
   fontSize() { return Math.max(9, Math.min(32, Number(localStorage.getItem('fb_term_fontsize')) || 18)); },
@@ -4215,39 +4434,70 @@ const term = {
       this.applyDock();
       $('#btn-terminal').classList.add('active');
       // ==== 二开: tab-schedules & multi-tab restore ==== 解除 16 标签硬上限至 50；仅激活态前景标签立即挂 WebGL，后台标签延迟按需挂（杜绝撞穿 Chromium 16 上限）
-      const tabsToRestore = (saved.tabs || []).slice(0, 50);
+      // ==== 二开: win-agy —— agyOnly 仅消费 agy 与裸 shell（缺 agent 不回退 claude），探活确认 closed 才绑定续接 ====
+      const rawTabs = (saved.tabs || []).slice(0, 50);
+      const tabsToRestore = isAgyOnly()
+        ? rawTabs.filter((t) => !t.sid || t.agent === 'agy')
+        : rawTabs;
       const wantIdx = (typeof saved.active === 'number' && saved.active >= 0 && saved.active < tabsToRestore.length) ? saved.active : 0;
+      const skippedExt = [];
       for (let idx = 0; idx < tabsToRestore.length; idx++) {
         const t = tabsToRestore[idx];
         const isWant = idx === wantIdx;
-        const sess = await this.newTab(t.cwd || undefined, t.sid ? (t.agent || 'claude') : '', this.validGroupId(t.gid), { deferWebgl: !isWant });
-        if (!sess || sess.dead) continue;
-        if (isWant) wantSess = sess;
-        if (t.file && t.file.path) sess.cockpitFile = cockpitPreview.entryOf(t.file.path, t.file);
         if (t.sid) {
-          const agent = t.agent || 'claude';
+          const agent = t.agent || (isAgyOnly() ? 'agy' : 'claude');
+          let hostState = 'closed';
+          try {
+            const h = await api('/api/session-host?id=' + encodeURIComponent(t.sid) + '&agent=' + encodeURIComponent(agent));
+            if (h && h.state) hostState = h.state;
+            else if (h && h.open && !h.termId) hostState = 'external';
+          } catch {
+            if (isWinPlatform()) hostState = 'unknown';
+          }
+          if (hostState !== 'closed') {
+            // 外部已开或探活未知：绝不建空 shell 贴错该 sid，避免被侧栏误跳转
+            skippedExt.push(t.title || t.sid.slice(0, 8));
+            continue;
+          }
+          let claimed = false;
+          if (window.fanboxPty && typeof window.fanboxPty.claimOpen === 'function') {
+            const c = await window.fanboxPty.claimOpen(t.sid);
+            if (c && !c.ok) continue;
+            claimed = true;
+          }
+          const sess = await this.newTab(t.cwd || undefined, agent, this.validGroupId(t.gid), { deferWebgl: !isWant });
+          if (!sess || sess.dead) {
+            if (claimed && window.fanboxPty && typeof window.fanboxPty.releaseOpen === 'function') window.fanboxPty.releaseOpen(t.sid).catch(() => {});
+            continue;
+          }
+          if (isWant) wantSess = sess;
+          if (t.file && t.file.path) sess.cockpitFile = cockpitPreview.entryOf(t.file.path, t.file);
           sess.claudeSessionId = t.sid;
           sess.sessionAgent = agent;
           sess.sessionModel = t.model || '';
           sess.claudeProj = t.cwd || sess.startDir;
-          sess.sessSpawnT = Date.now() + 15000; // 多标签并发拉起，给足 30s 启动宽限期防误摘标签
+          sess.sessSpawnT = Date.now() + 15000;
           if (t.title) sess.title = t.title;
-          let extOpen = false;
-          try {
-            const h = await api('/api/session-host?id=' + encodeURIComponent(t.sid) + '&agent=' + encodeURIComponent(agent));
-            if (h && h.open && !h.termId) extOpen = true;
-          } catch { /* */ }
-          if (!extOpen) {
-            this.input(sess.id, buildSessionResumeCmd(agent, t.sid, t.model || '') + '\r');
-            resumedAny = true;
-            // ==== 二开: tab-schedules ==== 仅对未过期且由本窗口重启拉起的 agy 会话挂入待重挂队列（过期一次性任务静默跳过）
-            if (agent === 'agy' && Array.isArray(t.schedules) && t.schedules.length) {
-              const valid = this.filterPendingSchedules(t.schedules);
-              if (valid.length) sess._pendingSchedules = valid;
-            }
+          if (window.fanboxPty && typeof window.fanboxPty.bindTab === 'function') {
+            window.fanboxPty.bindTab({ tabId: sess.id, sid: t.sid, source: 'explicit' }).catch(() => {});
           }
+          this.input(sess.id, buildSessionResumeCmd(agent, t.sid, t.model || '') + '\r');
+          resumedAny = true;
+          if (agent === 'agy' && Array.isArray(t.schedules) && t.schedules.length) {
+            const valid = this.filterPendingSchedules(t.schedules);
+            if (valid.length) sess._pendingSchedules = valid;
+          }
+        } else {
+          const sess = await this.newTab(t.cwd || undefined, '', this.validGroupId(t.gid), { deferWebgl: !isWant });
+          if (!sess || sess.dead) continue;
+          if (isWant) wantSess = sess;
+          if (t.file && t.file.path) sess.cockpitFile = cockpitPreview.entryOf(t.file.path, t.file);
         }
       }
+      if (skippedExt.length) {
+        setTimeout(() => toast(`${skippedExt.length} 个会话已在外部打开或状态未明，已跳过续接防冲突`), 900);
+      }
+      // ==== /二开: win-agy ====
     } finally {
       this._restoring = false;
     }
@@ -4305,44 +4555,61 @@ const term = {
     return this.newTab(dir, agentHint);
   },
   // 拖拽文件/文件夹进来：把 shell 转义后的路径插入活动终端（作为 agent 上下文）
-  insertPath(p) {
+  // ==== 二开: win-agy —— 锁目标 targetTabId，区分裸 shell (PowerShell 单引号) 与 agy 输入框引用 ====
+  formatPathForTab(sess, fp) {
+    const raw = String(fp || '');
+    if (!isWinPlatform()) return shQuote(raw);
+    const isAgent = !!(sess && (sess.claudeSessionId || sess.sessionAgent === 'agy' || sess.claudeProj));
+    if (isAgent) {
+      // agy TUI 输入框按空格/括号分词，含空格或特殊字符时用双引号包裹字面路径
+      return /[\s()&^%!]/.test(raw) ? `"${raw.replace(/"/g, '\\"')}"` : raw;
+    }
+    return shQuote(raw);
+  },
+  insertPath(p, targetTabId) {
     if (!this.available()) { openWith(dirOf(p), 'terminal'); return; }
     const wasHidden = $('#terminal-panel').classList.contains('hidden');
     if (wasHidden) this.open();
-    const write = () => { if (this.active) this.input(this.active, shQuote(p) + ' '); const s = this.sessions.find((x) => x.id === this.active); if (s) s.xterm.focus(); };
+    const tid = targetTabId || this.active;
+    const write = () => {
+      const s = this.sessions.find((x) => x.id === tid && !x.dead) || this.sessions.find((x) => x.id === this.active && !x.dead);
+      if (s) {
+        this.input(s.id, this.formatPathForTab(s, p) + ' ');
+        s.xterm.focus();
+      }
+    };
     if (wasHidden) setTimeout(write, 280); else write();
   },
-  // ⌘V / 右键粘贴：文字照常粘。网页、微信里复制的图片在剪贴板上没有路径，
-  // navigator.clipboard 只看得见文字，于是这类粘贴一直是「按了没反应」——
-  // 走主进程把位图落盘成临时 png，再把路径插进去，终端里的 agent 就能读到那张图了。
-  async pasteInto(xterm) {
-    this.pastedAt = Date.now(); // 同步打点：⌘V 还会顺着系统「编辑>粘贴」再触发一次 paste 事件，让那边认出是同一次
+  async pasteInto(xterm, targetTabId) {
+    this.pastedAt = Date.now();
+    // 触发瞬间锁定目标 Tab，防异步等待剪贴板期间用户切 Tab 粘错窗口
+    const lockedId = targetTabId || (this.sessions.find((x) => x.xterm === xterm) || {}).id || this.active;
     const bridge = window.fanboxClipboard && window.fanboxClipboard.readForPaste;
-    if (!bridge) { // 浏览器版没有主进程桥，退回纯文字
-      try { const t = await navigator.clipboard.readText(); if (t) xterm.paste(t); } catch { /* 无权限时走 Electron 菜单兜底 */ }
+    if (!bridge) {
+      try { const t = await navigator.clipboard.readText(); if (t) xterm.paste(t); } catch { /* */ }
       return;
     }
     const r = await bridge().catch(() => null);
     if (!r) return;
-    if (r.kind === 'text') { xterm.paste(r.text); return; }
-    if (r.kind === 'image' || r.kind === 'file') {
-      // ==== 二开: 图片粘贴贴近 Warp 的 [image] 观感 ====
-      // 落盘路径已由主进程桥准备好；喂给 claude 的是「路径整行」——交互式 TUI 看到路径会调 Read 读图。
-      // 回显带 [image] 前缀让用户一眼知道这是张图、不是误粘的文字路径（claude TUI 里 [image N] 是 Warp 私有协议，
-      // 真·claude CLI 复刻不了，这里取观感、用 claude 认的路径引用）
-      const s = this.sessions.find((x) => x.id === this.active);
-      if (s && !s.dead) {
-        this.input(s.id, (r.kind === 'image' ? '[image] ' : '') + r.path + ' ');
-        s.xterm.focus();
-        toast(r.kind === 'image' ? '图片已存盘，路径已喂给 agent' : '文件路径已插入终端');
-      } else {
-        toast('先开一个终端再粘贴', true);
-      }
+    const s = this.sessions.find((x) => x.id === lockedId && !x.dead);
+    if (!s) { toast('目标终端已关闭，已取消粘贴', true); return; }
+    if (r.kind === 'text') { s.xterm.paste(r.text); return; }
+    if (r.kind === 'image' || r.kind === 'file' || r.kind === 'files') {
+      const list = Array.isArray(r.paths) && r.paths.length ? r.paths : (r.path ? [r.path] : []);
+      if (!list.length) { toast('剪贴板文件列表为空'); return; }
+      const formatted = list.map((fp) => {
+        if (r.kind === 'image') return '[image] ' + (isWinPlatform() ? this.formatPathForTab(s, fp) : fp);
+        return isWinPlatform() ? this.formatPathForTab(s, fp) : fp;
+      }).join(' ') + ' ';
+      this.input(s.id, formatted);
+      s.xterm.focus();
+      toast(r.kind === 'image' ? '图片已存盘，路径已喂给 agent' : (list.length > 1 ? `已插入 ${list.length} 个文件路径` : '文件路径已插入终端'));
       return;
     }
     if (r.kind === 'error') toast('读剪贴板失败：' + (r.error || ''), true);
     else toast('剪贴板是空的');
   },
+  // ==== /二开: win-agy ====
   // 一键在终端启动 coding agent：当前标签是空闲 shell 就地启动；正跑着东西（claude/codex/任何前台程序）
   // 则新开标签，不打断也不把命令打进别的程序里
   async launchAgent(cmd) {
@@ -4378,8 +4645,8 @@ const term = {
     try {
       const r = await window.fanboxPty.proc(s.id);
       if (!r || !r.ok || !r.proc) return false;
-      const name = String(r.proc).split('/').pop().replace(/^-/, '').toLowerCase();
-      return ['zsh', 'bash', 'fish', 'sh', 'dash', 'tcsh', 'nu', 'pwsh', 'powershell.exe', 'cmd.exe'].includes(name);
+      const name = String(r.proc).split(/[\\/]/).pop().replace(/^-/, '').replace(/\.exe$/i, '').toLowerCase();
+      return ['zsh', 'bash', 'fish', 'sh', 'dash', 'tcsh', 'nu', 'pwsh', 'powershell', 'cmd'].includes(name);
     } catch { return false; }
   },
   // 把预览里选中的文字作为「上下文」喂给终端 agent：带文件出处 + 围栏，bracketed paste 防逐行误提交
@@ -4429,21 +4696,36 @@ const term = {
   // 误认作 C1 ST 提前截断 URI（末尾带 U+FFFD），并把后半截 URI 漏到屏幕上；折行续段也会保留同 linkId 的完整兄弟 URI。
   decodeOscFilePath(uri) {
     const u = String(uri || '').trim();
-    let pathname = '', hash = '';
+    let pathname = '', host = '', hash = '';
     try {
       const parsed = new URL(u);
       if (parsed.protocol !== 'file:') return null;
+      host = parsed.hostname || '';
       pathname = parsed.pathname || '';
       hash = /^#L\d+/i.test(parsed.hash) ? parsed.hash : '';
     } catch {
       if (!/^file:\/\//i.test(u)) return null;
       const mh = u.match(/(#L\d+(?:-L?\d+)?)$/i);
       hash = mh ? mh[1] : '';
-      pathname = u.replace(/^file:\/\/(localhost)?/i, '').replace(/#.*$/, '');
+      const rest = u.replace(/^file:\/\//i, '').replace(/#.*$/, '');
+      if (/^localhost\//i.test(rest)) pathname = rest.slice('localhost'.length);
+      else if (rest.startsWith('/')) pathname = rest;
+      else {
+        const si = rest.indexOf('/');
+        if (si > 0) { host = rest.slice(0, si); pathname = rest.slice(si); }
+        else pathname = rest;
+      }
     }
     let p = pathname;
     try { p = decodeURIComponent(p); } catch {
       p = p.replace(/%[0-9a-fA-F]{2}/g, (m) => { try { return decodeURIComponent(m); } catch { return m; } });
+    }
+    if (isWinPlatform()) {
+      if (host && host.toLowerCase() !== 'localhost') {
+        p = '\\\\' + host + p.replace(/\//g, '\\');
+      } else if (/^\/[A-Za-z]:[\\/]/.test(p)) {
+        p = p.slice(1).replace(/\//g, '\\');
+      }
     }
     return { path: p, hash };
   },
@@ -4587,11 +4869,11 @@ const term = {
           return;
         }
         if (parsed.protocol === 'file:' && id) {
-          const hash = /^#L\d+/i.test(parsed.hash) ? parsed.hash : '';
-          const fileUri = 'file://' + parsed.pathname + hash;
+          const dec = this.decodeOscFilePath(u);
+          const fileArg = dec ? (dec.path + (dec.hash || '')) : ('file://' + parsed.pathname + (/^#L\d+/i.test(parsed.hash) ? parsed.hash : ''));
           // ==== 二开: osc8-repair ==== 仅在检测到截断 URI（含 U+FFFD）时提取同 linkId 兄弟 URI 与屏幕漏出文本
           const oscRepair = (u.includes('\uFFFD') || /%ef%bf%bd/i.test(u)) ? this.inspectOscFileLink(id, u, range) : null;
-          this.openTermPath(id, fileUri, '', range && range.end ? range.end.y - 1 : undefined, oscRepair ? { oscRepair } : undefined);
+          this.openTermPath(id, fileArg, '', range && range.end ? range.end.y - 1 : undefined, oscRepair ? { oscRepair } : undefined);
         }
       },
     };
@@ -4603,12 +4885,20 @@ const term = {
     let p = String(raw).replace(/^['"]+/, '').replace(/[)\]'"`,:;]+$/, '');
     // ==== 二开: cockpit ==== 兼容 file:// URI 与末尾 :line(:col) / #Lline 行号后缀；基准目录取该 tab 自身目录
     if (/^file:\/\//i.test(p)) {
-      try { p = decodeURIComponent(p.replace(/^file:\/\/(localhost)?/i, '')); } catch { p = p.replace(/^file:\/\/(localhost)?/i, ''); }
+      const dec = this.decodeOscFilePath(p);
+      if (dec) p = dec.path + (dec.hash || '');
+      else {
+        try { p = decodeURIComponent(p.replace(/^file:\/\/(localhost)?/i, '')); } catch { p = p.replace(/^file:\/\/(localhost)?/i, ''); }
+        if (isWinPlatform() && /^\/[A-Za-z]:[\\/]/.test(p)) p = p.slice(1).replace(/\//g, '\\');
+      }
+    } else if (isWinPlatform() && /^\/[A-Za-z]:[\\/]/.test(p)) {
+      p = p.slice(1).replace(/\//g, '\\');
     }
     const oscRep = opts && opts.oscRepair;
     let lineJump = 0;
     const mLine = p.match(/^(.+?)(?::(\d+)(?::\d+)?|#L(\d+)(?:-L?\d+)?)$/);
-    if (mLine) { p = mLine[1]; lineJump = Number(mLine[2] || mLine[3]) || 0; }
+    // 跳过 Windows 盘符冒号本身（例如 C: 不可能匹配 \d+，但防单字符边界）
+    if (mLine && !(isWinPlatform() && /^[A-Za-z]$/.test(mLine[1]))) { p = mLine[1]; lineJump = Number(mLine[2] || mLine[3]) || 0; }
     else { const mt = String(tail || '').match(/^:(\d+)/); if (mt) lineJump = Number(mt[1]) || 0; }
     // ==== 二开: osc8-repair ==== 从漏出尾段或同 linkId 兄弟 URI 兜底提取 #L 行号跳转
     if (!lineJump && oscRep) {
@@ -4620,11 +4910,13 @@ const term = {
     let cwd = (ownSess && (ownSess.claudeProj || ownSess.cwd || ownSess.startDir)) || state.cwd;
     try { const r0 = await window.fanboxPty.cwd(id); if (r0 && r0.ok && r0.cwd) cwd = r0.cwd; } catch { /* */ }
     let candidate = p;
-    const isRel = !p.startsWith('/') && !p.startsWith('~');
+    const isRel = !isAbsPath(p);
     if (isRel) {
-      candidate = (cwd || '').replace(/\/$/, '') + '/' + p.replace(/^\.\//, '');
+      const sep = isWinPlatform() ? '\\' : '/';
+      const baseDir = (cwd || '').replace(/[\\/]+$/, '');
+      candidate = baseDir + sep + p.replace(/^\.[\\/]/, '');
     }
-    const name = p.replace(/\/+$/, '').split('/').pop(); // 去掉目录结尾 / 再取 basename，否则名为空 basename 搜索失效
+    const name = p.replace(/[\\/]+$/, '').split(/[\\/]/).pop();
     // 回扫 scrollback：agent 生成文件时几乎总打印过全路径（裸文件名常常不在 cwd 下），比模糊搜索可信
     let alt = isRel ? this.scanScrollbackFor(id, name, rowHint) : '';
     // ==== 二开: osc8-repair ==== 组装截断链接精确候选（兄弟 URI / 兄弟 URI+尾段 / 绝对可见路径 / 同前缀同目录可见名）
@@ -4646,10 +4938,11 @@ const term = {
       }
       const lbl = (oscRep.visibleLabel || '').trim();
       if (lbl) {
-        if (lbl.startsWith('/') || lbl.startsWith('~/')) addAlt(lbl);
-        else if (!lbl.includes('/') && prefix.includes('/')) {
-          const segPrefix = prefix.endsWith('/') ? '' : prefix.split('/').pop();
-          if (segPrefix && lbl.startsWith(segPrefix)) addAlt(dirOf(prefix) + '/' + lbl);
+        if (isAbsPath(lbl)) addAlt(lbl);
+        else if (!/[\\/]/.test(lbl) && /[\\/]/.test(prefix)) {
+          const segPrefix = /[\\/]$/.test(prefix) ? '' : prefix.split(/[\\/]/).pop();
+          const sep = isWinPlatform() ? '\\' : '/';
+          if (segPrefix && lbl.startsWith(segPrefix)) addAlt(dirOf(prefix).replace(/[\\/]+$/, '') + sep + lbl);
         }
       }
       if (altCands.length) alt = altCands.concat(alt ? alt.split('\n') : []).slice(0, 6).join('\n');
@@ -4663,16 +4956,46 @@ const term = {
     const r = await api(`/api/locate?path=${q(candidate)}&name=${q(name)}&root=${q(cwd || state.home)}&tail=${q(tail || '')}&alt=${q(alt)}&roots=${q(roots.join('\n'))}${oscQuery}`);
     const dispName = (oscRep && oscRep.visibleLabel) ? oscRep.visibleLabel : name.replace(/\uFFFD/g, '');
     if (!r.found) { toast('没找到「' + (dispName || name) + '」', true); return; }
-    if (r.isDir) { navigate(r.path); toast('已跳到目录：' + baseOf(r.path)); return; }
-    if (cockpitOn()) {
-      const e = cockpitPreview.entryOf(r.path, r.entry);
+    const openResolved = async (hit) => {
+      if (hit.isDir) { navigate(hit.path); toast('已跳到目录：' + baseOf(hit.path)); return; }
+      if (cockpitOn()) {
+        const e = cockpitPreview.entryOf(hit.path, hit.entry);
+        if (lineJump > 0) e._lineJump = lineJump;
+        if (ownSess) ownSess.cockpitFile = e;
+        recordRecent(hit.path);
+        if (this.active === id) await openPreview(e);
+        toast(hit.viaSearch ? '已打开匹配项「' + baseOf(hit.path) + '」' : (hit.viaScrollback ? '已按会话里出现过的路径打开' : '已在右侧展开'));
+        return;
+      }
+      await navigate(dirOf(hit.path));
+      const e = state.entries.find((x) => x.path === hit.path) || { path: hit.path, name: baseOf(hit.path), kind: 'text', isDir: false };
       if (lineJump > 0) e._lineJump = lineJump;
-      if (ownSess) ownSess.cockpitFile = e;
-      recordRecent(r.path);
-      if (this.active === id) await openPreview(e);
-      toast(r.viaSearch ? '未精确命中，已打开最接近的「' + baseOf(r.path) + '」' : (r.viaScrollback ? '已按会话里出现过的路径打开' : '已在右侧展开'));
+      applySelection(hit.path); openPreview(e); recordRecent(hit.path);
+      toast(hit.viaSearch ? '已打开匹配项「' + baseOf(hit.path) + '」' : (hit.viaScrollback ? '已按会话里出现过的路径打开' : '已打开'));
+    };
+    // 模糊命中多个同名文件时弹出候选列表，避免静默盲开错文件
+    if (r.viaSearch && Array.isArray(r.candidates) && r.candidates.length > 1) {
+      document.querySelectorAll('.path-pick-pop').forEach((el) => el.remove());
+      const pop = document.createElement('div');
+      pop.className = 'path-pick-pop';
+      pop.innerHTML = `<div class="pp-head">找到 ${r.candidates.length} 个同名项「${escapeHtml(baseOf(r.path))}」，请选择要预览的文件</div>`;
+      r.candidates.forEach((c) => {
+        const b = document.createElement('button');
+        b.className = 'pp-item';
+        b.textContent = tilde(c.path);
+        b.title = c.path;
+        b.onclick = () => { pop.remove(); openResolved({ ...c, viaSearch: true }); };
+        pop.appendChild(b);
+      });
+      document.body.appendChild(pop);
+      pop.style.left = Math.max(16, Math.round((window.innerWidth - pop.offsetWidth) / 2)) + 'px';
+      pop.style.top = Math.max(56, Math.round(window.innerHeight * 0.22)) + 'px';
+      const closePop = (ev) => { if (!pop.contains(ev.target)) { pop.remove(); document.removeEventListener('mousedown', closePop, true); } };
+      document.addEventListener('mousedown', closePop, true);
       return;
     }
+    await openResolved(r);
+    return;
     await navigate(dirOf(r.path));
     const e = state.entries.find((x) => x.path === r.path) || { path: r.path, name: baseOf(r.path), kind: 'text', isDir: false };
     if (lineJump > 0) e._lineJump = lineJump;
@@ -4687,7 +5010,7 @@ const term = {
     if (!s || !name) return '';
     const buf = s.xterm.buffer.active;
     const esc = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const re = new RegExp('(?:~|/)(?:[^\\s\'"`()]*/)?' + esc + '(?=$|[\\s\'"`)\\],:;。，）】、？！；：])', 'gu');
+    const re = new RegExp('(?:~|/|[A-Za-z]:[\\\\/]|\\\\\\\\[^\\\\\\s]+\\\\[^\\\\\\s]+[\\\\/])(?:[^\\s\'"`()]*[\\\\/])?' + esc + '(?=$|[\\s\'"`)\\],:;。，）】、？！；：])', 'gu');
     const hits = [];
     let row = Math.min(fromRow == null ? buf.length - 1 : fromRow, buf.length - 1);
     let budget = 2000;
@@ -4764,6 +5087,8 @@ const term = {
       // ==== 二开: 滚轮一格多滚几行（默认 3 倍≈9 行/格），Alt+滚轮再加速 5 倍翻长输出
       scrollSensitivity: Number(localStorage.getItem('fb_term_scroll')) || 3,
       fastScrollSensitivity: 5, // 按住 Alt 滚 = scrollSensitivity × 5
+      // ==== 二开: win-agy —— Windows ConPTY 显式配置（防止窗口缩放/切并排丢回滚行）====
+      ...(isWinPlatform() ? { windowsPty: { backend: 'conpty', buildNumber: (window.fanboxEnv && window.fanboxEnv.windowsBuild) || 19041 } } : {}),
       // ==== 二开: OSC 8 超链接接管 ====
       linkHandler: this.oscLinkHandler(id),
     });
@@ -4795,7 +5120,9 @@ const term = {
         const dims = (() => { try { return xterm._core._renderService.dimensions.css.cell; } catch { return null; } })();
         const cellH = (dims && dims.height) || 20, cellW = (dims && dims.width) || 10;
         const mult = ev.altKey ? sens * 5 : sens; // Alt 快滚保持 ×5 约定
-        sess._wheelAcc = (sess._wheelAcc || 0) + (ev.deltaY / cellH) * mult;
+        // Windows 鼠标滚轮每格常上报 ±100~120px，按 1/3 基准归一化以免默认 3x 过冲
+        const baseStep = (isWinPlatform() && Math.abs(ev.deltaY) >= 80) ? (ev.deltaY / 100) * 1.6 : (ev.deltaY / cellH);
+        sess._wheelAcc = (sess._wheelAcc || 0) + baseStep * mult;
         const lines = Math.trunc(sess._wheelAcc);
         if (lines) {
           sess._wheelAcc -= lines;
@@ -4832,6 +5159,40 @@ const term = {
       this.input(id, d);
     });
     xterm.onResize(({ cols, rows }) => { sess.lastInput = Date.now(); sess._outSeq = (sess._outSeq || 0) + 1; window.fanboxPty.resize(id, cols, rows); }); // resize 引发的 TUI 重绘不算 agent 干活
+    // ==== 二开: win-agy —— 监听 PowerShell OSC 9;9 与 OSC 7 实时同步真实 cwd（零子进程开销）====
+    if (xterm.parser && typeof xterm.parser.registerOscHandler === 'function') {
+      const applyOscCwd = (newCwd) => {
+        const clean = String(newCwd || '').trim();
+        if (!clean || !isAbsPath(clean)) return;
+        if (sess.cwd !== clean) {
+          sess.cwd = clean;
+          if (!sess.claudeSessionId) {
+            sess.title = baseOf(clean) || sess.title;
+            this.renderTabs();
+          }
+          if (window.fanboxPty && typeof window.fanboxPty.updateCwd === 'function') {
+            window.fanboxPty.updateCwd(id, clean);
+          }
+        }
+      };
+      xterm.parser.registerOscHandler(9, (data) => {
+        if (typeof data === 'string' && data.startsWith('9;')) {
+          let dir = data.slice(2).replace(/^"|"$/g, '').trim();
+          if (dir) applyOscCwd(dir);
+          return true;
+        }
+        return false;
+      });
+      xterm.parser.registerOscHandler(7, (data) => {
+        if (typeof data === 'string' && /^file:\/\//i.test(data)) {
+          const dec = this.decodeOscFilePath(data);
+          if (dec && dec.path) applyOscCwd(dec.path);
+          return true;
+        }
+        return false;
+      });
+    }
+    // ==== /二开: win-agy ====
     window.fanboxPty.resize(id, xterm.cols, xterm.rows); // spawn 等待期间 fit 过的 resize 事件无人监听会丢：补发一次对齐 PTY
 
     // #66 豆包等输入法的中文标点不走组合（keyCode 不是 229）：xterm 在 keydown 就按键位发出英文 , . 并拦下默认行为，
@@ -4846,84 +5207,93 @@ const term = {
       this.input(id, ev.data);
     }, true);
     // 自定义键盘处理：⌘C 有选中文本则复制，否则发 SIGINT；⌘V 粘贴；⌘+/⌘-/⌘0 字体缩放
+    // ==== 二开: win-agy —— 统一 IME 前置门禁 + Windows 完整快捷键矩阵（防 keyup 重复触发）====
     xterm.attachCustomKeyEventHandler((e) => {
+      // 严禁抢占中文输入法组合态
+      if (e.isComposing || e.keyCode === 229) return true;
       if (e.type === 'keydown') {
         punct = null;
-        if (!e.metaKey && !e.ctrlKey && !e.altKey && !e.isComposing && e.keyCode !== 229 && e.key.length === 1 && /[^\p{L}\p{N}\s]/u.test(e.key)) { punct = e.key; return false; }
+        if (!e.metaKey && !e.ctrlKey && !e.altKey && e.key.length === 1 && /[^\p{L}\p{N}\s]/u.test(e.key)) { punct = e.key; return false; }
       } else if (e.type === 'keypress') punct = null;
       else if (e.type === 'keyup' && punct) { const k = punct; punct = null; this.input(id, k); }
       const cmd = e.metaKey || e.ctrlKey;
-      if (cmd && (e.key === 'c' || e.key === 'C')) {
+      const isMac = /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || '');
+      const primary = isMac ? (e.metaKey && !e.ctrlKey) : (e.ctrlKey && !e.metaKey);
+      // Ctrl+C（有选区复制净化 / 无选区透传 SIGINT）& Ctrl+Shift+C
+      if (cmd && !e.altKey && (e.key === 'c' || e.key === 'C')) {
         if (xterm.hasSelection()) {
-          // 有选中 → 复制到剪贴板，不发给 PTY
-          try {
-            // ==== 二开: 终端复制净化 ====
-            const sel = term.getCleanedSelection(sess, xterm);
-            // ==== 二开 end ====
-            navigator.clipboard.writeText(sel);
-            xterm.clearSelection();
-          } catch { /* 剪贴板不可用时走菜单兜底 */ }
+          if (e.type === 'keydown') {
+            try {
+              const sel = term.getCleanedSelection(sess, xterm);
+              navigator.clipboard.writeText(sel);
+              xterm.clearSelection();
+            } catch { /* */ }
+          }
           e.preventDefault();
           return false;
         }
-        // 无选中 → 正常发送 SIGINT (⌘C 本来的行为)
+        if (e.shiftKey) { e.preventDefault(); return false; }
         return true;
       }
-      if (cmd && (e.key === 'v' || e.key === 'V')) {
-        // ⌘V 粘贴：文字/图片/文件都收（图片和文件落成路径）
+      // Ctrl+V / Ctrl+Shift+V（仅 keydown 触发一次，锁定当前 sess.id）
+      if (cmd && !e.altKey && (e.key === 'v' || e.key === 'V')) {
         e.preventDefault();
-        term.pasteInto(xterm);
+        if (e.type === 'keydown') term.pasteInto(xterm, sess.id);
         return false;
       }
-      // ==== 二开: term-search 终端内快捷键拦截（macOS 仅拦 ⌘F/⌘⇧F/⌘G，不抢终端 Ctrl+F 光标右移）====
+      // Ctrl+Shift+P 任意焦点唤起全局文件搜；agyOnly 下 Ctrl+B 折叠侧栏
+      if (primary && e.shiftKey && !e.altKey && (e.key === 'p' || e.key === 'P')) {
+        e.preventDefault();
+        if (e.type === 'keydown') { const open = !$('#cmdk').classList.contains('hidden'); open ? cmdk.close() : cmdk.open(); }
+        return false;
+      }
+      if (isAgyOnly() && primary && !e.shiftKey && !e.altKey && (e.key === 'b' || e.key === 'B')) {
+        e.preventDefault();
+        if (e.type === 'keydown') toggleSidebar();
+        return false;
+      }
+      // 终端检索：Ctrl+F / Ctrl+Shift+F / Ctrl+G / F3
       if (typeof termSearch !== 'undefined') {
-        const isMac = /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || '');
-        const primary = isMac ? (e.metaKey && !e.ctrlKey) : (e.ctrlKey && !e.metaKey);
         if (primary && !e.altKey && (e.key === 'f' || e.key === 'F')) {
-          if (isMac || e.shiftKey) {
-            e.preventDefault();
-            if (e.type === 'keydown') termSearch.open(e.shiftKey ? 'all' : 'current');
-            return false;
-          }
+          e.preventDefault();
+          if (e.type === 'keydown') termSearch.open(e.shiftKey ? 'all' : 'current');
+          return false;
         }
-        if (primary && !e.altKey && (e.key === 'g' || e.key === 'G') && termSearch.isOpen()) {
+        if (((primary && !e.altKey && (e.key === 'g' || e.key === 'G')) || (!e.ctrlKey && !e.metaKey && !e.altKey && e.key === 'F3')) && termSearch.isOpen()) {
           e.preventDefault();
           if (e.type === 'keydown') termSearch.step(e.shiftKey ? -1 : 1);
           return false;
         }
       }
-      // ==== /二开: term-search ====
-      // ==== 二开: ⌘+Enter / Shift+Enter 换行（claude TUI 默认 Enter 是提交）====
-      // 发送 ESC+CR（=Option+Enter 在 iTerm/VS Code 里的等价序列），claude 收到后换行不提交。
-      // 只在 keydown 发送——handler 对同一次按键会收到 keydown/keyup 两个事件，不过滤会换两行
-      if ((e.metaKey || e.shiftKey) && (e.key === 'Enter' || e.key === 'Return')) {
+      // Shift+Enter / Ctrl+Enter / Cmd+Enter 换行不误提交
+      if ((e.metaKey || e.shiftKey || (isWinPlatform() && e.ctrlKey)) && !e.altKey && (e.key === 'Enter' || e.key === 'Return')) {
         e.preventDefault();
         if (e.type === 'keydown') term.input(sess.id, '\x1b\r');
         return false;
       }
-      // ==== 二开: 三引擎输入框 ↑/↓ 边界增强（Claude Code + Antigravity + Devin）==== 首/末行不在行首/行尾时先到行首/行尾，再按才翻历史
-      if (!cmd && !e.altKey && !e.shiftKey && !e.isComposing && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+      // 输入框 ↑/↓ 边界增强
+      if (!cmd && !e.altKey && !e.shiftKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
         const seq = term.arrowBoundary(sess, xterm, e.key);
         if (seq) {
           e.preventDefault();
-          if (e.type === 'keydown') term.input(sess.id, seq); // 只在 keydown 发，keyup 不重复
+          if (e.type === 'keydown') term.input(sess.id, seq);
           return false;
         }
         return true;
       }
-      if (cmd && (e.key === '=' || e.key === '+' || e.key === '0')) {
+      if (cmd && !e.altKey && (e.key === '=' || e.key === '+' || e.key === '0')) {
         e.preventDefault();
-        const delta = e.key === '0' ? 0 : (e.key === '=' || e.key === '+' ? 1 : -1);
-        term.adjustFont(sess, delta);
+        if (e.type === 'keydown') term.adjustFont(sess, e.key === '0' ? 0 : 1);
         return false;
       }
-      if (cmd && e.key === '-') {
+      if (cmd && !e.altKey && e.key === '-') {
         e.preventDefault();
-        term.adjustFont(sess, -1);
+        if (e.type === 'keydown') term.adjustFont(sess, -1);
         return false;
       }
       return true;
     });
+    // ==== /二开: win-agy ====
 
     // ==== 二开: 点击终端输入框任意位置移动光标（覆盖 Claude Code / Antigravity / Devin）====
     this.bindInputClick(sess);
@@ -4959,7 +5329,7 @@ const term = {
           try { navigator.clipboard.writeText(copyVal); toast(isUrl ? '已复制链接' : '已复制路径'); } catch {}
         }});
       }
-      items.push({ label: '粘贴', fn: () => term.pasteInto(xterm) });
+      items.push({ label: '粘贴', fn: () => term.pasteInto(xterm, sess.id) });
       popupMenu(e, items);
     });
     // 走系统「编辑 > 粘贴」菜单的那条路：图片会以 File 形式落在 clipboardData 上，
@@ -4971,10 +5341,11 @@ const term = {
       ev.preventDefault();
       ev.stopPropagation(); // 别让 xterm 拿这个事件去粘一段空文本
       if (Date.now() - (term.pastedAt || 0) < 800) return; // ⌘V 那条路已经插过了，别插第二遍
+      const targetTabId = sess.id;
       const ext = (img.type.split('/')[1] || 'png').replace('jpeg', 'jpg');
       img.arrayBuffer()
         .then((buf) => window.fanboxDrop.saveTemp(`粘贴图片-${fmtStamp()}.${ext}`, buf))
-        .then((r) => { if (r && r.ok) { term.insertPath(r.path); toast('剪贴板图片已存成文件，路径已插入终端'); } })
+        .then((r) => { if (r && r.ok) { term.insertPath(r.path, targetTabId); toast('剪贴板图片已存成文件，路径已插入终端'); } })
         .catch(() => toast('剪贴板图片存盘失败', true));
     }, true);
 
@@ -5058,12 +5429,20 @@ const term = {
             const url = m[0].replace(/[)\],.:;。，？！?!）】>]+$/, '');
             push(m.index, m.index + url.length, url, '', () => window.open(url));
           }
-          // 1. 引号串：拖拽插入/agent 输出常用 '…' 包路径，内容像路径或文件名就整体认
+          // 1. 引号串：拖拽插入/agent 输出常用 '…' / "…" 包路径，内容像路径或文件名就整体认
           const reQ = /'([^']{3,})'|"([^"]{3,})"/g;
           while ((m = reQ.exec(t)) !== null) {
             const inner = m[1] || m[2];
-            if (!inner.includes('/') && !/\.[A-Za-z0-9]{1,8}$/.test(inner)) continue;
+            if (!inner.includes('/') && !inner.includes('\\') && !/\.[A-Za-z0-9]{1,8}$/.test(inner)) continue;
             push(m.index + 1, m.index + 1 + inner.length, inner, '');
+          }
+          // 1.5 Windows 绝对盘符路径（C:\... / D:/...）与 UNC 路径（\\server\share\...）
+          const reWin = /(?:[A-Za-z]:[\\/]|\\\\[^\s'"`<>|*?\\/]+\\[^\s'"`<>|*?\\/]+[\\/])[^\s'"`<>|*?）（【】「」，。、？！；]+/g;
+          while ((m = reWin.exec(t)) !== null) {
+            let raw = m[0].split(/[，。、？！—]+/)[0].replace(/[)\],.;]+$/, '');
+            if (raw.length < 4 || overlaps(m.index, m.index + raw.length)) continue;
+            const tail = t.slice(m.index + raw.length).split(/['"`]/)[0].slice(0, 160);
+            push(m.index, m.index + raw.length, raw, tail);
           }
           // 2. 含斜杠的 token：宽进严出——整个 token 都收（.claude/x、写作/01-xx、/abs、~/x 全覆盖），
           // 配不配下划线交给服务端 stat 验证（散文里的「分发/产品演示——……」会被验证刷掉）。
@@ -5750,7 +6129,7 @@ const term = {
 
       ih.setModePrivate = (params) => {
         try {
-          if (has2026(params) && !dm.synchronizedOutput && bs.buffer === normalBuf) {
+          if (term.scrollbackGuardEnabled() && has2026(params) && !dm.synchronizedOutput && bs.buffer === normalBuf) {
             const texts = readVpTexts(normalBuf);
             if (st.stash.length > 0 || isAgyTarget(texts)) {
               const box = findInputBox(texts, bs.cols);
@@ -5904,6 +6283,12 @@ const term = {
   // ==== 二开: 终端复制净化（去行尾填充空格 / 剥离 TUI 左边距顶格 / 还原按屏宽硬切的软折行）====
   // 根因：agy（glamour/bubbletea）用显式 0x20 空格把每行铺满到终端右边界（约 cols-3 列）并给正文/代码块加 2/4 格左边距，
   // 且按屏宽写入硬换行；xterm getTrimmedLength() 仅跳过空 cell (code=0) 不裁显式空格，导致复制后 60%+ 是尾随空格并夹带断行。
+  scrollbackGuardEnabled() {
+    try { return localStorage.getItem('fb_term_scrollback_guard') !== '0'; } catch { return true; }
+  },
+  setScrollbackGuard(on) {
+    try { localStorage.setItem('fb_term_scrollback_guard', on ? '1' : '0'); } catch {}
+  },
   cleanCopyEnabled() {
     try { return localStorage.getItem('fb_term_clean_copy') !== '0'; } catch { return true; }
   },
@@ -6167,6 +6552,8 @@ const term = {
         if (/\bstill running\b/i.test(foot) || /·\s*\d+\s+(shells?|monitors?|tasks?|agents?)\b/i.test(foot)) return;
         const ask = dur > 600 && TERM_ASK_RE.test(tail); // 停在审批/确认界面：等你拍板（不设 4s 门槛，审批常来得很快）
         if (ask || dur > 1500) this.awaitGlow();
+        // ==== 二开: win-agy —— 已绑定 agy Tab 由 SQLite 权威状态迁移作为唯一响铃/通知源，杜绝双响 ====
+        if (s.sessionAgent === 'agy' && s.claudeSessionId) return;
         if (ask) {
           playChime('ask'); // 非 done → 单音，和「完成」的双音区分开
           if (!document.hasFocus() || s.id !== this.active) this.notify(s, '等待你确认 · ' + (s.title || 'shell'), this.lastReplyExcerpt(s) || (s.title || 'shell') + ' 在等你拍板');
@@ -6194,6 +6581,16 @@ const term = {
     return text.length > maxLen ? text.slice(0, maxLen) + '…' : text;
   },
   notify(s, title, body) {
+    // 优先走主进程原生 Electron Notification（Windows 配合 AUMID 稳定弹通知气泡，点击按 sid 精准找回活 Tab）
+    if (window.fanboxNotify && typeof window.fanboxNotify.show === 'function') {
+      window.fanboxNotify.show({
+        title: String(title || 'FanBox'),
+        body: String(body || ''),
+        sid: (s && s.claudeSessionId) || '',
+        tabId: (s && s.id) || '',
+      }).catch(() => {});
+      return;
+    }
     try {
       if (typeof Notification === 'undefined') return;
       const fire = () => {
@@ -6459,27 +6856,68 @@ const term = {
         if (msgEl) msgEl.innerHTML = `正在重挂 <b>${i + 1}/${entries.length}</b>：${escapeHtml(sess.title || sess.id)}…`;
         const ready = await this.waitForAgyReady(sess, 45000);
         if (!ready) { failedTabs++; continue; }
-        // 幂等复查：发指令前查实时数据库，避免已挂任务重复创建
+        // ==== 二开: win-agy —— 前置查询失败中止不盲发 + 进程代次校验 + 确认落库后再移出队列 ====
         let need = fresh;
+        let preLive = [];
         try {
           const cur = await api('/api/session-schedules?ids=' + encodeURIComponent(sess.claudeSessionId));
-          const live = (cur && cur.ok && cur.schedules && cur.schedules[sess.claudeSessionId]) || [];
-          need = fresh.filter((p) => !this.scheduleMatchesActive(p, live));
+          if (!cur || !cur.ok) throw new Error('schedule precheck failed');
+          preLive = (cur.schedules && cur.schedules[sess.claudeSessionId]) || [];
+          need = fresh.filter((p) => !this.scheduleMatchesActive(p, preLive));
           skippedDup += fresh.length - need.length;
-        } catch { /* 查询失败时按原队列发送 */ }
+        } catch {
+          // 前置查询失败：中止该条重挂并保留在确认条，绝不盲发
+          failedTabs++;
+          continue;
+        }
         if (!need.length) {
           sess._pendingSchedules = null;
           this.persistTabs();
           continue;
         }
+        // 校验目标 Tab 进程代次未换代
+        if (window.fanboxPty && typeof window.fanboxPty.registrySnapshot === 'function') {
+          try {
+            const snap = await window.fanboxPty.registrySnapshot();
+            const meta = snap && snap.entries && snap.entries[sess.id];
+            if (meta && meta.sid && meta.sid !== sess.claudeSessionId) { failedTabs++; continue; }
+            if (meta && sess.agyPid && meta.agyPid && (meta.agyPid !== sess.agyPid || (sess.agyCreatedAt && meta.agyCreatedAt && meta.agyCreatedAt !== sess.agyCreatedAt))) {
+              failedTabs++;
+              continue;
+            }
+          } catch { /* */ }
+        }
         const prompt = this.buildScheduleRearmPrompt(need, Date.now());
         this.input(sess.id, '\x1b[200~' + prompt + '\x1b[201~');
         await new Promise((r) => setTimeout(r, 180));
         this.input(sess.id, '\r');
-        sess._pendingSchedules = null;
+        // 等待 3–8s 轮询 SQLite 确认新 schedule 步（step_type=132, status=2）已落库后再清队列
+        let remaining = need;
+        for (let attempt = 0; attempt < 4; attempt++) {
+          await new Promise((r) => setTimeout(r, attempt === 0 ? 3000 : 1800));
+          try {
+            const chk = await api('/api/session-schedules?ids=' + encodeURIComponent(sess.claudeSessionId));
+            if (chk && chk.ok && chk.schedules) {
+              const nowLive = chk.schedules[sess.claudeSessionId] || [];
+              remaining = remaining.filter((p) => !this.scheduleMatchesActive(p, nowLive));
+              if (!remaining.length) break;
+            }
+          } catch { /* 继续重试直到窗口结束 */ }
+        }
+        if (!remaining.length) {
+          sess._pendingSchedules = null;
+          sentTabs++;
+          sentTasks += need.length;
+        } else {
+          sess._pendingSchedules = remaining;
+          if (remaining.length < need.length) {
+            sentTabs++;
+            sentTasks += (need.length - remaining.length);
+          }
+          failedTabs++;
+        }
         this.persistTabs();
-        sentTabs++;
-        sentTasks += need.length;
+        // ==== /二开: win-agy ====
         // 错峰 2.5s 防多标签并发打爆模型限流
         if (i + 1 < entries.length) await new Promise((r) => setTimeout(r, 2500));
       }
@@ -9157,9 +9595,163 @@ const cronPanel = {
   },
 };
 
+// ==== 二开: win-agy —— 平台样式标记、单连接 SSE ~1s 实时变灯、唯一通知源、代次表同步与关窗刷盘 ====
+function applyPlatformClasses() {
+  const root = document.documentElement;
+  if (isWinPlatform()) {
+    root.classList.add('win32');
+    const kbd = document.querySelector('#cmdk-trigger kbd');
+    if (kbd) kbd.textContent = 'Ctrl+K';
+    const sbBtn = $('#btn-sidebar');
+    if (sbBtn) sbBtn.title = '折叠 / 展开侧栏 (Ctrl+B)';
+  }
+  root.classList.toggle('agy-only', isAgyOnly());
+}
+
+const agyAuthStatusMap = new Map(); // sid -> last authoritative status
+function handleAgyAuthoritativeStatus(sid, nextStatus, info) {
+  if (!sid) return;
+  const prev = agyAuthStatusMap.get(sid);
+  if (nextStatus) agyAuthStatusMap.set(sid, nextStatus);
+  else agyAuthStatusMap.delete(sid);
+  if (!prev || prev === nextStatus) return;
+  const s = term.sessions.find((x) => !x.dead && x.sessionAgent === 'agy' && x.claudeSessionId === sid);
+  if (!s) return;
+  const title = (info && (info.name || info.title)) || s.title || 'Antigravity';
+  if (nextStatus === 'waiting') {
+    term.awaitGlow();
+    playChime('ask');
+    if (!document.hasFocus() || s.id !== term.active) {
+      term.notify(s, '等待审批确认 · ' + title, term.lastReplyExcerpt(s) || 'Antigravity 正在等你确认操作');
+    }
+  } else if (prev === 'running' && nextStatus === 'done') {
+    rippleFileArea();
+    term.awaitGlow();
+    playChime('done');
+    if (!document.hasFocus() || s.id !== term.active) {
+      term.notify(s, '任务已完成 · ' + title, term.lastReplyExcerpt(s) || 'Antigravity 已完成当前轮次');
+    }
+  }
+}
+
+let agySseHealthy = false;
+let agySseSyncTimer = null;
+function startAgySessionSse() {
+  if (typeof EventSource === 'undefined' || startAgySessionSse._started) return;
+  startAgySessionSse._started = true;
+  const es = new EventSource('/api/session-events');
+  es.onopen = () => { agySseHealthy = true; };
+  es.onerror = () => { agySseHealthy = false; };
+  es.onmessage = async (ev) => {
+    agySseHealthy = true;
+    let msg;
+    try { msg = JSON.parse(ev.data); } catch { return; }
+    if (!msg) return;
+    if (msg.type === 'sync') {
+      clearTimeout(agySseSyncTimer);
+      agySseSyncTimer = setTimeout(() => loadAgentProjects(), 150);
+      return;
+    }
+    if (msg.type === 'dirty' && Array.isArray(msg.convIds) && msg.convIds.length) {
+      try {
+        const res = await api('/api/session-status-batch?ids=' + encodeURIComponent(msg.convIds.join(',')));
+        if (!res || !res.ok || !res.items) return;
+        let needFullSync = false;
+        let touched = false;
+        for (const [cid, item] of Object.entries(res.items)) {
+          handleAgyAuthoritativeStatus(cid, item.open ? item.status : null, item);
+          const cur = sessUI.projects.flatMap((p) => p.sessions).find((x) => x.id === cid);
+          if (!cur) {
+            if (!item.missing) needFullSync = true;
+            continue;
+          }
+          if (cur.open !== item.open || cur.status !== item.status || cur.title !== item.title || cur.lastT !== item.lastT || cur.name !== item.name) {
+            cur.open = item.open;
+            cur.status = item.status;
+            if (item.title) cur.title = item.title;
+            if (item.name !== undefined) cur.name = item.name;
+            if (item.lastT) cur.lastT = item.lastT;
+            touched = true;
+          }
+        }
+        if (needFullSync) {
+          clearTimeout(agySseSyncTimer);
+          agySseSyncTimer = setTimeout(() => loadAgentProjects(), 200);
+        } else if (touched) {
+          loadAgentProjects._sig = null;
+          renderSessionNav();
+          syncSessTabTitles();
+          term.renderTabs();
+          refreshSessionOpenState();
+        }
+      } catch { /* 静默等待 30s 兜底心跳 */ }
+    }
+  };
+}
+
+function wireWinAgyBridges() {
+  if (wireWinAgyBridges._wired) return;
+  wireWinAgyBridges._wired = true;
+  // 1. 主进程权威代次表实时推送：精准绑定/换代接力/核销旧 SID（不经过 sessionAgent = null，零 WebGL 拆装）
+  if (window.fanboxPty && typeof window.fanboxPty.onTabChanged === 'function') {
+    window.fanboxPty.onTabChanged(({ tabId, sid, prevSid, agyPid, agyCreatedAt, action } = {}) => {
+      const s = term.sessions.find((x) => x.id === tabId && !x.dead);
+      if (!s) return;
+      if (action === 'unbind') {
+        if (s.claudeSessionId === prevSid || !sid) {
+          s.claudeSessionId = null;
+          s.agyPid = 0;
+          s.agyCreatedAt = '';
+          s.title = baseOf(s.cwd || s.startDir || '') || 'shell';
+        }
+      } else if (sid) {
+        s.claudeSessionId = sid;
+        s.sessionAgent = 'agy';
+        if (agyPid) s.agyPid = agyPid;
+        if (agyCreatedAt) s.agyCreatedAt = agyCreatedAt;
+        if (s.cwd && !s.claudeProj) s.claudeProj = s.cwd;
+      }
+      syncSessTabTitles();
+      term.renderTabs();
+      refreshSessionOpenState();
+      term.persistTabs();
+    });
+  }
+  // 2. 点击主进程 Windows 原生通知：按 sid / tabId 精准拉前台并切到对应活 Tab
+  if (window.fanboxNotify && typeof window.fanboxNotify.onClicked === 'function') {
+    window.fanboxNotify.onClicked(({ sid, tabId } = {}) => {
+      const s = (sid && term.sessions.find((x) => !x.dead && x.claudeSessionId === sid))
+        || (tabId && term.sessions.find((x) => !x.dead && x.id === tabId));
+      if (s) {
+        if ($('#terminal-panel').classList.contains('hidden')) term.open();
+        term.activate(s.id);
+        s.xterm.focus();
+      }
+    });
+  }
+  // 3. 响应主进程优雅退出前刷盘：落盘未保存编辑 + Tab 快照 + 定时任务快照
+  if (window.fanboxWin && typeof window.fanboxWin.onBeforeQuitFlush === 'function') {
+    window.fanboxWin.onBeforeQuitFlush(async ({ reqId } = {}) => {
+      try {
+        if (autosaveFlush) {
+          const f = autosaveFlush;
+          await Promise.race([f(), new Promise((r) => setTimeout(r, 1200))]);
+        }
+      } catch { /* */ }
+      try { term.persistTabs(); } catch { /* */ }
+      try { await Promise.race([term.syncSessionSchedules(), new Promise((r) => setTimeout(r, 800))]); } catch { /* */ }
+      try { term.persistTabs(); } catch { /* */ }
+      try { window.fanboxWin.sendFlushDone(reqId); } catch { /* */ }
+    });
+  }
+}
+// ==== /二开: win-agy ====
+
 async function init() {
   // 桌面 app：标记 body，给顶部交通灯留位、顶部可拖拽
   if (window.fanboxEnv && window.fanboxEnv.isDesktopApp) document.documentElement.classList.add('desktop');
+  applyPlatformClasses();
+  wireWinAgyBridges();
   try { window.fanboxWin?.trafficLights(true); } catch { /* 重载后兜底恢复系统按钮，防上次全屏藏了没显回来 */ }
   applyTheme(state.theme, false);
   if (state.sidebarCollapsed) { $('#app').classList.add('sidebar-collapsed'); $('#btn-sidebar')?.classList.add('on'); }
@@ -9188,33 +9780,42 @@ async function init() {
       const abs0 = img.dataset.fsAbs || '';
       if (!abs0) return;
       img.dataset.fsStage = 'fs';
-      img.src = '/fs' + encodeURI(abs0);
+      img.src = isWinPlatform() ? ('/api/raw?path=' + encodeURIComponent(abs0)) : toFsUrlPath(abs0);
       return;
     }
     if (/^(https?:|data:|blob:)/.test(src) || src.startsWith('/api/') || src.startsWith('/fs/')) return;
     let abs = src;
-    if (!abs.startsWith('/')) {
-      const stack = (state.selected || '').split('/').slice(0, -1);
-      for (const seg of abs.split('/')) {
-        if (seg === '..') stack.pop(); else if (seg && seg !== '.') stack.push(seg);
-      }
-      abs = '/' + stack.filter(Boolean).join('/');
+    if (!isAbsPath(abs)) {
+      const baseDir = dirOf(state.selected || '');
+      abs = normPath(baseDir + '/' + abs);
+    } else {
+      abs = normPath(abs);
     }
     img.dataset.fsAbs = abs;
     if (canThumb(abs)) { img.dataset.fsStage = 'thumb'; img.src = thumbUrl(abs, displayImgWidth()); }
-    else { img.dataset.fsStage = 'fs'; img.src = '/fs' + encodeURI(abs); }
+    else { img.dataset.fsStage = 'fs'; img.src = isWinPlatform() ? ('/api/raw?path=' + encodeURIComponent(abs)) : toFsUrlPath(abs); }
   }, true);
   document.querySelectorAll('#theme-switch .theme-seg button').forEach((b) => { b.onclick = () => applyTheme(b.dataset.skin); });
   await loadRoots();
   await loadFavorites();
-  powerBar.init();
+  if (!isAgyOnly()) powerBar.init();
   verInfo.init();
   if (typeof termSearch !== 'undefined') termSearch.init();
-  cronPanel.syncBadge();
-  loadAgentProjects();
-  // ==== 二开: cockpit ==== 15s 轮询让状态圆点跟得上（parse 有 size+mtime 缓存，没新写入时只是一圈 stat）
-  setInterval(loadAgentProjects, 15000);
-  setInterval(checkSessionTabsAlive, 20000); // claude 退出 → session 及时变灰（每 tab 一次 pty:proc IPC，很轻）
+  if (!isAgyOnly()) cronPanel.syncBadge();
+  loadAgentProjects().then(() => {
+    // 种子化权威状态表，避免首次加载误触发完成响铃
+    sessUI.projects.forEach((p) => p.sessions.forEach((s) => {
+      if (s.agent === 'agy' && s.open && s.status) agyAuthStatusMap.set(s.id, s.status);
+    }));
+  });
+  startAgySessionSse();
+  // SSE 健康时降频为 30s 兜底心跳；SSE 断开时自动走 15s 轮询保底
+  let _pollTick = 0;
+  setInterval(() => {
+    _pollTick++;
+    if (!agySseHealthy || _pollTick % 2 === 0) loadAgentProjects();
+  }, 15000);
+  setInterval(checkSessionTabsAlive, 20000);
   // 回到上次浏览的目录（目录已不存在则退回主目录）
   const lastDir = localStorage.getItem('fb_last_cwd');
   await navigate(lastDir || state.home, false);

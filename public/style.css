@@ -5,9 +5,9 @@
   /* 系统字体打头：mac 上即 SF Pro / SF Mono，原生质感；不依赖任何 webfont，离线一致 */
   --font-ui: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Segoe UI", "Inter", sans-serif;
   --font-display: var(--font-ui);
-  --font-mono: ui-monospace, "SF Mono", Menlo, "JetBrains Mono", monospace;
+  --font-mono: ui-monospace, "Cascadia Mono", "Consolas", "SF Mono", Menlo, "JetBrains Mono", monospace;
   /* 内嵌终端字体：优先用户装的 Nerd Font（starship/powerline 字形才不变 tofu），没装回退系统等宽 */
-  --font-term: "JetBrainsMono Nerd Font", "MesloLGS NF", "FiraCode Nerd Font", "Hack Nerd Font", "Symbols Nerd Font Mono", ui-monospace, "SF Mono", Menlo, monospace;
+  --font-term: "JetBrainsMono Nerd Font", "MesloLGS NF", "FiraCode Nerd Font", "Hack Nerd Font", "Symbols Nerd Font Mono", "Cascadia Mono", "Consolas", ui-monospace, "SF Mono", Menlo, monospace;
   --font-fname: var(--font-ui);
 }
 
@@ -1558,7 +1558,8 @@ body:has(#preview-resizer.dragging) #preview { transition: none !important; }
 .agents-pop .ap-font input { background: var(--bg); border: 1px solid var(--border); border-radius: 6px; color: var(--text); font-size: 12px; padding: 4px 7px; font-family: var(--font-mono); }
 .agents-pop .ap-font .ap-font-family { flex: 1; min-width: 0; }
 .agents-pop .ap-font .ap-font-size { width: 52px; }
-.agents-pop .ap-font input:focus { outline: none; border-color: var(--accent); }
+.agents-pop .ap-font .ap-font-weight { width: 64px; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; color: var(--text); font-size: 12px; padding: 4px 5px; font-family: var(--font-mono); }
+.agents-pop .ap-font input:focus, .agents-pop .ap-font select:focus { outline: none; border-color: var(--accent); }
 /* 设置面板 · 终端皮肤垫图行 */
 .agents-pop .ap-bg .ap-bg-mask { flex: 1; min-width: 0; padding: 0; accent-color: var(--accent); border: none; background: transparent; }
 .agents-pop .ap-bg .ghost-btn { font-size: 12px; padding: 3px 9px; }
@@ -1900,3 +1901,54 @@ body:has(#preview-resizer.dragging) #preview { transition: none !important; }
   border-radius: 2px; pointer-events: none !important;
 }
 /* ==== /二开: term-search ==== */
+
+/* ==== 二开: win-agy —— Windows 原生 TitleBarOverlay 适配与纯 agy 极简驾驶舱 ==== */
+/* 1. Windows 窗口顶栏适配：去 macOS 红绿灯留白，仅在最上缘 #topbar 右侧留出 Overlay 按钮位，不占 .term-head Tab 空间 */
+html.win32 #app.sidebar-collapsed #topbar { padding-left: 14px; }
+html.win32.desktop #sidebar { padding-top: 14px; background-color: var(--panel); }
+html.win32.desktop #topbar {
+  min-height: 38px;
+  padding-right: 144px;
+  -webkit-app-region: drag;
+}
+html.win32.desktop #topbar button,
+html.win32.desktop #topbar .breadcrumb,
+html.win32.desktop #topbar .crumb,
+html.win32.desktop #topbar .seg,
+html.win32.desktop #topbar .toggle,
+html.win32.desktop #topbar input,
+html.win32.desktop #topbar a { -webkit-app-region: no-drag; }
+/* Windows 全屏或悬浮预览顶栏不压住原生窗口按钮 */
+html.win32.desktop .cockpit-preview.pv-overlay { top: 38px; }
+
+/* 2. 纯 agy 极简驾驶舱（.agy-only）：侧栏与终端栏严格减法 */
+html.agy-only #skills-entry,
+html.agy-only #cron-entry,
+html.agy-only #usage-sec,
+html.agy-only #power-sec { display: none !important; }
+/* 终端栏右上角仅保留：#agent-config（设置）、#term-search-btn（搜索）、#term-mute（喇叭）、#term-newtab（＋） */
+html.agy-only .term-actions > button[data-agent],
+html.agy-only #term-wechat,
+html.agy-only #file-follow,
+html.agy-only #term-max,
+html.agy-only #term-dock,
+html.agy-only #term-replay,
+html.agy-only #term-close { display: none !important; }
+
+/* 路径歧义候选弹窗 */
+.path-pick-pop {
+  position: fixed; z-index: 320; min-width: 320px; max-width: 560px; max-height: 340px;
+  overflow-y: auto; background: var(--bg-2); border: 1px solid var(--border);
+  border-radius: var(--radius); box-shadow: var(--shadow); padding: 6px;
+}
+.path-pick-pop .pp-head {
+  padding: 5px 8px; font-size: 11px; color: var(--text-dim);
+  border-bottom: 1px solid var(--border); margin-bottom: 4px;
+}
+.path-pick-pop .pp-item {
+  display: block; width: 100%; text-align: left; background: transparent; border: none;
+  color: var(--text); font-family: var(--font-mono); font-size: 12px; padding: 6px 8px;
+  border-radius: 5px; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.path-pick-pop .pp-item:hover { background: var(--accent-soft); color: var(--accent); }
+/* ==== /二开: win-agy ==== */
