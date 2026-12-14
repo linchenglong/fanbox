@@ -1,39 +1,39 @@
-# FanBox Windows 版（纯 Antigravity `agy` 驾驶舱）需求定义与技术方案（V2 · GPT 复核修订版）
+# FanBox Windows 版（`agy + codex` 双引擎驾驶舱）技术方案与落地说明
 
-> 状态：需求与路线已锁定，**Windows 真机探路已全部实测落锤**（2026-12-12），可随时开分支开工。  
-> 目标用户：个人自用（Windows 11 Build 26200 真机，原生直跑 `agy.exe 1.5.29`，同仓源码运行，安全策略按个人自用务实从简）。  
-> 架构铁律：**同仓跨平台适配 +「纯 `agy` 极简模式」开关**，不另起分叉新仓；保持持续吃上游更新能力与 Mac 版零回归。
+> 状态：**已落地并合入主干 `master`**（`cockpit-p1-v1.13.0`，`34a75a9`，2026-12-12；初版规划按纯 `agy` 起步，合入前已在 `9208491` 扩展支持 Windows `codex` 双引擎、美区出口门禁、记事本级输入编辑与 WebGL 视觉修复）。  
+> 目标用户：个人自用（Windows 11 Build 26200 真机，原生直跑 `agy.exe` 与 `codex.exe`，同仓源码运行，安全策略按个人自用务实从简）。  
+> 架构铁律：**同仓跨平台适配 + Windows 极简模式开关（`agyOnly`）**，不另起分叉新仓；保持持续吃上游更新能力与 Mac 四引擎版零回归。
 
 ---
 
-## 一、需求定义（已锁定）
+## 一、需求定义与实际落地范围
 
 ### 1.1 产品定位与核心原则
 
-1. **只服务 `agy`**：纯 `agy` 模式下仅保留 Google Antigravity CLI（`agy`）相关能力；Claude Code / Devin / Codex / 微信 ClawBot / 终端录像 / FanBox 自带 cron 调度器全部在界面与后端运行时双层关闭，既不显示也不后台偷跑。
-2. **同仓继承 Mac 全部打磨成果**：右侧文件预览（Markdown/Prompt XML/Monaco/Office 三件套）、WebGL 12 槽位 LRU、20k 缓冲搜索、复制净化、防吞行、Tab 分组与重启恢复等现成能力全部复用，只补 Windows 平台适配与界面净化。
-3. **运行形态已确认：原生 Windows 直跑 `agy` CLI**（不走 WSL2，不再为 WSL2 维护多余兼容层）。
+1. **Windows 聚焦 `agy + codex` 双引擎**：`agyOnly` 模式（`win32` 默认开启）仅保留 Antigravity CLI（`agy`）与 OpenAI Codex CLI（`codex`）双引擎；Claude Code / Devin / 微信 ClawBot / 终端录像 / FanBox 自带 `cron.json` 调度器在界面与后端运行时双层关闭，既不显示也不后台偷跑。
+2. **同仓继承 Mac 全部打磨成果**：右侧文件预览（Markdown/Prompt XML/Monaco/Office 三件套）、WebGL 12 槽位 LRU、20k 缓冲搜索、复制净化、防吞行、记事本级输入编辑、Tab 分组与重启恢复等能力全部复用，并补齐 Windows 平台适配与视觉修复。
+3. **运行形态：原生 Windows 直跑 `agy.exe` / `codex.exe`**（不走 WSL2，不维护 WSL2 兼容层）。
 
 ### 1.2 功能需求清单（FR）
 
-| 编号 | 模块 | 需求明细（Must Have） |
+| 编号 | 模块 | 落地明细 |
 |---|---|---|
-| **FR-01** | **左侧边栏** | ① 保留全局文件搜索入口（`Ctrl+K` / 终端内 `Ctrl+Shift+P`）；<br>② 保留精简版「快速入口 / 收藏」（为新建未对话目录及 `+` 新终端提供落点）；<br>③ **Agent 项目**仅扫描展示 `agy` 对话过的项目（全局按最近活跃取近 500 条会话 + 活会话白名单保送，单项目展示上限 50 条、近 30 天最多 50 个项目，过滤 `agent_name != ''` 子代理）；<br>④ 项目行 hover `＋` 一键直接在该目录开新 `agy` 会话（跳过多引擎选择菜单）；<br>⑤ 会话点击：已在 FanBox 打开 → 切到对应 Tab；未开 → 新 Tab 自动续接（记忆非默认 `--model`）；<br>⑥ 会话 `⋯`/右键支持**重命名**、**置顶**（📌 置顶组排最前）；<br>⑦ 保留侧栏折叠（`Ctrl+B`）、宽窄拖拽、左下角 4 套皮肤快捷切换；<br>⑧ 隐藏并停用：Skills 透视、FanBox 自带定时任务（`cron.json`）、Agent 用量、离开电脑（电源开关）。 |
-| **FR-02** | **顶栏与右上角按钮** | ① Tab 标题 = 会话名（自定义名 > 首条摘要），带 `agy` 引擎图标与四态状态灯；<br>② 支持 Tab 拖拽排序、右键移入/新建/管理 **Tab 分组**（收拢为分组 Tab + 聚合状态灯 + 单击下拉浮层）；<br>③ 终端栏（`.term-head`）右上角仅保留 **4 个按钮**：`⚙ 设置`、`🔍 搜索`、`🔔 喇叭（提示音开关）`、`＋ 新终端`（微信/录像/跟随/分栏/铺满/关闭终端全部隐藏）；<br>④ 窗口最上缘 `#topbar` 适配 Windows 原生右上角控制按钮（最小化/最大化/关闭），不浪费 `.term-head` 的 Tab 空间，拖动与点击区零冲突。 |
-| **FR-03** | **四态状态灯（纯 `agy`）** | 保留四态颜色语义与呼吸动效：<br>- **蓝（`running`）**：正在执行/生成；<br>- **橙（`waiting`）**：等待审批确认（`step_status = 9`）；<br>- **紫（`background`）**：后台任务/定时任务运行中（`not_fully_idle`）；<br>- **绿（`done`）**：打开且空闲完成；<br>- **灰（未打开）**：会话未运行，文字置灰。<br>目标升级：监听 `agy` DB/WAL 变更 + `maxWait` 聚合推送，状态变灯延迟从 15s 轮询缩短至 **~1 秒级**，并作为已绑定 `agy` Tab 的**唯一**提示音/系统通知触发源（消除双响）。 |
-| **FR-04** | **终端文字渲染与可调性** | ① 保留 `agy` 专版舒适阅读排版（`lineHeight: 1.42` + 垫图 28% 柔暗内阴影）；<br>② 设置面板随时可改：字体家族（Windows 默认 `Cascadia Mono` / `Consolas`）、字号（9–32 + `Ctrl+=/-/0` 缩放）、字重（默认 500）、滚轮速度（1–15x）、WebGL 硬件加速开关（核显异常一键切 DOM 兜底）、复制净化开关、防吞行守卫开关；<br>③ 保留 WebGL 零泄漏回收、`MAX_WEBGL=12` LRU 按需挂载与上下文丢失自动自愈；<br>④ 保留 20,000 行大缓冲，并按 Windows ConPTY 透传 `windowsPty` 选项防止窗口缩放丢回滚行。 |
-| **FR-05** | **终端输入与复制手感** | ① **复制自动清理**（四路全覆盖：划词自动复制 / `Ctrl+C` 有选区 / 右键复制 / 菜单复制）：去行尾填充空格、剥离 `agy` 2/4 格外壳顶格、还原屏宽硬折行；右键保留「复制原文」逃生口；<br>② **`agy` 内联多行输入防吞行守卫**（加独立开关，经真机 ConPTY 采样验证后默认启用）；<br>③ **光标与中文输入法防跳动保护**（屏蔽非标准制表位 + 同步输出锁 IME 锚点）；<br>④ **输入框 `↑/↓` 边界移动 & 鼠标点击落光标**；<br>⑤ **`Shift+Enter` / `Ctrl+Enter` 换行**不误提交（严格避开 IME 组合输入态）；<br>⑥ **粘贴截图 / 资源管理器复制文件 / 拖入文件或文件夹**自动落盘或插入路径（锁定触发瞬间的目标 Tab，防切 Tab 粘错窗口）；<br>⑦ 终端右键菜单（复制 / 复制原文 / 复制路径 / 复制链接 / 粘贴）；点击 `http(s)://` 链接唤起 Windows 默认浏览器。 |
+| **FR-01** | **左侧边栏** | ① 保留全局文件搜索入口（`Ctrl+K` / 终端内 `Ctrl+Shift+P`）；<br>② 保留精简版「快速入口 / 收藏」（支持 `config.json` `customRoots` 置顶与快捷目录新建即启动，剥离 `\\?\` 扩展前缀防同名项目分裂）；<br>③ **Agent 项目**在 `agyOnly` 下扫描展示 `agy + codex` 双引擎会话（单项目上限 50 条、近 30 天最多 50 个项目，活会话白名单保送，过滤子代理与无头 `exec`）；<br>④ 项目行 hover `＋` 支持新建 `agy` / `codex` 会话；<br>⑤ 会话点击：已在 FanBox 打开 → 切到对应 Tab；未开 → 新 Tab 自动续接（记忆非默认 `--model`）；<br>⑥ 会话 `⋯`/右键支持**重命名**、**置顶**（📌 置顶组排最前）；<br>⑦ 保留侧栏折叠（`Ctrl+B`）、宽窄拖拽、左下角 4 套皮肤快捷切换；<br>⑧ 隐藏并停用：Skills 透视、FanBox 自带定时任务（`cron.json`）、Agent 用量、离开电脑（电源开关）。 |
+| **FR-02** | **顶栏与右上角按钮** | ① Tab 标题 = 会话名（自定义名 > 首条摘要），带 `agy` / `codex` 引擎图标与四态状态灯；<br>② 支持 Tab 拖拽排序、右键移入/新建/管理 **Tab 分组**（收拢为分组 Tab + 聚合状态灯 + 单击下拉浮层）；<br>③ 终端栏（`.term-head`）右上角保留 **4 个按钮**：`⚙ 设置`、`🔍 搜索`、`🔔 喇叭（提示音与系统通知免打扰开关）`、`＋ 新终端`（微信/录像/跟随/分栏/铺满/关闭终端隐藏）；<br>④ 窗口最上缘 `#topbar` 适配 Windows 原生右上角控制按钮（最小化/最大化/关闭），不浪费 `.term-head` 的 Tab 空间，拖动与点击区零冲突。 |
+| **FR-03** | **四态状态灯** | 保留四态颜色语义与呼吸动效：<br>- **蓝（`running`）**：正在执行/生成；<br>- **橙（`waiting`）**：等待审批确认（`step_status = 9` 等）；<br>- **紫（`background`）**：后台任务/定时任务运行中（`not_fully_idle`）；<br>- **绿（`done`）**：打开且空闲完成；<br>- **灰（未打开）**：会话未运行，文字置灰。<br>监听 `agy` DB/WAL/锁变更 + `maxWait` 聚合推送经 `GET /api/session-events`（SSE）将变灯延迟缩短至 **~1 秒级**，并作为已绑定会话 Tab 的**唯一**提示音/系统通知触发源（消除双响，静音同步屏蔽系统通知）。 |
+| **FR-04** | **终端文字渲染与可调性** | ① `agy` 保持舒适阅读排版（`lineHeight: 1.42` + 垫图 28% 柔暗内阴影）；`codex` 在 `applyAgentStyle` 中切回 `1.2` 行高并经 `patchWebglBg` 收敛三行灰砖用户消息条、修复 WebGL 透明垫图下 `dim`/`italic` 纯黑补丁；<br>② 设置面板支持字体下拉实时切换（Windows 默认 `Cascadia Mono` / `Consolas`）、字号（9–32 + `Ctrl+=/-/0` 缩放）、字重（默认 500）、滚轮速度（1–15x）、WebGL 硬件加速开关、复制净化开关、防吞行守卫开关；<br>③ 保留 WebGL 零泄漏回收、`MAX_WEBGL=12` LRU 按需挂载与上下文丢失自动自愈；<br>④ 保留 20,000 行大缓冲，并按 Windows ConPTY 透传 `windowsPty` 选项防止窗口缩放丢回滚行。 |
+| **FR-05** | **终端输入与复制手感** | ① **统一记事本级输入编辑**：覆盖 `agy`/`codex` 多行框与 PowerShell 裸 shell，`Ctrl+A`/`X`/`Z`/`Y`/`Shift+Z`、`Shift+方向键/Home/End` 扩选、划词删除、直接打字/IME/粘贴替换、右键剪切，且输入区划选不覆写系统剪贴板；<br>② **复制自动清理**（四路全覆盖：划词自动复制 / `Ctrl+C` 有选区 / 右键复制 / 菜单复制）：去行尾填充空格、剥离 `agy` 2/4 格外壳顶格、还原屏宽硬折行；右键保留「复制原文」逃生口；<br>③ **`agy` 内联多行输入防吞行守卫**（加独立开关，自动排除 `codex`）；<br>④ **光标与中文输入法防跳动保护**（屏蔽非标准制表位 + 同步输出锁 IME 锚点）；<br>⑤ **输入框 `↑/↓` 边界移动 & 鼠标点击落光标**、`Shift+Enter` / `Ctrl+Enter` 换行（严格避开 IME 组合输入态）；<br>⑥ **粘贴截图 / 资源管理器复制文件（`CF_HDROP`） / 拖入文件或文件夹**自动落盘或插入路径（锁定触发瞬间的目标 Tab，防切 Tab 粘错窗口）；<br>⑦ 终端右键菜单（剪切 / 复制 / 复制原文 / 复制路径 / 复制链接 / 粘贴）；点击 `http(s)://` 链接唤起 Windows 默认浏览器。 |
 | **FR-06** | **皮肤自定义** | 4 套内置配色（档案 / 终端 Volt / 索引 / 蓝莓 Adeberry）随时切换 + 设置面板随时选本地图片作背景垫图 + 蒙版透明度滑杆（0–95%）+ 一键清除。 |
-| **FR-07** | **右侧文件预览区** | 完整保留驾驶舱按 Tab 隔离的右侧预览：<br>① 默认**悬浮抽屉**（零终端宽度重排、零重绘），顶栏支持**单次固定并排**（关闭即复位悬浮），跨骑分隔条拖宽记忆；<br>② 支持终端内点击 Windows 绝对路径（`C:\...` / `D:\...` / UNC `\\server\share\...`）、相对路径（通过 PowerShell OSC 7/9;9 追踪真实 `cwd` 防预览错文件）、裸文件名、`file:///C:/...`、OSC 8 超链接（含 `0x9C` 中文截断兜底修复）及 `:line` / `#Lline` 跳行；<br>③ 完整预览能力：Markdown（DOMPurify 禁 `<style>`/`<link>` + Prompt 自定义 XML 标签卡片 + Milkdown/源码切换 + 自动保存）、HTML 隔离预览（严格隔离 4568→4567 写越权）、Monaco 代码编辑、图片灯箱、PDF、CSV/TSV、**Office 三件套**（`.xlsx` 多 Sheet / `.docx` 富文本含图 / `.pptx` LibreOffice PDF 或卡片流）；<br>④ 预览区划选文字一键「甩回终端」；顶栏「打开 / 编辑器打开」成功后自动收起右侧预览，「在资源管理器显示」保留预览。 |
-| **FR-08** | **防双开（尽力而为，绝不猜绑）** | ① FanBox 内部已打开/正在拉起的会话：主进程原子占位，**100% 精准防重与跳转**（包括连点双击并发）；<br>② 外部终端打开的 `agy` 会话：靠命令行/锁探活识别为 `external` 并拦截提示；探测失败标记 `unknown`（绝不盲目当成关闭）。 |
+| **FR-07** | **右侧文件预览区** | 完整保留驾驶舱按 Tab 隔离的右侧预览：<br>① 默认**悬浮抽屉**（零终端宽度重排、零重绘，修复冷启抽屉残留），顶栏支持**单次固定并排**（关闭即复位悬浮），跨骑分隔条拖宽记忆；<br>② 支持终端内点击 Windows 绝对路径（`C:\...` / `D:\...` / UNC `\\server\share\...`）、相对路径（通过 PowerShell OSC 7/9;9 追踪真实 `cwd` 防预览错文件）、裸文件名、`file:///C:/...`、OSC 8 超链接（含 `0x9C` 中文截断兜底修复）及 `:line` / `#Lline` 跳行；<br>③ 完整预览能力：Markdown（DOMPurify 禁 `<style>`/`<link>` + Prompt 自定义 XML 标签卡片 + Milkdown/源码切换 + 自动保存）、HTML 隔离预览（严格校验 Origin 端口隔离 4568→4567 写越权）、Monaco 代码编辑、图片灯箱、PDF、CSV/TSV、**Office 三件套**（`.xlsx` 多 Sheet / `.docx` 富文本含图 / `.pptx` LibreOffice PDF 或卡片流）；<br>④ 预览区划选文字一键「甩回终端」；顶栏「打开 / 编辑器打开」成功后自动收起右侧预览，「在资源管理器显示」保留预览。 |
+| **FR-08** | **防双开（尽力而为，绝不猜绑）** | ① FanBox 内部已打开/正在拉起的会话：主进程原子占位，**100% 精准防重与跳转**（包括连点双击并发），修复已关闭会话点击自锁；<br>② 外部终端打开的 `agy`/`codex` 会话：靠常驻 Helper 锁探活 + `rstrtmgr.dll` PID 识别为 `external` 并拦截提示；探测失败标记 `unknown`（绝不盲目当成关闭）。 |
 | **FR-09** | **Tab 内搜索** | 保留单 Tab（`Ctrl+F`）与跨全部已开 Tab（`Ctrl+Shift+F`）的 20,000 行缓冲分帧搜索、大小写切换、`Ctrl+G`/`F3`/回车顺序跳转、CJK 精准双层高亮与静默选区保护（不污染剪贴板）。 |
-| **FR-10** | **重启恢复与定时任务** | ① 重启后原位恢复最多 50 个 Tab（仅恢复 `agy` 与裸 shell，不破坏其他引擎历史配置），后台 Tab 延迟挂 WebGL；仅确认会话未在外部打开时绑定续接；<br>② 保留 `agy` 运行中定时任务（Cron / Timer）的运行期快照与重启顶部悬浮一键错峰重挂条（静默过滤已过期任务、按进程代次绑定、前置查询失败不盲发、确认落库后再清队列）。 |
-| **FR-11** | **Windows 桌面保护与通知** | ① **关窗防误杀 + 安全落盘**：点击 Windows 右上角 `✕` 时，若仍有活终端会话在跑，弹窗确认「取消 / 退出」；确认退出后先 flush 未保存编辑与最新快照，再统一释放全部 PTY；<br>② **单实例锁**：重复启动 FanBox 直接聚焦已有窗口，绝不双开抢 `4567`/`4568` 端口；<br>③ **Windows 原生通知**：配置 `AppUserModelId` 与开始菜单快捷方式，由主进程对权威状态迁移统一发一次通知，点通知拉前台并切到对应 `sid` 的活 Tab。 |
-| **FR-12** | **Windows `agy` 启动配套** | 放弃 `.cmd` 批处理透传（防 `cmd.exe` 二次吃参数与 `Ctrl+C` 弹 `Y/N` 提示），改为 **主进程直传环境/argv 或 PowerShell 函数直调 `agy.exe`**，负责美区代理（内网 `NO_PROXY` 直连）与 `--dangerously-skip-permissions`；另提供带优雅退出与实例校验的 Windows 启动脚本 `fanbox.ps1`。 |
+| **FR-10** | **重启恢复与定时任务** | ① 重启后原位恢复最多 50 个 Tab（`agyOnly` 仅恢复 `agy`/`codex` 与裸 shell，不破坏其他引擎历史配置），后台 Tab 延迟挂 WebGL；仅确认会话未在外部打开时绑定续接；<br>② 保留 `agy` 运行中定时任务（Cron / Timer）的运行期快照与重启顶部悬浮一键错峰重挂条（静默过滤已过期任务、按进程代次绑定、前置查询失败不盲发、确认落库后再清队列）。 |
+| **FR-11** | **Windows 桌面保护、图标与通知** | ① **关窗防误杀 + 安全落盘**：点击 Windows 右上角 `✕` 时，若仍有活终端会话在跑，弹窗确认「取消 / 退出」；确认退出后先 flush 未保存编辑与最新快照，再统一释放全部 PTY；<br>② **单实例锁与多尺寸图标**：重复启动聚焦已有窗口，绝不双开抢 `4567`/`4568` 端口；仓库内提供 `build/icon.ico` 多尺寸应用图标与开始菜单/桌面快捷方式；<br>③ **Windows 原生通知**：配置 `AppUserModelId`（`com.fanbox.agy`），由主进程对权威状态迁移统一发一次通知，点通知拉前台并切到对应 `sid` 的活 Tab。 |
+| **FR-12** | **Windows 启动器、直调封装与美区出口门禁** | ① `scripts/win/agy-init.ps1`：放弃 `.cmd` 批处理透传，以 PowerShell 函数原生直调 `agy.exe`（`--dangerously-skip-permissions`）与 `codex.exe`（`--no-daemon --no-alt-screen --dangerously-bypass-approvals-and-sandbox`），管理子命令自动豁免；<br>② `scripts/win/us-proxy-guard.ps1`：动态探测 Clash Verge Rev `mixed-port` 与 TUN 状态，经 `cdn-cgi/trace` 核验 `loc=US` 的 Fail-Closed 门禁，非美区拦截并每 2s 自动复测（`FANBOX_SKIP_PROXY_GUARD=1` 可临时跳过）；<br>③ `scripts/win/fanbox.ps1`：提供 `start`/`stop`/`restart`/`status`/`log`/`shortcut`/`install-cmd` 全局 `fanbox` 命令，含双端口核验与优雅退出。 |
 
 ### 1.3 明确不做清单（Out of Scope）
 
-- 不适配 Claude Code / Devin / Codex 侧栏与进程探活（代码保留在非 `agyOnly` 分支，Mac 版零回归）。
+- 不适配 Claude Code / Devin 侧栏与进程探活（代码保留在非 `agyOnly` 分支，Mac 四引擎版零回归）。
 - 不做 `.exe` NSIS 商业签名安装包与自动更新器（个人自用直接源码运行）。
 - 不做 Windows 微信 ClawBot、合盖不休眠、截图直通车监听、终端录像默认录制与 MP4/GIF 导出。
 - 不做需要管理员提权或内核驱动的句柄扫描（如 Sysinternals `handle.exe`）。
@@ -42,17 +42,16 @@
 
 ## 二、技术方案详细设计（经源码对抗审查修订）
 
-### 2.1 模式控制：「纯 `agy` 极简驾驶舱」前后端双层隔离
+### 2.1 模式控制：Windows 极简驾驶舱（`agyOnly`）前后端双层隔离
 
-- **启动解析顺序**：在 `electron/main.js` 单实例锁通过后、启动后端与调度器**之前**，先同步读取 `~/.fanbox/config.json` 确定 `agyOnlyMode`（默认值：`process.platform === 'win32' ? true : false`）。
+- **启动解析顺序**：在 `electron/main.js` 单实例锁通过后、启动后端与调度器**之前**，先同步读取 `~/.fanbox/config.json` 确定 `agyOnlyMode`（默认值：`process.platform === 'win32' ? true : false`）；`electron/preload.js` 经同步 IPC `env:init` 获取平台、`windowsBuild` 与 `agyOnly`（兼容 Electron 33 preload 沙箱，不直接 `require('os')`）。
 - **后端行为（`agyOnly === true`）**：
-  - **禁止启动非 `agy` 后台副作用**：跳过 [server.js:4001-4014](file:///Users/linchenglong/work/Claude/Program/FanBox/server.js#L4001-L4014) 的 `cron.json` 结算写盘与 20s 定时执行器；关闭 [electron/main.js:629](file:///Users/linchenglong/work/Claude/Program/FanBox/electron/main.js#L629) 默认 `.cast` 终端录制（节省磁盘 I/O，保留 `FANBOX_RECORD=1` 按需开启）。
-  - `agentProjects()` / `agentSessions()` 跳过 Claude / Devin 扫描与探活，只执行 `agy` 链路。
+  - **禁止启动非目标后台副作用**：跳过 `server.js` 的 `cron.json` 结算写盘与 20s 定时执行器；关闭 `electron/main.js` 默认 `.cast` 终端录制（保留 `FANBOX_RECORD=1` 按需开启）。
+  - `agentProjects()` / `agentSessions()` 跳过 Claude / Devin 扫描与探活，仅扫 `agy + codex` 双引擎链路。
 - **前端行为（`.agy-only`）**：
   - CSS 隐藏左侧 `#skills-entry`、`#cron-entry`、`#usage-sec`、`#power-sec`，隐藏 `.term-head` 里的 `#term-wechat`、`#file-follow`、`#term-max`、`#term-dock`、`#term-replay`、`#term-close`；仅露 `#agent-config`、`#term-search-btn`、`#term-mute`、`#term-newtab`。
-  - 项目行 `＋` 点击直接调用 `launchNewSession(pj.path, 'agy')`。
-  - `#agent-config` 设置弹窗只展示：WebGL 开关、字体/字号/字重、皮肤垫图与蒙版、滚轮速度、复制清理开关、防吞行守卫开关、回合存档清理。
-  - **快照无损兼容**：`restore()`（[public/app.js:4220](file:///Users/linchenglong/work/Claude/Program/FanBox/public/app.js#L4220)）在 `agyOnly` 下仅消费 `agent === 'agy'` 或裸 shell 记录（缺 `agent` 字段不默认回退 `'claude'`），同时不覆盖清除用户配置里的其他引擎历史设置。
+  - `#agent-config` 设置弹窗展示：WebGL 开关、字体下拉/字号/字重、皮肤垫图与蒙版、滚轮速度、复制清理开关、防吞行守卫开关、回合存档清理。
+  - **快照无损兼容**：`restore()` 在 `agyOnly` 下仅消费 `agy` / `codex` / 裸 shell 记录（缺 `agent` 字段不回退 `'claude'`），同时不覆盖清除用户配置里的其他引擎历史设置。
 
 ---
 
@@ -67,7 +66,7 @@
 
 ---
 
-### 2.3 纯 `agy` 探活、代次状态机、防重闭环与 ~1 秒级推送
+### 2.3 探活、代次状态机、防重闭环与 ~1 秒级推送
 
 #### (1) 主进程权威进程代次表（解决「猜绑错乱」与「同 Tab 换代不摘标」）
 
@@ -92,11 +91,11 @@
 #### (2) 双击、重启恢复与定时任务重挂的共享防重闭环
 
 - **探活四态**：`/api/session-host` 统一返回 `state: 'local' | 'external' | 'closed' | 'unknown'`（超时/查询异常一律返 `'unknown'`，绝不伪装成 `'closed'`）。
-- **防连点双开**：点击侧栏打开会话走主进程 `claimOpen(sid)` 原子占位（在首个 `await` 前加锁），同 `sid` 的并发点击直接复用或等待，彻底堵死 [public/app.js:2543](file:///Users/linchenglong/work/Claude/Program/FanBox/public/app.js#L2543) 双击双开竞态。
-- **重启恢复（[public/app.js:4227](file:///Users/linchenglong/work/Claude/Program/FanBox/public/app.js#L4227)）**：先查探活四态，再决定是否建 Tab 与绑定 `sid`：
+- **防连点双开**：点击侧栏打开会话走主进程 `claimOpen(sid)` 原子占位（在首个 `await` 前加锁），同 `sid` 的并发点击直接复用或等待，彻底堵死 `openSession` 双击双开竞态。
+- **重启恢复（`term.restore`）**：先查探活四态，再决定是否建 Tab 与绑定 `sid`：
   - `closed` → 建 Tab、原子占位、绑定 `sid` 并拉起续接；
   - `external` / `unknown` → **绝不给空 shell 贴该 `sid`**，保留在待处理列表提示用户手动接管，防止空 Tab 被侧栏误跳转。
-- **定时任务重挂（[public/app.js:6460](file:///Users/linchenglong/work/Claude/Program/FanBox/public/app.js#L6460)）**：
+- **定时任务重挂（`syncSessionSchedules`）**：
   - 发送前复查 `/api/session-schedules` 若失败 → **中止该条重挂并保留在顶部确认条**（不盲发）；
   - 校验目标 Tab 的 `(agyPid, agyCreatedAt)` 未换代才下发；
   - 下发指令后**不立即从待重挂队列删除**，等待 3–8s 内 SQLite 出现新 `step_type=132, status=2` 记录确认已挂上后再移出队列，超时未确认则保留可重试标记。
@@ -114,19 +113,19 @@
 ### 2.4 Windows 路径、URL、预览安全边界与 `cwd` 追踪
 
 1. **预览源边界（按个人自用务实从简，只做 2 处低成本加固，不搞复杂鉴权体系）**：
-   - [server.js:3890-3894](file:///Users/linchenglong/work/Claude/Program/FanBox/server.js#L3890-L3894) `originAllowed(req)` 顺手补上端口校验（约 2 行代码：拒绝来自 `PREVIEW_PORT` 4568 的跨域 POST，防偶尔打开外部下载 HTML 误触本机接口；不额外引入应用 token/IPC 鉴权体系）；
-   - [server.js:4425-4430](file:///Users/linchenglong/work/Claude/Program/FanBox/server.js#L4425-L4430) `previewPathAllowed(file)` 在 `win32` 下按个人自用放开多盘访问（允许 `C:\`/`D:\`/`E:\` 等本机磁盘及 `AGY_BRAIN_DIR` artifacts，仅用 `realpath` 做基础过滤、排除 `C:\Windows` 与 `.ssh`/`.env` 等敏感目录/文件，不做复杂动态授权表）。
+   - `server.js` `originAllowed(req)` 补上端口校验（拒绝来自 `PREVIEW_PORT` 4568 的跨域 POST，防偶尔打开外部下载 HTML 误触本机接口；不额外引入复杂鉴权体系）；
+   - `server.js` `previewPathAllowed(file)` 在 `win32` 下按个人自用放开多盘访问（允许 `C:\`/`D:\`/`E:\` 等本机磁盘及 `AGY_BRAIN_DIR` artifacts，用 `realpath` 过滤 `C:\Windows` 与 `.ssh`/`.env` 等敏感目录/文件）。
 2. **统一三套路径编解码，消灭盘符根与 UNC 坑**：
-   - 前端（[public/app.js:383-385](file:///Users/linchenglong/work/Claude/Program/FanBox/public/app.js#L383-L385)、[L897-L902](file:///Users/linchenglong/work/Claude/Program/FanBox/public/app.js#L897-L902)、[L9190-L9198](file:///Users/linchenglong/work/Claude/Program/FanBox/public/app.js#L9190-L9198)）：
-     - 修复 `dirOf('C:\\a.md')` → 返回 `'C:\\'`（而非驱动器相对路径 `'C:'`）；
+   - 前端（`public/app.js`）：
+     - 修复 `dirOf('C:\\a.md')` → 返回 `'C:\\'`（而非驱动器相对路径 `'C:'`），并经 `stripWinExtPrefix` 剥离 `\\?\` / `\\.\` 扩展路径前缀；
      - 保留 UNC 路径 `\\server\share\...` 的共享根（面包屑与 `oscLinkHandler` 保留 authority 主机名）；
      - 统一 `toFsUrlPath(abs)` 与 `isAbsPath(p)`（同时认 `/`、`C:\`、`\\server\share`），打通 `fsUrl()`、MD 本地图片兜底与终端背景垫图（垫图直接走 4567 `/api/raw?path=` 绕开 4568 路径限制）；
-   - 后端（[server.js:196, 880, 3300, 4123, 4436](file:///Users/linchenglong/work/Claude/Program/FanBox/server.js#L4123)）：
+   - 后端（`server.js`）：
      - 新增 `normFsPath(p)` 统一盘符大写（`C:\...`）、保留根斜杠、去多余尾斜杠；`isValidProjectCwd` 排除 `normFsPath(os.tmpdir())` 与 `HOME`；
-     - `/fs/` 解码统一包在 `try/catch` 中（防畸形 `%` 崩 4568 服务），并在 `win32` 剥去 `/C:/...` 的前导 `/`；
+     - `/fs/` 解码统一走 `decodeFsRoutePath` 并包在 `try/catch` 中（防畸形 `%` 崩 4568 服务），并在 `win32` 剥去 `/C:/...` 的前导 `/`；
      - 终端点击路径正则补充 Windows 盘符与 UNC 路径，行号 `:line` 提取跳过盘符冒号 `C:`，OSC 8 `locateTruncatedPath` 统一兼容 `/` 与 `\`；模糊命中多个同名文件时弹出候选列表而非静默盲开。
 3. **PowerShell 实时 `cwd` 追踪（解决 `cd` 后点相对路径预览错文件）**：
-   - Windows 无 `lsof`，[electron/main.js:991](file:///Users/linchenglong/work/Claude/Program/FanBox/electron/main.js#L991) 的 `termCwdByPid` 在 `win32` 不可用；
+   - Windows 无 `lsof`，`electron/main.js` 的 `termCwdByPid` 在 `win32` 不可用；
    - 改为在 FanBox 启动 PowerShell 时注入轻量 prompt 钩子输出 **OSC 9;9（Windows Terminal 标准 CWD 序列）或 OSC 7**，前端 xterm 注册 `parser.registerOscHandler(9, ...)` / `registerOscHandler(7, ...)` 实时更新 `sess.cwd`（零子进程开销、毫秒级同步，`cd` 后点相对路径 100% 指向真实当前目录）。
 
 ---
@@ -160,8 +159,8 @@
      - 方案：通过 FanBox 配置的代理环境变量（或 PowerShell 函数直调 `& $agyExe @args`）直接启动原生 `agy.exe`，参数仅经过 PowerShell 一层（`'` → `''`），`Ctrl+C` 直达 `agy.exe` 本身。
      - 托管的「点击侧栏新开/续接」甚至可由主进程/Shell 直传参数，避免复杂模型名拼接踩壳层坑。
 2. **ConPTY 与 xterm 6 显式配置**：
-   - 主进程经 `fanboxEnv` 透传 `windowsBuild`（解析 `os.release()` 第三段），渲染层 `new Terminal(...)`（[public/app.js:4752](file:///Users/linchenglong/work/Claude/Program/FanBox/public/app.js#L4752)）在 `win32` 显式传入 `windowsPty: { backend: 'conpty', buildNumber }`，保证窗口缩放与切并排时回滚缓冲行为正确。
-   - 为 `bindAgyInlineScrollbackGuard` 补齐独立设置开关（当前源码在 [public/app.js:4931](file:///Users/linchenglong/work/Claude/Program/FanBox/public/app.js#L4931) 直接绑定无开关）；Windows 上先经真机抓包验证 ConPTY 对 DEC 2026 的透传行为后再决定默认开/关。
+   - 主进程经 `env:init` → `fanboxEnv` 透传 `windowsBuild`（解析 `os.release()` 第三段），渲染层 `new Terminal(...)` 在 `win32` 显式传入 `windowsPty: { backend: 'conpty', buildNumber }`，保证窗口缩放与切并排时回滚缓冲行为正确。
+   - 为 `bindAgyInlineScrollbackGuard` 补齐独立设置开关，并排除 `codex`。
 3. **按键优先级与 Windows 快捷键矩阵**：
    - **全局前置门禁**：所有自定义按键拦截（含 `Shift+Enter`、`Ctrl+Enter`、`↑/↓` 边界）统一先判 `!e.isComposing && e.keyCode !== 229`，严禁抢占中文输入法组合态。
    - **优先级链**：`IME 组合态 > 右侧预览/Monaco 编辑器 > 终端 xterm > 全局窗口快捷键`。
@@ -178,19 +177,19 @@
 
 | 模块 | 现存漏洞 | 修正实现 |
 |---|---|---|
-| **系统打开 / 编辑器 / 回收站** | [server.js:450, 2663-2709](file:///Users/linchenglong/work/Claude/Program/FanBox/server.js#L2663-L2709) 用 `exec` 拼接 `start "" "${target}"` 与 `spawn('code')`：含 `%`/`&` 路径有注入风险，`code.cmd` 裸 spawn 报 `ENOENT` | 主进程优先走 Electron 原生 `shell.openPath(target)`、`shell.showItemInFolder(target)`、`shell.trashItem(target)`（零 shell 拼接、天然支持中文/空格/`%`/UNC）；编辑器打开在 `win32` 探测 `code.cmd`/`Code.exe` 并用参数数组安全启动。 |
-| **剪贴板读/写文件** | [electron/main.js:661-689](file:///Users/linchenglong/work/Claude/Program/FanBox/electron/main.js#L661-L689) 仅支持 macOS；`pasteInto` 异步不锁目标 Tab 且区分不够细 | `win32` 优先解析剪贴板原生 `CF_HDROP`（按 `DROPFILES` 结构头读 UTF-16LE 文件列表，支持单/多文件），回退 `FileNameW`；写文件走 `execFile('powershell.exe', [..., '-File', ...])` 参数传递；前端锁定 `targetTabId`，并区分裸 shell（PowerShell 单引号）与 `agy` 输入框（字面路径引用）。 |
-| **Office 三件套预览** | [server.js:1904, 1923, 1948](file:///Users/linchenglong/work/Claude/Program/FanBox/server.js#L1904) 只扫 Mac 路径、`-env:UserInstallation=file://${profDir}` 在 Win 非法、`python3 -I` 忽略用户级 `xlrd` | 补扫 `C:\Program Files\LibreOffice\program\soffice.exe` 等路径，profile URI 改用 Node 内置 `pathToFileURL(profDir).href`（安全处理中文/空格/`#`）；`.xls` 预检可用 Python 并去掉阻断用户包的 `-I`（缺失明确提示用 Excel/WPS 打开）；`.doc` 明确降级提示桌面打开。 |
-| **缩略图与 HEIC** | [server.js:2755, 2943](file:///Users/linchenglong/work/Claude/Program/FanBox/server.js#L2943) 除 `/api/thumb` 外，`serveRaw()` 遇到 `.heic/.heif` 也会调 `sips`！ | `win32` 下 `/api/thumb` 图片直走 `serveRaw` 兜底；`serveRaw` 对 HEIC 在非 `darwin` 下不调 `sips`，直接返回明确不可内嵌预览状态并展示「用本机应用打开」入口。 |
-| **全局搜索与回合快照** | 全局搜仅从 `HOME` 扫起（漏 `D:\` 盘项目）；快照依赖 `git` 与 `du` | 全局搜根集合扩为 `HOME` ∪ 所有 `agy` 项目根（覆盖多盘，明确文本大小上限与无 PDF OCR 降级）；`du` 换纯 Node 递归累计；验收单覆盖 Git for Windows 缺失、盘符根/UNC 根及 CRLF 回滚场景。 |
-| **默认字体** | 默认 `'PT Mono'` Windows 缺失 | 未自定义时按平台默认：`win32` 用 `'Cascadia Mono'`，回退 `'Consolas', var(--font-term)`。 |
+| **系统打开 / 编辑器 / 回收站** | `server.js` 原先用 `exec` 拼接 `start "" "${target}"` 与 `spawn('code')`：含 `%`/`&` 路径有注入风险，`code.cmd` 裸 spawn 报 `ENOENT` | 主进程优先走 Electron 原生 `shell.openPath(target)`、`shell.showItemInFolder(target)`、`shell.trashItem(target)`（零 shell 拼接、天然支持中文/空格/`%`/UNC）；编辑器打开在 `win32` 探测 `code.cmd`/`Code.exe` 并用参数数组安全启动。 |
+| **剪贴板读/写文件** | `electron/main.js` `clip:read` 原仅支持 macOS；`pasteInto` 异步不锁目标 Tab 且区分不够细 | `win32` 经 `scripts/win/helper.py` 原生读取剪贴板 `CF_HDROP (15)` 文件列表（支持单/多文件），回退 `FileNameW`；写文件走 `execFile('powershell.exe', ...)` 参数传递；前端锁定 `targetTabId`，并区分裸 shell（PowerShell 单引号）与 `agy`/`codex` 输入框（字面路径引用）。 |
+| **Office 三件套预览** | `server.js` `officePreview` 原只扫 Mac 路径、`-env:UserInstallation=file://${profDir}` 在 Win 非法、`python3 -I` 忽略用户级 `xlrd` | 补扫 `C:\Program Files\LibreOffice\program\soffice.exe` 等路径，profile URI 改用 Node 内置 `pathToFileURL(profDir).href`（安全处理中文/空格/`#`）；`.xls` 预检可用 Python 并去掉阻断用户包的 `-I`（缺失明确提示用 Excel/WPS 打开）；`.doc` 明确降级提示桌面打开。 |
+| **缩略图与 HEIC** | `server.js` 除 `/api/thumb` 外，`serveRaw()` 遇到 `.heic/.heif` 也会调 `sips` | `win32` 下 `/api/thumb` 图片直走 `serveRaw` 兜底；`serveRaw` 对 HEIC 在非 `darwin` 下不调 `sips`，直接返回明确不可内嵌预览状态并展示「用本机应用打开」入口。 |
+| **全局搜索与回合快照** | 全局搜仅从 `HOME` 扫起（漏 `D:\` 盘项目）；快照依赖 `git` 与 `du` | 全局搜根集合扩为 `HOME` ∪ 所有 `agy` 项目根（覆盖多盘，明确文本大小上限与无 PDF OCR 降级）；`du` 换纯 Node `dirSizeNode` 递归累计。 |
+| **默认字体** | 默认 `'PT Mono'` Windows 缺失 | 未自定义时按平台默认：`win32` 用 `'Cascadia Mono'`，回退 `'Consolas', var(--font-term)`，并支持设置面板字体下拉实时切换。 |
 
 ---
 
-### 2.8 仓库外 Windows 启动配套（无 `.cmd` 坑）
+### 2.8 仓库内 Windows 启动配套（`scripts/win/`，无 `.cmd` 坑）
 
-1. **`agy` 代理与权限配置**：通过 PowerShell Profile 函数（`~/.config/fanbox/agy-init.ps1`，在 `pty:spawn` 注入或用户 `$PROFILE` 加载）设置 `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` 并用 `& $agyExe --dangerously-skip-permissions @args` 直接调用原生 `agy.exe`（管理子命令豁免），彻底跳过 `cmd.exe`。
-2. **`fanbox.ps1` 启动器**：清理污染变量、检查单实例与 4567/4568 端口就绪、首次自动补齐带 `AppUserModelId` 的开始菜单快捷方式（保障通知可用）、`stop` 走本机认证的优雅退出接口（校验实例身份并触发编辑落盘）。
+1. **`scripts/win/agy-init.ps1` + `scripts/win/us-proxy-guard.ps1`**：在 `pty:spawn` 自动注入，定义 `agy` / `codex` PowerShell 函数直调原生 `agy.exe` / `codex.exe`（管理子命令豁免，彻底跳过 `.cmd`），并在启动前经 `Assert-FanBoxUsProxyGuard` 动态检测 Clash Verge Rev `mixed-port` 与 TUN 网卡、调用 `cdn-cgi/trace` 核验 `loc=US` 的 Fail-Closed 门禁。
+2. **`scripts/win/fanbox.ps1`**：支持 `start` / `stop` / `restart` / `status` / `log` / `shortcut` / `install-cmd`（安装全局 `fanbox` 命令到 `%USERPROFILE%\.local\bin`），负责清污染变量、核验 4567/4568 双端口、维护带 `AppUserModelId` 与 `build/icon.ico` 的快捷方式，以及经 `/api/app/shutdown` 走认证优雅退出。
 
 ---
 
@@ -211,52 +210,50 @@
 
 ---
 
-## 四、按文件施工地图（供 Windows 侧 `agy` 直接照单开工）
+## 四、已落地文件清单与模块分布（`cockpit-p1-v1.13.0` / `34a75a9`）
 
-> **⚠️ 必读红线**：
-> 1. 所有二开新增代码块用 `// ==== 二开: win-agy ====` 围起，改上游代码最小 diff，保证 Mac 版 100% 零回归。
-> 2. `public/app.js` 含 7 个上游遗留 NUL 字节，检索用 `grep -a` / Node 读，编辑时勿整体重编码破坏文件。
+> **⚠️ 维护红线**：
+> 1. 所有二开新增代码块保持 `// ==== 二开: win-agy ====` 等标记，改上游代码最小 diff，保证 Mac 版 100% 零回归。
+> 2. `public/app.js` 含 7 个上游遗留 NUL 字节，检索用 `grep -a` / Python 二进制读取，编辑时勿破坏 NUL 字节。
 > 3. 上游 `README.md` / `CHANGELOG.md` 不动；`node-pty@1.1.0` 已自带 `win32-x64` N-API 预编译包，Windows 端 `npm install` 后**不要**强跑 `npm run rebuild`（免装 VS Build Tools）。
 
-### 实施顺序（建议分 4 个独立 commit，每步自测再进下一步）
+### 模块分布
 
-1. **Step 1 · 后端跨平台底座（`server.js`）**
-   - `agyOnlyMode`（启动先读 config，`win32` 默认 `true`；跳过 `cron.json` L4001-4014 结算/定时器；`/api/roots` 与 `/api/agent-sessions` 透出 `agyOnly`；仅扫 `agy`）
-   - 常驻 Python 3.12 Helper（只读 SQLite JSON + 1ms `CreateFileW(..., dwShareMode=0)` 批量扫 `presence\*.lock`，`windowsHide: true`，崩溃自愈；兼容 `sqlite3.exe` 兜底；Mac 保持 `/usr/bin/sqlite3`）
-   - Windows 进程树单飞快照（`Win32_Process` 取 `ProcessId/ParentProcessId/CreationDate/CommandLine`）+ 探活四态（`local`/`external`/`closed`/`unknown`）+ `fs.watch`（带 `on('error')` + `debounce 300ms / maxWait 1000ms`）+ 单连接 SSE `GET /api/session-events`
-   - 路径与预览：`normFsPath`、`decodeFsRoutePath`（修 `/fs/` L4123 & L4436 剥 `/C:/` + `try/catch`）、`originAllowed`（L3890 补端口校验）、`previewPathAllowed`（L4425 `win32` 放开本机多盘与 `AGY_BRAIN_DIR`、仅挡 `C:\Windows` 与 `.ssh`/`.env`）、`locateTruncatedPath`/`locatePath`（L2062-2348 兼容 `\` 与盘符）
-   - 系统工具：`findAgentBin`（L514 `win32` 走 `where.exe` + `%LOCALAPPDATA%\agy\bin\agy.exe`）、`officePreview`（L1904 补 Windows `soffice.exe` + `pathToFileURL`，`.xls` 去 `-I` 预检 `xlrd`）、`serveThumb`（L2881 跳 `sips`/`qlmanage`）、`serveRaw`（L2943 非 `darwin` 遇 HEIC 不调 `sips`）、`diskUsage`（L1422）与 `snapUsage`（L2533）纯 Node 替代 `du -sk`、`openInOS`/`openDefault`/`trashPath`（L446, L2663-2709 优先调主进程 Electron `shell` 原生接口，消灭 `cmd /c start` 拼接）
+1. **后端跨平台底座（`server.js`）**
+   - `resolveAgyOnlyMode`（`win32` 默认 `true`，跳过 `cron.json` 调度器；`/api/roots` 与 `/api/agent-sessions` 透出 `agyOnly`；仅扫 `agy + codex`）
+   - 常驻 Python Helper 调用桥（`ensureWinHelper` / `winHelperCall` / `killWinHelper`）与 `scripts/win/helper.py`（只读 SQLite JSON + 1ms `CreateFileW` & `rstrtmgr.dll` 持锁探活 + 进程树快照 + `CF_HDROP` 剪贴板）
+   - `getWinProcSnapshot`、探活四态（`local`/`external`/`closed`/`unknown`）、`startAgyWatchers`（`debounce` + `maxWait` 聚合）、单连接 SSE `/api/session-events`、`/api/session-status-batch`、`/api/health`、带 token `/api/app/shutdown`
+   - 路径与预览：`normFsPath`、`decodeFsRoutePath`（剥 `/C:/`）、Origin 端口校验防 4568→4567 写越权、`previewPathAllowed`（放开多盘与 `AGY_BRAIN_DIR`、挡系统目录与敏感路径）、`customRoots` 置顶、`locateTruncatedPath`/`locatePath`、系统工具（`findAgentBin`、`officePreview`、`serveThumb`/`serveRaw`、`dirSizeNode`、`openInOS`/`trashPath`）
 
-2. **Step 2 · Electron 主进程与预加载桥（`electron/main.js`、`electron/preload.js`）**
-   - 单实例锁置最顶（`if (!app.requestSingleInstanceLock()) { app.quit(); return; }` 必须在 `require('../server.js')` 之前）；`second-instance` 唤醒窗口；核验 4567/4568 双端口就绪
-   - `app.setAppUserModelId('com.fanbox.agy')` + 主进程原生 `Notification`（点击按 `sid` 聚焦并切到活 Tab）
-   - `win32` 窗口：`titleBarStyle: 'hidden'` + `titleBarOverlay`（随主题调 `setTitleBarOverlay`，去 `vibrancy`/`hiddenInset`）
-   - 统一优雅退出：`win.on('close')` + `before-quit` + 受控优雅退出接口共用防误杀弹窗 → IPC 通知渲染层 `autosaveFlush + persistTabs + syncSessionSchedules`（2s 超时兜底）→ `will-quit` 显式杀全部 PTY 并回收 Python Helper
-   - `pty:spawn`（L589）：优先 `pwsh.exe` 回退 `powershell.exe`；自动把 `%LOCALAPPDATA%\agy\bin` 注入 `PATH`；设 `PYTHONUTF8=1`（`win32` 不强注 `LANG=zh_CN.UTF-8`）；注入 PowerShell prompt OSC 9;9 钩子实时上报 `cwd`；`BARE_SHELL_RE` 补 `pwsh/powershell/cmd`；`agyOnly` 默认关闭 `.cast` 录制；清污染变量 + `TERM_PROGRAM=fanbox`
-   - 剪贴板（L661-689）：`win32` 解析 `CF_HDROP`（`DROPFILES` 头 + UTF-16LE）回退 `FileNameW`；写文件改 `execFile('powershell.exe', ...)`
-   - 主进程 `tabSessionRegistry`（`tabId ↔ ptyPid/sid/agyPid/agyCreatedAt/openingSid`）+ 原子占位 IPC + `preload.js` 透传 `windowsBuild` / `agyOnly` / 通知与退出刷盘桥
+2. **Electron 主进程与预加载桥（`electron/main.js`、`electron/preload.js`、`build/icon.ico`）**
+   - 单实例锁置于 `require('../server.js')` 之前；`second-instance` 唤醒窗口；4567/4568 双端口核验；多尺寸 Windows 图标 `build/icon.ico`
+   - `electron/preload.js` 适配 Electron 33 沙箱（同步 IPC `env:init`），暴露 `fanboxPty` 占位/绑定桥、`fanboxNotify` 原生通知桥、`fanboxWin` Overlay/退出刷盘桥
+   - `app.setAppUserModelId('com.fanbox.agy')` + `notify:show` 主进程原生通知；`titleBarStyle: 'hidden'` + `titleBarOverlay` 动态跟随主题
+   - 统一优雅退出流（`requestGracefulQuit` / `requestRendererFlush` 2s 刷盘 / `killAllPtysAndResources`）；`pty:spawn` 自动注入 `%LOCALAPPDATA%\agy\bin`、OSC 9;9 钩子、`PYTHONUTF8=1`、清污染变量与 `TERM_PROGRAM=fanbox`；剪贴板经 Helper 读 `CF_HDROP`
+   - 主进程权威 `tabSessionRegistry`（`session:claim-open` / `release-open` / `bind-tab` / `unbind-tab` / `update-cwd` / `registry-snapshot`）
 
-3. **Step 3 · 前端驾驶舱与 Windows 交互适配（`public/app.js`、`public/style.css`）**
-   - `.agy-only` 界面减法（侧栏仅留搜索/快速入口/收藏/`agy`项目/皮肤；`.term-head` 仅留设置/搜索/喇叭/`+`；项目 `＋` 直开 `agy`；`restore()` 仅消费 `agy`/裸 shell）
-   - `html.win32` 样式：去折叠态 `#topbar` 左 80px 红绿灯留白；仅给贴顶 `#topbar` 右侧按 `titleBarOverlay` 宽度留位（**不占 `.term-head` Tab 空间**）
-   - 路径与 URL：`dirOf('C:\\a.md') -> 'C:\\'`、`isAbsPath`、`toFsUrlPath`、UNC 保留、背景垫图走 `/api/raw?path=`、MD 图片错误兜底兼容 `C:\...`、终端链接正则与 `openTermPath` 支持盘符与 UNC、`file:///C:/...` 去前导 `/`
-   - PowerShell 引号转义：`shQuote`（L458）与 `buildSessionResumeCmd`（L2337）在 `win32` 用 PowerShell 单引号 `'` → `''`
-   - 终端内核：`new Terminal`（L4752）在 `win32` 传 `windowsPty: { backend: 'conpty', buildNumber }`；默认字体 `Cascadia Mono`；监听 OSC 9;9 / OSC 7 实时更新 `sess.cwd`；给 `bindAgyInlineScrollbackGuard` 加独立开关（实测 ConPTY DEC 2026 后定默认态）
-   - 快捷键与粘贴：全拦截前置 `!e.isComposing && e.keyCode !== 229`；`Ctrl+C/V`（`pasteInto` 锁目标 `tabId`）、`Shift+Enter`/`Ctrl+Enter` 换行、`Ctrl+F`/`Ctrl+Shift+F`/`Ctrl+G`/`F3`、`Ctrl+K` 不抢终端 + `Ctrl+Shift+P` 全局搜、`Ctrl+B`、`Ctrl+=/-/0`
-   - 状态灯与通知：`EventSource('/api/session-events')` 1s 增量变灯；`agy` Tab 关闭旧 `ensureStatusTick` 静默猜铃（主进程唯一通知源）；定时任务重挂确认落库再清队列；响应主进程优雅退出刷盘 IPC
+3. **前端驾驶舱与跨平台交互（`public/app.js`、`public/style.css`、`public/i18n-dict.js`）**
+   - `.agy-only` 界面减法与 `html.win32` 顶栏留位；`stripWinExtPrefix` 剥离 `\\?\` 扩展前缀；快捷目录新建即启动；修复已关闭会话点击自锁与冷启预览抽屉残留；静音同步屏蔽系统通知（`public/i18n-dict.js`）
+   - 终端渲染与视觉：`windowsPty` ConPTY 透传、字体下拉实时切换、`patchWebglBg`（修复透明垫图 dim 黑块 + 收敛 Codex 三行灰砖用户消息条）、`applyAgentStyle`（`agy` 1.42 / `codex` 1.2 行高）
+   - 统一记事本级输入编辑（`locateEditableInput` / `getInputSelection` / `cutInputSelection` / `deleteInputSelection` / `applyInputSnapshot` / `undoInput` / `redoInput` / `extendKeyboardSelection` / `dispatchMenuEdit`），覆盖四引擎与 PowerShell 裸 shell
+   - `EventSource('/api/session-events')` ~1s 增量变灯 + 主进程唯一通知出口 + 优雅退出刷盘响应
 
-4. **Step 4 · Windows 启动与 `agy` 代理脚本（`scripts/win/`）**
-   - `scripts/win/agy-init.ps1`：PowerShell 函数直调 `& "$env:LOCALAPPDATA\agy\bin\agy.exe" --dangerously-skip-permissions @args`（管理子命令豁免；配美区代理 Fail-Closed + 内网 `NO_PROXY`，**绝不用 `.cmd`**）
-   - `scripts/win/fanbox.ps1`：启动（清污染变量 + 首次写带 `AppUserModelId` 的开始菜单快捷方式 + 带 CDP 9223）/ `stop`（走优雅退出接口）/ `log`
+4. **Windows 启动器、直调封装与美区门禁（`scripts/win/`）**
+   - `scripts/win/helper.py`：零依赖 Python 3 常驻 Helper（SQLite / 1ms 活锁 / 进程树 / `CF_HDROP`）
+   - `scripts/win/agy-init.ps1`：PowerShell OSC 9;9 上报 + 原生直调 `agy.exe` / `codex.exe`（默认最高权限、`--no-daemon --no-alt-screen`，管理子命令自动豁免）
+   - `scripts/win/us-proxy-guard.ps1`：动态探测 Clash Verge Rev `mixed-port` 与 TUN 状态，`cdn-cgi/trace` 核验 `loc=US` 的 Fail-Closed 美区出口门禁
+   - `scripts/win/fanbox.ps1`：支持 `start` / `stop` / `restart` / `status` / `log` / `shortcut` / `install-cmd` 全局 `fanbox` 命令
 
 ---
 
-## 五、Windows 真机全量验收 Checklist
+## 五、Windows 真机回归核对项（跨端发版/改动后复验清单）
 
-- [ ] **启动与基础边界**：双击无闪黑窗；4567/4568 双端口就绪；重复启动聚焦原窗不报错；挂代理 localhost 不 502；4568 HTML 预览页不触发 4567 写接口。
-- [ ] **关窗与落盘**：有活终端点 `✕` 弹窗防误杀；预览编辑器修改后 300ms 内直接确认退出，重启后修改不丢失且无残留孤儿 `agy.exe` 进程；`fanbox.ps1 stop` 走优雅退出不误杀其他进程。
-- [ ] **侧栏与会话**：纯 `agy` 界面干净无冗余入口且后台不跑 `cron.json` / 默认不录 `.cast`；含 `D:\` 盘与中文项目不分裂、无子代理污染；快速入口/收藏/多盘全局搜可用；点 `＋` 直接开新 `agy`；连点同一会话不双开；同 Tab 退出旧会话立刻新开会话能正确核销旧 SID 不错绑；右键重命名/置顶实时同步。
-- [ ] **状态灯与通知**：4 色灯全验证 + ~1 秒级实时变灯（流式长输出不饿死）；退出 `agy` 及时变灰不闪拆 WebGL；后台完成/等审批仅响铃一次 + 稳定弹出 Windows 原生通知气泡，点通知精准拉前台并切回该 `sid` Tab；外部终端会话被识别为 `external` 并拦截双开。
-- [ ] **终端渲染、ConPTY 与快捷键**：`windowsPty` 生效（缩窗/切并排不丢历史）；1.42 行高 + 字体/字号/字重/滚速/WebGL/防吞行/复制净化开关实时生效；4 套皮肤 + 垫图蒙版正常；微软拼音/微信输入法打字与组合态按 `Shift+Enter` 不跳框不误发；无选区 `Ctrl+C` 能直接中断 `agy.exe`（不弹 `Y/N` 批处理提示）；有选区 `Ctrl+C`/划词/右键复制净化无尾部空格与折行；粘贴截图/资源管理器复制文件（`CF_HDROP`）/拖入含空格括号中文路径正确且异步切 Tab 不粘错窗口；`Ctrl+F`/`Ctrl+Shift+F` 搜索高亮不覆写剪贴板。
-- [ ] **右侧预览与路径**：`cd` 切目录后点相对路径命中新目录（OSC 9;9/OSC 7 生效）；点击 `C:\...` / `D:\...` / UNC / `file:///C:/...` / 中文 `0x9C` 断链均悬浮展开零重绘；盘符根 `C:\a.md` 操作正常；Markdown+XML/Monaco/HTML（含 `D:\` 盘）/Office 三件套（含中文用户目录 LibreOffice PDF）/图片/HEIC 提示/PDF 正常；划选文字甩回终端；本机打开/VS Code 打开自动收起预览。
-- [ ] **多 Tab 持久化**：Tab 拖拽排序 + 分组收拢 + 重启恢复（≥16 Tab 验证 WebGL LRU + 外部存活会话不留错绑空壳）+ `agy` 定时任务一键重挂（确认落库才清队列、前置查失败不盲发）。
+> 说明：以下为 Windows 端完整回归核对清单（代码已于 `cockpit-p1-v1.13.0` 合入主干；涉及跨端改动后在 Windows 真机按此项逐一复验）。
+
+- **启动与基础边界**：双击或 `fanbox` 启动无闪黑窗；4567/4568 双端口就绪；重复启动聚焦原窗不报错；`fanbox restart` 正常重启；4568 HTML 预览页不触发 4567 写接口；`us-proxy-guard.ps1` 非美区拦截、切回美区自动放行。
+- **关窗与落盘**：有活终端点 `✕` 弹窗防误杀；预览编辑器修改后 300ms 内确认退出，重启后修改不丢失且无残留孤儿 `agy.exe`/`codex.exe` 进程；`fanbox stop` 走优雅退出不误杀其他进程。
+- **侧栏与双引擎会话**：`agyOnly` 界面干净无冗余入口且后台不跑 `cron.json` / 默认不录 `.cast`；含 `D:\` 盘、`\\?\` 前缀与中文项目不分裂、无子代理与 `exec` 污染；快速入口/收藏/`customRoots`/多盘全局搜可用；`agy`/`codex` 会话连点不双开、已关闭会话可正常重开；同 Tab 换绑正确核销旧 SID；右键重命名/置顶实时同步。
+- **状态灯与通知**：4 色灯全验证 + ~1 秒级实时变灯；退出会话及时变灰不闪拆 WebGL；后台完成/等审批仅响铃一次 + 稳定弹出 Windows 原生通知气泡，点通知精准拉前台并切回该 `sid` Tab；静音开关同步屏蔽系统通知；外部终端会话被识别为 `external` 并拦截双开。
+- **终端渲染、ConPTY 与记事本级输入**：`windowsPty` 生效（缩窗/切并排不丢历史）；透明垫图无 dim 黑块、Codex 三行灰砖收敛与字体下拉生效；微软拼音/微信输入法打字与组合态按 `Shift+Enter` 不跳框不误发；输入区 `Ctrl+A`/`X`/`Z`/`Y`/`Shift+Z`、`Shift+方向键/Home/End`、划词删改与粘贴替换（且不覆写剪贴板）；无选区 `Ctrl+C` 直断 `agy.exe`/`codex.exe`（不弹 `Y/N`）；有选区 `Ctrl+C`/划词/右键复制净化无尾部空格与折行；粘贴截图/`CF_HDROP` 多文件/拖拽路径锁定目标 Tab；`Ctrl+F`/`Ctrl+Shift+F` 搜索高亮不覆写剪贴板。
+- **右侧预览与路径**：冷启无预览抽屉残留；`cd` 切目录后点相对路径命中新目录（OSC 9;9/OSC 7 生效）；点击 `C:\...` / `D:\...` / UNC / `file:///C:/...` / 中文 `0x9C` 断链均悬浮展开零重绘；盘符根 `C:\a.md`、Markdown+XML/Monaco/HTML/Office 三件套/图片/PDF 正常；划选文字甩回终端；本机打开/VS Code 打开自动收起预览。
+- **多 Tab 持久化**：Tab 拖拽排序 + 分组收拢 + 重启恢复（≥16 Tab 验证 WebGL LRU + 外部存活会话不留错绑空壳）+ `agy` 定时任务一键重挂（确认落库才清队列、前置查失败不盲发）。

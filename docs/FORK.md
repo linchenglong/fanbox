@@ -2,7 +2,7 @@
 
 > 上游：[alchaincyf/fanbox](https://github.com/alchaincyf/fanbox)（MIT）。基线 `base-ff054e5`（上游 v2.12.1，2026-07-31 fork）。
 > 二开方向：从「文件管理器 + 终端」改造为 **Codex 式 session 驾驶舱**——左侧项目/会话导航，右侧全宽终端。
-> 本文是二开功能的唯一叙事文档；上游 README/CHANGELOG 不动（避免 merge 冲突）。
+> 本文是二开功能的总叙事文档（Windows 跨平台专项详见 `docs/FORK-WIN-AGY.md`）；上游 README/CHANGELOG 不动（避免 merge 冲突）。
 
 ## 与上游共存的约定
 
@@ -337,6 +337,20 @@
   4. **Electron 原生 Edit 菜单桥接（`electron/main.js` `buildMenu` + `window.__fbMenuEdit`）**：`撤销`/`重做`/`剪切`/`全选` 优先询问渲染进程 `dispatchMenuEdit`（40ms 防双触发），仅在焦点位于终端输入区时接管，焦点在右侧预览/Monaco/搜索框/`⌘K`/弹窗时原样回退原生 `webContents`
 - **实测验证（2026-12-12）**：① Electron CDP 9223 离屏全真 TUI 模拟器 `11/11` 全过（单行中英文删改、AI 输出隔离与自动复制保留、`⌘A` 不污染剪贴板 + 3 行清空、快打排队零丢字、IME 取消保留与上屏替换、多行粘贴替换、跨行剪切、贴底 4 行行号漂移+软硬折行混排局部删、零间隔连按两次 `⌘Z` 与 `⌘⇧Z`、选区 `←`/`→`/`Esc`、空框与裸 shell 隔离）；② 经 `node-pty` 驱动真实 `~/bin/codex` 与 `~/bin/agy` 进程完成两行输入 → 选中 `红色` 替换 `蓝色` → `⌘A` 清空 → `⌘Z`×2 → `⌘⇧Z` 全闭环实测 100% 通过（并在真 Codex 实测中提前发现并根治空续行单空格 `" "` 断链）
 
+### 40. v1.13.0 Windows 驾驶舱全量适配、Codex 双引擎、统一记事本级输入编辑与 WebGL 视觉修复（34a75a9，合入 `forwindows`）
+
+- **跨平台底座与 Windows `agy + codex` 双引擎（`server.js` + `electron/main.js` + `electron/preload.js` + `scripts/win/*`）**：
+  1. **常驻 Python Helper（`scripts/win/helper.py`）**：零第三方依赖（Python 3 标准库 + Win32 `ctypes`），通过 stdin/stdout NDJSON 提供只读 SQLite 查询、1ms `CreateFileW` + `rstrtmgr.dll` 免提权精准持锁探活（覆盖 `agy` 与 `codex` 活锁）、进程树与命令行快照、`CF_HDROP` 资源管理器多文件剪贴板读取；同步新增 `/api/health`、`/api/session-events`（~1 秒级 SSE 实时变灯）、`/api/session-status-batch` 与带 token 鉴权的 `/api/app/shutdown` 优雅退出接口
+  2. **主进程权威代次表、原子占位与 Electron 33 沙箱适配**：`electron/preload.js` 改走同步 IPC `env:init` 适配 Electron 33 preload 沙箱，新增 `fanboxPty` 占位/绑定桥（`claimOpen`/`releaseOpen`/`bindTab`/`unbindTab`/`updateCwd`/`registrySnapshot`）、`fanboxNotify` 原生系统通知桥（点击按 `sid` 精准切回活 Tab；静音开关同步屏蔽系统通知，`public/i18n-dict.js` 同步文案）与 `fanboxWin` 顶栏 Overlay/2s 优雅退出刷盘桥；`server.js` 新增 Origin 端口校验阻断 4568 预览页跨端口 POST 写 4567 接口
+  3. **Windows 启停、原生直调与美区出口门禁**：新增多尺寸 `build/icon.ico`、`scripts/win/fanbox.ps1`（支持 `start`/`stop`/`restart`/`status`/`log`/`shortcut`/`install-cmd` 全局 `fanbox` 命令）、`scripts/win/agy-init.ps1`（OSC 9;9 CWD 上报 + 绕开 `.cmd` 原生直调 `agy.exe`/`codex.exe` 默认最高权限与 `--no-daemon --no-alt-screen`）与 `scripts/win/us-proxy-guard.ps1`（动态读取 Clash Verge Rev `mixed-port` 与 TUN 状态，经 `cdn-cgi/trace` 核验 `loc=US` 的 Fail-Closed 门禁，`FANBOX_SKIP_PROXY_GUARD=1` 可临时跳过）
+  4. **路径与细节修复**：前端新增 `stripWinExtPrefix` 剥离 Windows `\\?\` / `\\.\` 扩展长路径前缀合并同名项目与面包屑；支持 `config.json` `customRoots` 置顶目录与快捷目录新建即启动；修复已关闭会话点击自锁与冷启预览抽屉残留
+- **WebGL 透明垫图修复、Codex 底条优化与字体下拉（`public/app.js` + `public/style.css`）**：
+  - `patchWebglBg` 修复 WebGL 透明垫图下 `dim`/`italic` 标志位混入背景色导致纯黑补丁的问题（改用 `BG_COLOR_MASK` 与 `blendFuncSeparate`），同时收敛 Codex CLI 256 色 `#238`（`#444444`）三行灰砖用户消息条：暗色/壁纸改柔和冷灰半透底条，并隐藏首尾纯空白灰底填充行
+  - 设置面板新增字体下拉实时切换；`applyAgentStyle` 中将 Codex 行高调整为 `1.2`（`.is-agy` 保留给 `agy`/`devin` 1.42 行高；注：`newTab` 合并处仍留有 `agentHint === 'codex'` 走 `1.42`，待统一口径）
+- **跨平台统一记事本级输入编辑（`public/app.js`）**：
+  - 将 v1.12.0 输入区编辑能力与 Windows 端合流重构为 `locateEditableInput` / `getInputSelection` / `cutInputSelection` / `deleteInputSelection` / `applyInputSnapshot` / `undoInput` / `redoInput` / `extendKeyboardSelection` / `dispatchMenuEdit` 统一实现：同时覆盖四引擎多行输入框与 PowerShell 裸 shell 命令行，补充 `Shift+方向键/Home/End` 键盘扩选、`Ctrl+Y` 重做、Windows `Ctrl+A/X/Z` 快捷键矩阵，并保留 `onSelectionChange` 输入区免覆写剪贴板与 `electron/main.js` `window.__fbMenuEdit` 菜单桥（60ms `_stampInputMenu` 防双触发）
+- **Windows 专项设计文档**：完整架构与回归核对项见 `docs/FORK-WIN-AGY.md`
+
 ## 已知限制
 
 - xterm canvas 渲染与 CoreText 存在先天字形差异，字重 500 追回约九成观感
@@ -345,7 +359,7 @@
 - `projectMemory`（项目记忆页，上游代码）仍按目录名读会话，汉字撞车的目录里会混入别的项目的会话——二开只修了侧栏
 - `agy`（1.5.27）OSC 8 `0x9C` 截断导致屏幕多印出的半截重复文字在写出 PTY 前已由上游拼坏，FanBox 仅兜底点击打开与右键「复制路径」
 - 重启后定时任务一键重挂仅覆盖 `agy`（依赖运行期快照 + 顶部确认条人工点击触发、各会话消耗一次极短模型轮次调 `schedule`），Claude Code `/loop` 暂未纳入
-- 终端全文检索（`⌘F`/`⌘⇧F`）仅覆盖已开 Tab 的 xterm 内存缓冲（最近 20,000 行），不检索已关闭的历史会话落盘日志；`devin` 外包 `tmux` 翻页历史位于 `tmux` 缓冲内，xterm 侧仅能检出当前可见屏内容
+- 终端全文检索（`⌘F`/`⌘⇧F`）仅覆盖已开 Tab 的 xterm 内存缓冲（末 20,000 行），不检索已关闭的历史会话落盘日志；`devin` 外包 `tmux` 翻页历史位于 `tmux` 缓冲内，xterm 侧仅能检出当前可见屏内容
 - `agy` 内联防吞行守卫（`bindAgyInlineScrollbackGuard`）仅作用于默认内联模式（`altScreenMode: "default"`）挂载后的实时 DEC 2026 帧，不追溯修复挂载/热补前已被覆写的历史缺行；若 `agy` 自身高速连删导致 diff 错位 1 行（首行残留旧行），守卫按“宁留不误删”保守放行（备选方案是在 `agy` 配置切 `"altScreenMode": "always"`，但会失去原生 scrollback 与 `⌘F` 历史检索）
 - 终端复制的 TUI 硬折行自动拼接基于屏宽溢出与排版结构启发式判定，极端窄屏下的无空格超长独立句仍可能存在极低误拼概率；需原样复制时可用右键「复制原文」逃生口或在 ⚙ 设置中关闭「复制清理空格与折行」
 
