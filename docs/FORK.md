@@ -346,7 +346,7 @@
   4. **路径与细节修复**：前端新增 `stripWinExtPrefix` 剥离 Windows `\\?\` / `\\.\` 扩展长路径前缀合并同名项目与面包屑；支持 `config.json` `customRoots` 置顶目录与快捷目录新建即启动；修复已关闭会话点击自锁与冷启预览抽屉残留
 - **WebGL 透明垫图修复、Codex 底条优化与字体下拉（`public/app.js` + `public/style.css`）**：
   - `patchWebglBg` 修复 WebGL 透明垫图下 `dim`/`italic` 标志位混入背景色导致纯黑补丁的问题（改用 `BG_COLOR_MASK` 与 `blendFuncSeparate`），同时收敛 Codex CLI 256 色 `#238`（`#444444`）三行灰砖用户消息条：暗色/壁纸改柔和冷灰半透底条，并隐藏首尾纯空白灰底填充行
-  - 设置面板新增字体下拉实时切换；`applyAgentStyle` 中将 Codex 行高调整为 `1.2`（`.is-agy` 保留给 `agy`/`devin` 1.42 行高；注：`newTab` 合并处仍留有 `agentHint === 'codex'` 走 `1.42`，待统一口径）
+  - 设置面板新增字体下拉实时切换；Codex 行高切为 `1.2`（`.is-agy` 保留给 `agy`/`devin` 1.42 行高）；`v1.13.1` 顺手修平合并残留的 `newTab` 首帧 `codex` 仍走 `1.42` 导致的二次 WebGL 拆装与两处过期注释（CDP 9223 实测五种引擎 + 裸 shell→codex 过渡零 WebGL 拆装全过）
 - **跨平台统一记事本级输入编辑（`public/app.js`）**：
   - 将 v1.12.0 输入区编辑能力与 Windows 端合流重构为 `locateEditableInput` / `getInputSelection` / `cutInputSelection` / `deleteInputSelection` / `applyInputSnapshot` / `undoInput` / `redoInput` / `extendKeyboardSelection` / `dispatchMenuEdit` 统一实现：同时覆盖四引擎多行输入框与 PowerShell 裸 shell 命令行，补充 `Shift+方向键/Home/End` 键盘扩选、`Ctrl+Y` 重做、Windows `Ctrl+A/X/Z` 快捷键矩阵，并保留 `onSelectionChange` 输入区免覆写剪贴板与 `electron/main.js` `window.__fbMenuEdit` 菜单桥（60ms `_stampInputMenu` 防双触发）
 - **Windows 专项设计文档**：完整架构与回归核对项见 `docs/FORK-WIN-AGY.md`

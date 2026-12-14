@@ -4937,7 +4937,7 @@ const term = {
       const cur = this.sessions.find((x) => x.id === this.active);
       if (cur && !cur.dead && await this.isPlainShell(cur)) sess = cur;
     }
-    // ==== 二开: cockpit ==== 顶栏一键启动按钮先判引擎再开 tab，使 agy / devin / codex 第 0 帧即以 1.42 行高单次创建 WebGL
+    // ==== 二开: cockpit ==== 顶栏一键启动按钮先判引擎再开 tab，使 agy / devin 第 0 帧即以 1.42 行高单次创建 WebGL，codex 首帧即挂 .is-codex（1.2 行高）
     const trimCmd = String(cmd || '').trim();
     const quickAg = /^agy(\s|$)/.test(trimCmd) ? 'agy' : (/^devin(\s|$)/.test(trimCmd) ? 'devin' : (/^codex(\s|$)/.test(trimCmd) ? 'codex' : (/^claude(x)?(\s|$)/.test(trimCmd) ? 'claude' : '')));
     if (!sess) sess = await this.openInDir(state.cwd, quickAg); // 等 spawn 完，拿确切 session 写入
@@ -5388,7 +5388,7 @@ const term = {
   async newTab(cwdOverride, agentHint, groupId, opts) {
     const startDir = stripWinExtPrefix(cwdOverride || state.cwd);
     const id = 't' + (++this.seq);
-    const isComfort = agentHint === 'agy' || agentHint === 'devin' || agentHint === 'codex'; // ==== 二开: agy/devin/codex 一步到位 1.42 行高，免二次建 WebGL ====
+    const isComfort = agentHint === 'agy' || agentHint === 'devin'; // ==== 二开: agy/devin 一步到位 1.42 行高，免二次建 WebGL（codex 与 claude 保持 1.2）====
     const host = document.createElement('div');
     host.className = 'xterm-instance' + (isComfort ? ' is-agy' : '') + (agentHint === 'devin' ? ' is-devin' : '') + (agentHint === 'codex' ? ' is-codex' : '');
     $('#xterm-host').appendChild(host);
@@ -8665,7 +8665,7 @@ ${m.cwd}` : '');
   },
   // 换主题后 WebGL 图集里缓存的还是旧配色字形，且 CJK 宽字符偶发图集损坏（#37/#45）：清一次图集强制重栅格化。
   // try/catch 兜住 GPU 故障，别让单个 session 的渲染异常连累其它 session 或拖垮渲染进程（#35）。
-  // ==== 二开: agy / devin / codex 专版舒适阅读排版（仅作用于 agy / devin / codex 会话：行高 1.42 + 垫图柔暗；Claude Code 零触碰）====
+  // ==== 二开: agy / devin 专版舒适阅读排版（行高 1.42 + 垫图柔暗）；codex 保持 1.2 行高仅挂 .is-codex 底条优化，Claude Code 零触碰 ====
   // 踩坑根因：① xterm WebGL 的 _handleOptionsChanged 在动态改 lineHeight 时漏调了 GlyphRenderer.setDimensions，
   // 只调 clearTextureAtlas 会拿旧 24px 顶点框切新 28px 图集导致整屏花屏乱码；② 若退回 DOM 渲染器，xterm 会给汉字强塞
   // letter-spacing:3.6px/标点 12.3px 导致打字松散怪异，且流式弯引号累加超宽会裁掉行尾汉字。
@@ -8679,7 +8679,7 @@ ${m.cwd}` : '');
     s.host.classList.toggle('is-devin', !s.dead && ag === 'devin');
     s.host.classList.toggle('is-codex', isCodex);
     if (wasCodex !== isCodex) { try { s.xterm.refresh(0, s.xterm.rows - 1); } catch {} }
-    if (!!s._agyStyled === isComfort) return; // 幂等：Claude Code / 裸 shell 首行即退，完全不碰 xterm 配置与图集
+    if (!!s._agyStyled === isComfort) return; // 幂等：Claude Code / Codex / 裸 shell 首行即退，完全不碰 xterm 配置与图集
     s._agyStyled = isComfort;
     s.host.classList.toggle('is-agy', isComfort);
     try {
